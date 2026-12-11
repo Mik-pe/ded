@@ -21,7 +21,9 @@ pub fn handle_event(ed: &mut ed_mod.Editor, ev: term.InputEvent) -> bool {
             if ed.hover.active && !(kev.key == .Char(`K`) && !kev.ctrl && !kev.alt) {
                 ed.hover.active = false
             }
-            if ed.mode == .Tree {
+            if ed.mode == .JumpWord {
+                ed.handle_jump_word_key(kev)
+            } else if ed.mode == .Tree {
                 ed.handle_tree_key(kev)
             } else if ed.mode == .Picker {
                 ed.handle_picker_key(kev)

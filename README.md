@@ -64,6 +64,8 @@ Open the welcome dashboard, a source file, or an image:
 
 ```sh
 ded                         # Launch the startup welcome dashboard
+ded .                       # Open workspace directory with File Explorer
+ded src/main.ddr:42:5       # Jump directly to file, line, and column
 ded --helix src/main.ddr    # Edit with Helix keybindings
 ded assets/cover.png        # View a PNG directly inside ded
 ```
@@ -72,6 +74,9 @@ ded assets/cover.png        # View a PNG directly inside ded
 | --- | --- |
 | `Space f` | Fuzzy file finder with live split-pane syntax preview |
 | `Space g` | Live workspace grep with matching line focus preview |
+| `Space b` | Buffers picker with preview (`Ctrl+d` closes highlighted buffer) |
+| `Space x` / `Space X` | Close current buffer / close all other buffers |
+| `Space Tab` / `Ctrl+^` | Switch to previous/alternate buffer (`Space 1..9` for tabs) |
 | `Space e` / `Ctrl+b` | Toggle the file explorer sidebar (`Enter`/`h`/`l` expand & open) |
 | `Ctrl+p` / `F1` / `Space P` | Open the command palette |
 | `Space T` | Browse 10 TrueColor themes with live code preview |
@@ -103,8 +108,9 @@ ded assets/cover.png        # View a PNG directly inside ded
 
 ![Workspace live grep with split-pane syntax-highlighted file preview in Kanagawa Wave](assets/screenshots/split-grep-preview.jpg)
 
-- **Split-pane syntax preview**: When terminal width is `>= 90` columns, `Space f` (Files), `Space g` (Live Grep), `Space d` (Diagnostics), `Space s` (Document Symbols), and `gr` (References) open side-by-side with line numbers and a highlighted target line.
-- **File Explorer & Git integration**: `Space e` / `Ctrl+b` opens the project tree, while the gutter renders live added/modified/deleted diff marks (`▎` / `▁`) and the status bar displays the active `⎇ branch`.
+- **Split-pane syntax preview**: When terminal width is `>= 90` columns, `Space f` (Files), `Space b` (Buffers), `Space g` (Live Grep), `Space d` (Diagnostics), `Space s` (Document Symbols), and `gr` (References) open side-by-side with line numbers and a highlighted target line.
+- **Buffer & Tab Bar workflows**: Click any tab to switch, click its `×` button (or middle-click) to close, use `Space b` + `Ctrl+d` to close buffers directly from the picker, `Space x` / `:bd` / `:bc` to close current, `Space X` / `:bco` to close others, and `Space Tab` / `Ctrl+^` to toggle the alternate buffer.
+- **File Explorer & Git integration**: `Space e` / `Ctrl+b` opens the project tree (marking open/active/dirty files), while the gutter renders live added/modified/deleted diff marks (`▎` / `▁`) and the status bar displays the active `⎇ branch`.
 
 ### Native PNG & image viewer
 
@@ -187,16 +193,20 @@ lsp = true
 #### Shared & Leader (`Space`)
 - `Ctrl+s` — Save buffer
 - `Ctrl+o` / `Ctrl+i` — Jump list backward / forward
+- `Ctrl+^` / `Space Tab` — Switch to previous/alternate buffer
 - `Ctrl+Space` (Insert) — Trigger LSP completion (auto-triggers on `.`, `:`, and 2+ identifier chars)
 - `Space e` / `Ctrl+b` — Toggle File Explorer sidebar
 - `Ctrl+p` / `F1` / `Space P` — Command Palette
-- `Space f` / `Space g` / `Space b` — Files picker / Workspace Live Grep / Buffers picker
+- `Space f` / `Space g` / `Space b` — Files picker / Workspace Live Grep / Buffers picker (`Ctrl+d` closes)
+- `Space x` / `Space X` / `Space n` — Close current buffer / close other buffers / new scratch buffer
+- `Space 1..9` / `Alt+1..9` — Jump directly to tab 1..9
+- `Space q` — Quit editor
 - `Space c` / `gcc` (Vim) / `Ctrl+c` (Helix) — Toggle language-aware line comments
 - `Space y` / `Space p` — Copy to / paste from OS clipboard (`pbcopy`/`pbpaste`, `wl-copy`/`xclip`)
 - `Space d` / `Space s` — Diagnostics picker / Document symbols picker
 - `Space T` / `Space L` — Live-preview Theme picker / Keyboard Layout & Locale picker
 - `Space k` (or `K`) / `Space =` — LSP hover / format document
-- `Space /` / `Space w` — Search forward / save buffer
+- `Space /` / `Space w` — Search forward (live match preview) / save buffer
 - `[d` / `]d` (or `åd` / `äd`) — Previous / next diagnostic
 - `[b` / `]b` (or `åb` / `äb`) — Previous / next buffer
 
@@ -218,19 +228,19 @@ lsp = true
 #### Vim Highlights
 - Motions: `h/j/k/l`, `w/W/b/B/e/E`, `0/^/$`, `gg/G`, `%`, `{/}`, `f/F/t/T` + `;`/`,`
 - Operators: `d`, `c`, `y`, `>`, `<` + motions, doubled (`dd/cc/yy/>>/<<`), text objects (`iw/aw/i"/a"/i(/a{/i[`), `gcc`
-- Modes & Actions: `v`, `V`, `i/I/a/A/o/O`, `u`/`Ctrl+r`, `/`/`?`/`n`/`N`/`*`, `K`, `gd`, `gr`, `gt`, `gT`
+- Modes & Actions: `v`, `V`, `i/I/a/A/o/O`, `u`/`Ctrl+r`, `/`/`?`/`n`/`N`/`*`, `K`, `gw` (jump to word), `gd`, `gr`, `gt`, `gT`
 
 #### Helix Highlights
 - Selection-first motions: `h/j/k/l`, `w/W/b/B/e/E`, `f/F/t/T`, `x`/`X`, `v` (Select extend)
 - Actions: `d` / `Alt+d`, `c` / `Alt+c`, `y`, `p`/`P`, `R`, `r<ch>`, `;` (`ö`), `Alt+;` (`Ö`/`…`), `u`/`U`
-- Goto (`g`): `gg`, `ge`, `gh`, `gl`, `gs`, `gd`, `gr`, `gn`, `gp`  |  Match (`m`): `mm`, `mi<obj>`, `ma<obj>`
+- Goto (`g`): `gg`, `ge`, `gh`, `gl`, `gs`, `gw` (jump to word), `gd`, `gr`, `gn`, `gp`  |  Match (`m`): `mm`, `mi<obj>`, `ma<obj>`
 
 </details>
 
 <details>
 <summary>Ex Commands</summary>
 
-`:w [path]`, `:q`, `:q!`, `:wq`, `:x`, `:e <file>`, `:new`, `:bn`, `:bp`, `:bd`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
+`:w [path]`, `:wa`, `:q`, `:q!`, `:qa`, `:wq`, `:wqa`, `:x`, `:e <file[:line[:col]]>`, `:new`, `:bn`, `:bp`, `:b#`, `:bd [N]`, `:bc [N]`, `:bco`, `:bca`, `:noh`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
 
 </details>
 

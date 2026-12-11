@@ -397,7 +397,7 @@ impl Buffer {
     pub fn save(&mut self, override_path: &str) -> Result<(), string> {
         target := if override_path.len > 0 { override_path.clone() } else { self.path.clone() }
         if target.len == 0 || target[0] == b'[' {
-            return .Err("No file name")
+            return .Err("No file name (use :w <path>)")
         }
         mut out := self.full_text()
         if out.len > 0 || self.lines.len > 1 {

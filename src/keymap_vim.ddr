@@ -385,6 +385,18 @@ fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
         `f` => { ed.open_file_picker() },
         `g` => { ed.open_grep_picker("") },
         `b` => { ed.open_buffer_picker() },
+        `x` => { ed.close_buffer(false) },
+        `X` => { ed.close_other_buffers(false) },
+        `n` => { ed.new_scratch() },
+        `q` => { ed.execute_command("q") },
+        `1` | `2` | `3` | `4` | `5` | `6` | `7` | `8` | `9` => {
+            idx := i32(ch) - i32(`1`)
+            if idx < ed.buffers.len {
+                ed.switch_buffer(idx)
+            } else {
+                ed.set_status(f"No buffer {idx + 1}", false)
+            }
+        },
         `P` | `?` => { ed.open_command_palette() },
         `c` => { ed.toggle_comment() },
         `y` => { ed.yank_to_clipboard() },
@@ -395,12 +407,7 @@ fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
         `L` => { ed.open_layout_picker() },
         `k` => { ed.request_hover() },
         `=` => { ed.request_formatting() },
-        `/` => {
-            ed.mode = .SearchForward
-            ed.cmd_input = ""
-            ed.cmd_cursor = 0
-            ed.dismiss_popups()
-        },
+        `/` => { ed.start_prompt(.SearchForward) },
         `w` => { _ := ed.save_active("") },
         _ => {},
     }
@@ -410,6 +417,18 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
     // Global shortcuts
     if ev.ctrl && ev.key == .Char(`s`) {
         _ := ed.save_active("")
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`^`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.switch_to_last_buffer()
+        return
+    }
+    if ed.pending == .Leader && ev.key == .Tab {
+        ed.pending = .None
+        ed.count = 0
+        ed.switch_to_last_buffer()
         return
     }
     if ev.ctrl && ev.key == .Char(`n`) {
@@ -469,6 +488,7 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
     }
 
     if ev.key == .Escape {
+        was_idle := ed.mode == .Normal && ed.pending == .None && ed.count == 0 && !ed.completion.active && !ed.hover.active && ed.buffers[ed.active_buf].selections.len <= 1
         ed.pending = .None
         ed.count = 0
         ed.dismiss_popups()
@@ -479,6 +499,8 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
             b.set_primary_cursor(p)
         } else if ed.buffers[ed.active_buf].selections.len > 1 {
             ed.buffers[ed.active_buf].collapse_to_primary()
+        } else if was_idle && ed.search_hl_active {
+            ed.search_hl_active = false
         }
         return
     }
@@ -487,6 +509,17 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
         match ev.key {
             .Up => { ed.add_cursor_vertical(-1); return },
             .Down => { ed.add_cursor_vertical(1); return },
+            .Char(ach) => {
+                if ach >= `1` && ach <= `9` {
+                    idx := i32(ach) - i32(`1`)
+                    if idx < ed.buffers.len {
+                        ed.switch_buffer(idx)
+                    } else {
+                        ed.set_status(f"No buffer {idx + 1}", false)
+                    }
+                    return
+                }
+            },
             _ => {},
         }
     }
@@ -613,12 +646,14 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
             ed.pending = .None
             ed.count = 0
             if ch == `d` { ed.jump_diagnostic(false) }
+            else if ch == `b` { ed.prev_buffer() }
             return
         },
         .BracketNext => {
             ed.pending = .None
             ed.count = 0
             if ch == `d` { ed.jump_diagnostic(true) }
+            else if ch == `b` { ed.next_buffer() }
             return
         },
         .Goto => {
@@ -644,6 +679,8 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
                 ed.request_definition()
             } else if ch == `r` {
                 ed.request_references()
+            } else if ch == `w` {
+                ed.start_jump_word()
             } else if ch == `t` {
                 ed.next_buffer()
             } else if ch == `T` {
@@ -1041,24 +1078,9 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
                 b.set_primary_cursor(buf.Pos { line: cur.line, col: nc })
             }
         },
-        `:` => {
-            ed.mode = .Command
-            ed.cmd_input = ""
-            ed.cmd_cursor = 0
-            ed.dismiss_popups()
-        },
-        `/` => {
-            ed.mode = .SearchForward
-            ed.cmd_input = ""
-            ed.cmd_cursor = 0
-            ed.dismiss_popups()
-        },
-        `?` => {
-            ed.mode = .SearchBackward
-            ed.cmd_input = ""
-            ed.cmd_cursor = 0
-            ed.dismiss_popups()
-        },
+        `:` => { ed.start_prompt(.Command) },
+        `/` => { ed.start_prompt(.SearchForward) },
+        `?` => { ed.start_prompt(.SearchBackward) },
         `n` => { ed.search_next(ed.search_forward) },
         `N` => { ed.search_next(!ed.search_forward) },
         `*` => {

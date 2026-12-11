@@ -40,6 +40,7 @@ pub enum MouseKind {
     LeftDown,
     LeftDrag,
     LeftUp,
+    MiddleDown,
     ScrollUp,
     ScrollDown,
 }
@@ -423,6 +424,9 @@ fn parse_sgr_mouse(params: &[]u8, final_byte: u8) -> InputEvent {
         }
         return .Mouse(MouseEvent { kind: .LeftDown, col: col, row: row })
     }
+    if base_btn == 1 && final_byte == b'M' && btn.bit_and(32) == 0 {
+        return .Mouse(MouseEvent { kind: .MiddleDown, col: col, row: row })
+    }
     if final_byte == b'm' && base_btn == 3 {
         return .Mouse(MouseEvent { kind: .LeftUp, col: col, row: row })
     }
@@ -455,6 +459,9 @@ fn decode_single_byte(b: u8) -> InputEvent {
     }
     if b == 28 {
         return .Key(key_ctrl(`\\`))
+    }
+    if b == 30 {
+        return .Key(key_ctrl(`^`))
     }
     if b >= 32 && b <= 126 {
         return .Key(KeyEvent {

@@ -326,27 +326,57 @@ fn render_tabline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
     push_move(out, 1, 1)
     pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
     push_str(out, " ded ")
+
+    tl := ed.compute_tab_layout()
     mut used := 5
 
-    for i in 0..ed.buffers.len {
-        b := &ed.buffers[i]
-        is_active := i == ed.active_buf
-        dirty := if b.dirty { " ●" } else { "" }
-        label := f" {i + 1}:{b.display_name()}{dirty} "
-        lcols := str_cols(label.as_str())
-        if used + lcols >= ed.term_cols { break }
-        if is_active {
-            pen.apply(out, th.text, th.surface0, true, false, false, false, th.base)
-        } else {
-            pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+    if tl.has_left_overflow {
+        pen.apply(out, th.peach, th.mantle, true, false, false, false, th.base)
+        push_str(out, "‹")
+        used += 1
+    }
+
+    for si in 0..tl.slots.len {
+        slot := &tl.slots[si]
+        if si > 0 && slot.start_col > used {
+            pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
+            push_str(out, "│")
+            used += 1
         }
-        push_str(out, label.as_str())
-        used += lcols
+        tab_bg := if slot.active { th.surface0 } else { th.mantle }
+        lbl_fg := if slot.active { th.text } else { th.overlay }
+        pref := f" {slot.buf_idx + 1}:{slot.name}"
+        pen.apply(out, lbl_fg, tab_bg, slot.active, false, false, false, th.base)
+        push_str(out, pref.as_str())
+        if slot.dirty {
+            pen.apply(out, th.peach, tab_bg, slot.active, false, false, false, th.base)
+            push_str(out, " ●")
+        }
+        close_fg := if slot.active { th.red } else { th.overlay }
+        pen.apply(out, lbl_fg, tab_bg, false, false, false, false, th.base)
+        push_str(out, " ")
+        pen.apply(out, close_fg, tab_bg, slot.active, false, false, false, th.base)
+        push_str(out, "×")
+        pen.apply(out, lbl_fg, tab_bg, false, false, false, false, th.base)
+        push_str(out, " ")
+        used = slot.end_col
+    }
+
+    if tl.has_right_overflow && used < tl.counter_start_col {
+        pen.apply(out, th.peach, th.mantle, true, false, false, false, th.base)
+        push_str(out, "›")
+        used += 1
     }
 
     pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
-    if used < ed.term_cols {
-        push_spaces(out, ed.term_cols - used)
+    if used < tl.counter_start_col {
+        push_spaces(out, tl.counter_start_col - used)
+        used = tl.counter_start_col
+    }
+
+    if tl.counter_label.len > 0 && used < ed.term_cols {
+        pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+        push_str(out, tl.counter_label.as_str())
     }
     pen.reset(out)
 }
@@ -385,6 +415,19 @@ fn render_sidebar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         }
         node := &ed.tree.nodes[idx]
         is_sel := idx == ed.tree.selected
+        mut is_open := false
+        mut is_active := false
+        mut is_dirty := false
+        if !node.is_dir {
+            for bi in 0..ed.buffers.len {
+                b := &ed.buffers[bi]
+                if (b.abs_path.len > 0 && b.abs_path == node.path) || b.path == node.path {
+                    is_open = true
+                    if bi == ed.active_buf { is_active = true }
+                    if b.dirty { is_dirty = true }
+                }
+            }
+        }
         row_bg := if is_sel {
             if focused { th.sel_bg } else { th.surface0 }
         } else {
@@ -392,8 +435,12 @@ fn render_sidebar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         }
         row_fg := if node.is_dir {
             th.blue
+        } else if is_active {
+            th.mauve
         } else if is_sel {
             th.lavender
+        } else if is_open {
+            th.teal
         } else {
             th.text
         }
@@ -401,12 +448,18 @@ fn render_sidebar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         for _ in 0..node.depth { indent = f"{indent}  " }
         icon := if node.is_dir {
             if node.expanded { "▾ " } else { "▸ " }
+        } else if is_active {
+            "● "
+        } else if is_open {
+            "◦ "
         } else {
             "· "
         }
-        line := f"{indent}{icon}{node.name}"
+        dirty_s := if !node.is_dir && is_dirty { " ●" } else { "" }
+        line := f"{indent}{icon}{node.name}{dirty_s}"
         (clipped, cw) := truncate_utf8_cols(line.as_str(), inner_w, 4)
-        pen.apply(out, row_fg, row_bg, node.is_dir && (is_sel || node.expanded), false, false, false, th.base)
+        is_bold := (node.is_dir && (is_sel || node.expanded)) || is_active
+        pen.apply(out, row_fg, row_bg, is_bold, false, false, false, th.base)
         push_str(out, clipped.as_str())
         if cw < inner_w { push_spaces(out, inner_w - cw) }
         pen.apply(out, div_fg, th.base, false, false, false, false, th.base)
@@ -435,7 +488,7 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         push_spaces(out, area_w)
     }
 
-    eff_km := match ed.keymap { .Vim => "Vim", .Helix => "Helix (SE/US)" }
+    eff_km := match ed.keymap { .Vim => "Vim", .Helix => "Helix" }
     th_name := theme.theme_name(ed.theme_id)
     lig_name := cfg.ligature_mode_name(ed.ligatures)
     cur_name := cfg.cursor_mode_name(ed.cursor_mode)
@@ -460,20 +513,20 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
     mut actions_key: []string = [
         "Space f",
         "Space g",
+        "Space b",
         "Space e",
         "Ctrl+p ",
         "Space T",
-        "Space c",
         ":help  ",
         ":q     ",
     ]
     mut actions_desc: []string = [
         "Fuzzy file picker (split preview)",
         "Live workspace grep",
+        "Buffers picker (Ctrl+d to close)",
         "Toggle File Explorer sidebar",
         "Command Palette (all actions)",
         "Live-preview Theme Picker (10 themes)",
-        "Toggle language-aware line comments",
         "Keybinding & Ex command reference",
         "Quit editor",
     ]
@@ -708,7 +761,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
     bracket_match := if ed_mode == .Normal || ed_mode == .Visual || ed_mode == .Select {
         b.find_matching_bracket(cur)
     } else { .None }
-    search_matches := if ed.search_query.len > 0 {
+    search_matches := if ed.search_hl_active && ed.search_query.len > 0 {
         b.find_search_matches(ed.search_query.as_str())
     } else { [] }
 
@@ -925,6 +978,7 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         .SplitSelection => (" SPLIT ", th.peach),
         .Picker => (" PICKER ", th.lavender),
         .Tree => (" TREE ", th.teal),
+        .JumpWord => (" JUMP ", th.peach),
     }
 
     pen.apply(out, th.base, mode_bg, true, false, false, false, th.base)
@@ -957,11 +1011,17 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
     used_left += str_cols(left_info.as_str())
 
     (errs, warns) := ed.active_diagnostics_count()
-    lsp_s := if ed.lsp_client.is_running() {
+    lsp_running := ed.lsp_client.is_running()
+    lsp_head := if lsp_running {
         st := if ed.lsp_client.initialized { "" } else { "…" }
-        f"LSP:{ed.lsp_client.server_name}{st} E:{errs} W:{warns}"
+        f"LSP:{ed.lsp_client.server_name}{st}"
     } else {
         "LSP:off"
+    }
+    lsp_s := if lsp_running {
+        f"{lsp_head} E:{errs} W:{warns}"
+    } else {
+        lsp_head.clone()
     }
     pend_s := pending_label(ed.pending, ed.count)
     pend_part := if pend_s.len > 0 { f" [{pend_s}]" } else { "" }
@@ -984,7 +1044,8 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         .Off => "RAW",
     }
     eff_lay := layout.layout_short(ed.effective_layout())
-    right_info := f"{pend_part} {lsp_s} │ {eff_lay} │ {lig_badge} │ {tname} │ {lname} │ Ln {cur.line + 1}:{vis_col} │ {pct_s} "
+    tail_info := f" │ {eff_lay} │ {lig_badge} │ {tname} │ {lname} │ Ln {cur.line + 1}:{vis_col} │ {pct_s} "
+    right_info := f"{pend_part} {lsp_s}{tail_info}"
     r_cols := str_cols(right_info.as_str())
 
     mut gap := ed.term_cols - used_left - r_cols
@@ -992,9 +1053,39 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
     push_spaces(out, gap)
     if used_left + gap < ed.term_cols {
         avail := ed.term_cols - used_left - gap
-        (r_clipped, _) := truncate_utf8_cols(right_info.as_str(), avail, 4)
-        pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
-        push_str(out, r_clipped.as_str())
+        if avail >= r_cols {
+            if pend_part.len > 0 {
+                pen.apply(out, th.peach, th.surface0, true, false, false, false, th.base)
+                push_str(out, pend_part.as_str())
+            }
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, " ")
+            lsp_fg := if lsp_running && ed.lsp_client.initialized && errs == 0 && warns == 0 {
+                th.green
+            } else {
+                th.subtext
+            }
+            pen.apply(out, lsp_fg, th.surface0, false, false, false, false, th.base)
+            push_str(out, lsp_head.as_str())
+            if lsp_running {
+                pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+                push_str(out, " ")
+                err_fg := if errs > 0 { th.red } else { th.subtext }
+                pen.apply(out, err_fg, th.surface0, errs > 0, false, false, false, th.base)
+                push_str(out, f"E:{errs}".as_str())
+                pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+                push_str(out, " ")
+                warn_fg := if warns > 0 { th.yellow } else { th.subtext }
+                pen.apply(out, warn_fg, th.surface0, warns > 0, false, false, false, th.base)
+                push_str(out, f"W:{warns}".as_str())
+            }
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, tail_info.as_str())
+        } else {
+            (r_clipped, _) := truncate_utf8_cols(right_info.as_str(), avail, 4)
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, r_clipped.as_str())
+        }
     }
     pen.reset(out)
 }
@@ -1065,12 +1156,56 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
 
     if is_prompt_mode(ed.mode) {
         prefix := prompt_prefix(ed.mode)
+        mut badge := ""
+        mut badge_ok := false
+        if (ed.mode == .SearchForward || ed.mode == .SearchBackward) && ed.cmd_input.len > 0 {
+            matches := ed.buffers[ed.active_buf].find_search_matches(ed.cmd_input.as_str())
+            badge_ok = matches.len > 0
+            badge = if matches.len == 0 {
+                " no matches "
+            } else if matches.len == 1 {
+                " 1 match "
+            } else {
+                f" {matches.len} matches "
+            }
+        }
+        badge_cols := str_cols(badge.as_str())
+        max_input_w := if badge_cols > 0 && ed.term_cols > prefix.len + badge_cols + 4 {
+            ed.term_cols - prefix.len - badge_cols - 1
+        } else {
+            ed.term_cols - prefix.len
+        }
         pen.apply(out, th.peach, th.base, false, false, false, false, th.base)
         push_str(out, prefix.as_str())
         pen.apply(out, th.text, th.base, false, false, false, false, th.base)
-        (clipped, cw) := truncate_utf8_cols(ed.cmd_input.as_str(), ed.term_cols - prefix.len, 4)
+        (clipped, cw) := truncate_utf8_cols(ed.cmd_input.as_str(), max_input_w, 4)
         push_str(out, clipped.as_str())
-        if prefix.len + cw < ed.term_cols { push_spaces(out, ed.term_cols - prefix.len - cw) }
+        used_w := prefix.len + cw
+        if badge_cols > 0 && used_w + badge_cols < ed.term_cols {
+            push_spaces(out, ed.term_cols - used_w - badge_cols)
+            badge_fg := if badge_ok { th.teal } else { th.red }
+            pen.apply(out, badge_fg, th.surface0, true, false, false, false, th.base)
+            push_str(out, badge.as_str())
+        } else if used_w < ed.term_cols {
+            push_spaces(out, ed.term_cols - used_w)
+        }
+        pen.reset(out)
+        return
+    }
+
+    if ed.mode == .JumpWord {
+        mut rem := 0
+        for t in &ed.jump_word.targets {
+            if ed.jump_word.prefix.len == 0 || (t.label.len > 0 && t.label[0] == ed.jump_word.prefix[0]) {
+                rem += 1
+            }
+        }
+        pref_s := if ed.jump_word.prefix.len > 0 { f" [{ed.jump_word.prefix}]" } else { "" }
+        msg := f"gw jump{pref_s} · {rem} targets · Backspace/Esc to cancel"
+        pen.apply(out, th.peach, th.base, true, false, false, false, th.base)
+        (clipped, cw) := truncate_utf8_cols(msg.as_str(), ed.term_cols, 4)
+        push_str(out, clipped.as_str())
+        if cw < ed.term_cols { push_spaces(out, ed.term_cols - cw) }
         pen.reset(out)
         return
     }
@@ -1499,7 +1634,7 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
 }
 
 fn has_split_preview(ed: &ed_mod.Editor, p: &ed_mod.PickerState) -> bool {
-    is_preview_kind := p.kind == .Files || p.kind == .Grep || p.kind == .Diagnostics || p.kind == .Symbols || p.kind == .References
+    is_preview_kind := p.kind == .Files || p.kind == .Buffers || p.kind == .Grep || p.kind == .Diagnostics || p.kind == .Symbols || p.kind == .References
     is_preview_kind && ed.term_cols >= 90 && ed.preview.lines.len > 0
 }
 
@@ -1687,13 +1822,67 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                     }
                 }
             }
+            if w >= 46 {
+                hint_s := match p.kind {
+                    .Buffers => " Enter: open · Ctrl+d: close · Esc: cancel ",
+                    .Themes => " ↑↓: preview · Enter: apply · Esc: revert ",
+                    _ => " ↑↓: move · Enter: open · Ctrl+u: clear · Esc: cancel ",
+                }
+                if str_cols(hint_s) + 4 <= w {
+                    push_move(out, top_r + h - 1, left_c + 2)
+                    pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+                    push_str(out, hint_s)
+                }
+            }
             pen.reset(out)
         },
     }
 }
 
+fn render_jump_labels(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if ed.mode != .JumpWord { return }
+    sw := ed.sidebar_width()
+    gw := ed.gutter_width()
+    vh := ed.viewport_height()
+    b := &ed.buffers[ed.active_buf]
+    pref := ed.jump_word.prefix.as_str()
+
+    for t in &ed.jump_word.targets {
+        if pref.len > 0 && (t.label.len == 0 || t.label[0] != pref[0]) {
+            continue
+        }
+        sr := (t.line - b.scroll_y) + 2
+        sc := sw + (t.vis_col - b.scroll_x) + gw + 1
+        if sr < 2 || sr > vh + 1 || sc < sw + gw + 1 || sc > ed.term_cols {
+            continue
+        }
+        push_move(out, sr, sc)
+        if t.label.len == 1 {
+            pen.apply(out, th.base, th.peach, true, false, false, false, th.base)
+            push_str(out, t.label.as_str())
+        } else if t.label.len >= 2 {
+            if pref.len == 1 {
+                pen.apply(out, th.overlay, th.surface0, false, false, false, false, th.base)
+                push_str(out, &t.label[0..1])
+                if sc + 1 <= ed.term_cols {
+                    pen.apply(out, th.base, th.green, true, false, false, false, th.base)
+                    push_str(out, &t.label[1..2])
+                }
+            } else {
+                pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
+                push_str(out, &t.label[0..1])
+                if sc + 1 <= ed.term_cols {
+                    pen.apply(out, th.base, th.lavender, true, false, false, false, th.base)
+                    push_str(out, &t.label[1..2])
+                }
+            }
+        }
+    }
+    pen.reset(out)
+}
+
 fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
-    if ed.mode == .Picker || ed.mode == .Insert || ed.mode == .Tree || is_prompt_mode(ed.mode) {
+    if ed.mode == .Picker || ed.mode == .Insert || ed.mode == .Tree || ed.mode == .JumpWord || is_prompt_mode(ed.mode) {
         return
     }
     mut title := ""
@@ -1706,17 +1895,23 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
                 "f  Files",
                 "g  Live grep",
                 "b  Buffers",
+                "x  Close buf",
+                "X  Close others",
+                "Tab Prev buf",
+                "n  New buffer",
+                "1-9 Switch tab",
                 "P  Cmd palette",
-                "c  Comment line",
+                "c  Comment",
                 "y/p Clipboard",
-                "T  Theme picker",
-                "L  Layout/Locale",
+                "T  Theme",
+                "L  Layout",
                 "d  Diagnostics",
                 "s  Symbols",
                 "k  Hover",
                 "=  Format",
                 "/  Search",
                 "w  Save file",
+                "q  Quit",
             ]
         },
         .Goto => {
@@ -1728,6 +1923,7 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
                     "h  Line start",
                     "l  Line end",
                     "s  First non-blank",
+                    "w  Jump to word",
                     "d  Goto definition",
                     "r  References",
                     "n/p Next/Prev buffer",
@@ -1736,6 +1932,7 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
                 hints = [
                     "g  File start",
                     "cc Toggle comment",
+                    "w  Jump to word",
                     "d  Goto definition",
                     "r  References",
                     "t  Next buffer",
@@ -1758,21 +1955,45 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
         _ => { return },
     }
     if hints.len == 0 || ed.term_cols < 34 || ed.term_rows < 12 { return }
-    box_w := 28
-    box_h := hints.len + 2
+    two_col := hints.len > 10 && ed.term_cols >= 62
+    rows := if two_col { (hints.len + 1) / 2 } else { hints.len }
+    box_w := if two_col { 54 } else { 28 }
+    box_h := rows + 2
     top_r := ed.term_rows - 2 - box_h
     left_c := ed.term_cols - box_w
     if top_r < 2 || left_c < 1 { return }
 
     draw_box(out, top_r, left_c, box_w, box_h, title.as_str(), th, pen)
     inner_w := box_w - 2
-    for i in 0..hints.len {
-        push_move(out, top_r + 1 + i, left_c + 1)
-        pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
-        push_str(out, " ")
-        (clipped, cw) := truncate_utf8_cols(hints[i].as_str(), inner_w - 1, 4)
-        push_str(out, clipped.as_str())
-        if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+    if two_col {
+        col_w := inner_w / 2
+        for r in 0..rows {
+            push_move(out, top_r + 1 + r, left_c + 1)
+            pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
+            push_str(out, " ")
+            (c1, w1) := truncate_utf8_cols(hints[r].as_str(), col_w - 1, 4)
+            push_str(out, c1.as_str())
+            if 1 + w1 < col_w { push_spaces(out, col_w - 1 - w1) }
+
+            r2 := r + rows
+            if r2 < hints.len {
+                push_str(out, " ")
+                (c2, w2) := truncate_utf8_cols(hints[r2].as_str(), (inner_w - col_w) - 1, 4)
+                push_str(out, c2.as_str())
+                if 1 + w2 < (inner_w - col_w) { push_spaces(out, (inner_w - col_w) - 1 - w2) }
+            } else {
+                push_spaces(out, inner_w - col_w)
+            }
+        }
+    } else {
+        for i in 0..hints.len {
+            push_move(out, top_r + 1 + i, left_c + 1)
+            pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
+            push_str(out, " ")
+            (clipped, cw) := truncate_utf8_cols(hints[i].as_str(), inner_w - 1, 4)
+            push_str(out, clipped.as_str())
+            if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+        }
     }
     pen.reset(out)
 }
@@ -1830,6 +2051,7 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
         }
     } else {
         render_viewport(&mut out, ed, &th, &mut pen)
+        render_jump_labels(&mut out, ed, &th, &mut pen)
     }
     render_statusline(&mut out, ed, &th, &mut pen)
     render_command_bar(&mut out, ed, &th, &mut pen)
@@ -1885,7 +2107,7 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
         cstyle = resolve_cursor_style(ed.cursor_mode, ed.mode == .Insert)
     }
 
-    hide_cursor := (is_welcome || is_img) && ed.mode == .Normal
+    hide_cursor := ((is_welcome || is_img) && ed.mode == .Normal) || ed.mode == .JumpWord
     if !hide_cursor {
         push_move(&mut out, cur_row1, cur_col1)
         match cstyle {

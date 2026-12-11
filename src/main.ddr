@@ -18,7 +18,7 @@ const HELP_TEXT: string = """
 ded — Terminal-first modal code editor written in Dunder
 
 Usage:
-  ded [OPTIONS] [FILE ...]
+  ded [OPTIONS] [FILE[:LINE[:COL]] | DIR ...]
 
 Options:
   -k, --keymap <vim|helix>        Initial keymap mode (default: vim or config.toml)
@@ -42,12 +42,14 @@ Runtime Shortcuts & Config (~/.config/ded/config.toml):
   Ctrl+p / F1 / Space P     Open Command Palette
   Ctrl+b / Space e          Toggle File Explorer sidebar
   Space f / Space g         Fuzzy Files / Live Workspace Grep (with split preview)
+  Space b / Space x         Buffers Picker (Ctrl+d closes) / Close current buffer
+  Space Tab / Ctrl+^        Switch to previous/alternate buffer
   Space T / :theme          Open live-preview Theme Picker
   Space L / :layout         Keyboard layout & OS locale picker
   Space c / gcc             Toggle language-aware line comments
   Ctrl+n / C / Alt+C        Multi-cursor: next occurrence / cursor below / above
   :set ligatures=unicode|font|off   :set cursor=block|auto   :set images=auto|kitty|blocks
-  :locale   :config save   :help   :q
+  :bc / :bco / :wa   :locale   :config save   :help   :q
 """
 
 fn parse_keymap_name(s: &str) -> Option<ed_mod.KeymapMode> {
@@ -354,6 +356,11 @@ fn main() -> i32 {
         if lsp_ready || now - last_tick_ms >= 50 {
             last_tick_ms = now
             if ed.tick_lsp() {
+                dirty_render = true
+            }
+            if ed.status_msg.len > 0 && now - ed.status_time_ms >= 4000 {
+                ed.status_msg = ""
+                ed.status_is_err = false
                 dirty_render = true
             }
         }

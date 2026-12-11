@@ -37,6 +37,7 @@ pub enum EditorMode {
     SplitSelection,
     Picker,
     Tree,
+    JumpWord,
 }
 
 @derive(Eq)
@@ -136,6 +137,40 @@ pub struct PreviewState {
     lines: []string,
 }
 
+pub struct TabSlot {
+    buf_idx: i32,
+    start_col: i32,
+    end_col: i32,
+    close_col: i32,
+    name: string,
+    dirty: bool,
+    active: bool,
+}
+
+pub struct TabLayout {
+    slots: []TabSlot,
+    has_left_overflow: bool,
+    left_arrow_col: i32,
+    has_right_overflow: bool,
+    right_arrow_col: i32,
+    counter_label: string,
+    counter_start_col: i32,
+}
+
+pub struct JumpTarget {
+    line: i32,
+    col: i32,
+    end_col: i32,
+    vis_col: i32,
+    label: string,
+}
+
+pub struct JumpWordState {
+    targets: []JumpTarget,
+    prefix: string,
+    return_mode: EditorMode,
+}
+
 pub struct Editor {
     keymap: KeymapMode,
     mode: EditorMode,
@@ -143,6 +178,7 @@ pub struct Editor {
     count: i32,
     buffers: []buf.Buffer,
     active_buf: i32,
+    last_buf_id: i32,
     next_buf_id: i32,
     cwd: string,
     tab_width: i32,
@@ -168,8 +204,15 @@ pub struct Editor {
     last_find: Option<(rune, bool, bool)>,
     search_query: string,
     search_forward: bool,
+    search_hl_active: bool,
+    saved_search_query: string,
+    saved_search_hl: bool,
     cmd_input: string,
     cmd_cursor: i32,
+    cmd_history: []string,
+    search_history: []string,
+    history_idx: i32,
+    history_draft: string,
     status_msg: string,
     status_is_err: bool,
     status_time_ms: i64,
@@ -187,9 +230,16 @@ pub struct Editor {
     completion: CompletionState,
     hover: HoverState,
     picker: Option<PickerState>,
+    jump_word: JumpWordState,
     should_quit: bool,
     term_cols: i32,
     term_rows: i32,
+}
+
+const JUMP_ALPHABET: string = "fjdkslaghrueiwocmvntqpbyzx"
+
+fn is_jump_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b >= 128
 }
 
 fn ascii_lower_byte(b: u8) -> u8 {
@@ -299,6 +349,64 @@ fn trim_str(s: &str) -> string {
     mut end := s.len
     while end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t') { end -= 1 }
     (&s[start..end]).str()
+}
+
+fn ascii_lower_str(s: &str) -> string {
+    mut out := ""
+    for b in s.bytes() {
+        out += rune(i32(ascii_lower_byte(b))).str()
+    }
+    out
+}
+
+fn is_clean_welcome_scratch(b: &buf.Buffer) -> bool {
+    !b.dirty && b.path == "[scratch]" && b.line_count() == 1 && b.line_at(0).len == 0
+}
+
+fn parse_file_location(raw: &str) -> Option<(string, i32, i32)> {
+    if raw.len == 0 || fs.exists(raw) { return .None }
+    mut last_colon := -1
+    mut i := raw.len - 1
+    while i >= 0 {
+        if raw[i] == b':' {
+            last_colon = i
+            break
+        }
+        if raw[i] == b'/' || raw[i] == b'\\' { break }
+        i -= 1
+    }
+    if last_colon <= 0 || last_colon + 1 >= raw.len { return .None }
+    last_part := &raw[(last_colon + 1)..raw.len]
+    p_last := parse.integer(last_part.str())
+    if !p_last.ok || p_last.value < 1 { return .None }
+
+    // Check for path:line:col
+    mut prev_colon := -1
+    mut j := last_colon - 1
+    while j >= 0 {
+        if raw[j] == b':' {
+            prev_colon = j
+            break
+        }
+        if raw[j] == b'/' || raw[j] == b'\\' { break }
+        j -= 1
+    }
+    if prev_colon > 0 && prev_colon + 1 < last_colon {
+        mid_part := &raw[(prev_colon + 1)..last_colon]
+        p_mid := parse.integer(mid_part.str())
+        if p_mid.ok && p_mid.value >= 1 {
+            path_part := (&raw[0..prev_colon]).str()
+            if path_part.len > 0 && (fs.exists(path_part.as_str()) || !text.contains(path_part.as_str(), ":")) {
+                return .Some((path_part, i32(p_mid.value) - 1, i32(p_last.value) - 1))
+            }
+        }
+    }
+
+    path_part := (&raw[0..last_colon]).str()
+    if path_part.len > 0 && (fs.exists(path_part.as_str()) || !text.contains(path_part.as_str(), ":")) {
+        return .Some((path_part, i32(p_last.value) - 1, 0))
+    }
+    .None
 }
 
 fn skip_dir_name(name: &str) -> bool {
@@ -412,6 +520,7 @@ impl Editor {
             count: 0,
             buffers: [],
             active_buf: 0,
+            last_buf_id: 0,
             next_buf_id: 1,
             cwd: cwd,
             tab_width: 4,
@@ -437,8 +546,15 @@ impl Editor {
             last_find: .None,
             search_query: "",
             search_forward: true,
+            search_hl_active: false,
+            saved_search_query: "",
+            saved_search_hl: false,
             cmd_input: "",
             cmd_cursor: 0,
+            cmd_history: [],
+            search_history: [],
+            history_idx: -1,
+            history_draft: "",
             status_msg: "",
             status_is_err: false,
             status_time_ms: 0,
@@ -481,6 +597,11 @@ impl Editor {
                 anchor_col: 0,
             },
             picker: .None,
+            jump_word: JumpWordState {
+                targets: [],
+                prefix: "",
+                return_mode: .Normal,
+            },
             should_quit: false,
             term_cols: 80,
             term_rows: 24,
@@ -491,16 +612,34 @@ impl Editor {
             ed.next_buf_id = 2
             ed.show_welcome = true
         } else {
+            mut opened_dir := false
             for f in files {
-                ed.open_file(f.as_str(), false)
+                if fs.is_dir(f.as_str()) {
+                    abs_d := buf.resolve_abs_path(f.as_str())
+                    if abs_d.len > 0 {
+                        ed.cwd = abs_d
+                        ed.git_branch = git.detect_branch(ed.cwd.as_str())
+                    }
+                    opened_dir = true
+                } else {
+                    ed.open_file_or_location(f.as_str(), false)
+                }
             }
             if ed.buffers.len == 0 {
                 ed.buffers.push(buf.Buffer::empty(1))
                 ed.next_buf_id = 2
                 ed.show_welcome = true
+            } else {
+                ed.active_buf = 0
+                ed.refresh_git_diff_active()
             }
-            ed.active_buf = 0
-            ed.refresh_git_diff_active()
+            if opened_dir {
+                ed.tree.open = true
+                ed.refresh_tree()
+                if ed.show_welcome {
+                    ed.mode = .Tree
+                }
+            }
         }
         ed.ensure_lsp_for_active()
         ed
@@ -740,6 +879,29 @@ impl Editor {
         self.ensure_cursor_visible()
     }
 
+    pub fn open_file_or_location(&mut self, raw: &str, push_current_jump: bool) {
+        match parse_file_location(raw) {
+            .Some((fp, ln, col)) => {
+                before_len := self.buffers.len
+                self.open_file(fp.as_str(), push_current_jump)
+                if self.buffers.len >= before_len && !self.is_active_image() {
+                    b := &mut self.buffers[self.active_buf]
+                    max_l := if b.line_count() > 0 { b.line_count() - 1 } else { 0 }
+                    clamped_l := if ln < 0 { 0 } else if ln > max_l { max_l } else { ln }
+                    line_s := b.line_at(clamped_l)
+                    snapped_c := buf.snap_utf8_col(line_s, if col < 0 { 0 } else { col })
+                    pos := b.clamp_pos(buf.Pos { line: clamped_l, col: snapped_c }, self.mode == .Insert || self.keymap == .Helix)
+                    b.set_primary_cursor(pos)
+                    b.preferred_vis_col = buf.visual_col(b.line_at(pos.line), pos.col, self.tab_width)
+                    self.ensure_cursor_visible()
+                }
+            },
+            .None => {
+                self.open_file(raw, push_current_jump)
+            },
+        }
+    }
+
     pub fn open_file(&mut self, file_path: &str, push_current_jump: bool) {
         if push_current_jump && self.buffers.len > 0 {
             self.push_jump(self.current_location())
@@ -747,9 +909,13 @@ impl Editor {
         abs := buf.resolve_abs_path(file_path)
         for i in 0..self.buffers.len {
             if (abs.len > 0 && self.buffers[i].abs_path == abs) || self.buffers[i].path == file_path {
+                if i != self.active_buf && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+                    self.last_buf_id = self.buffers[self.active_buf].id
+                }
                 self.active_buf = i
                 self.mode = .Normal
                 self.pending = .None
+                self.show_welcome = false
                 self.ensure_lsp_for_active()
                 self.ensure_cursor_visible()
                 return
@@ -769,10 +935,13 @@ impl Editor {
                     new_buf.read_only = true
                     new_buf.uri = ""
                     self.next_buf_id += 1
-                    if self.buffers.len == 1 && !self.buffers[0].dirty && self.buffers[0].path == "[scratch]" && self.buffers[0].line_count() == 1 && self.buffers[0].line_at(0).len == 0 {
+                    if self.buffers.len == 1 && is_clean_welcome_scratch(&self.buffers[0]) {
                         self.buffers[0] = move new_buf
                         self.active_buf = 0
                     } else {
+                        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+                            self.last_buf_id = self.buffers[self.active_buf].id
+                        }
                         self.buffers.push(move new_buf)
                         self.active_buf = self.buffers.len - 1
                     }
@@ -794,10 +963,13 @@ impl Editor {
             .Ok(new_buf) => {
                 self.next_buf_id += 1
                 // If only buffer is an unmodified empty scratch buffer, replace it
-                if self.buffers.len == 1 && !self.buffers[0].dirty && self.buffers[0].path == "[scratch]" && self.buffers[0].line_count() == 1 && self.buffers[0].line_at(0).len == 0 {
+                if self.buffers.len == 1 && is_clean_welcome_scratch(&self.buffers[0]) {
                     self.buffers[0] = move new_buf
                     self.active_buf = 0
                 } else {
+                    if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+                        self.last_buf_id = self.buffers[self.active_buf].id
+                    }
                     self.buffers.push(move new_buf)
                     self.active_buf = self.buffers.len - 1
                 }
@@ -818,6 +990,9 @@ impl Editor {
     }
 
     pub fn new_scratch(&mut self) {
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
         b := buf.Buffer::empty(self.next_buf_id)
         self.next_buf_id += 1
         self.buffers.push(move b)
@@ -830,6 +1005,9 @@ impl Editor {
 
     pub fn switch_buffer(&mut self, idx: i32) {
         if idx < 0 || idx >= self.buffers.len { return }
+        if idx != self.active_buf && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
         self.active_buf = idx
         self.mode = .Normal
         self.pending = .None
@@ -838,6 +1016,22 @@ impl Editor {
         self.refresh_git_diff_active()
         self.ensure_lsp_for_active()
         self.ensure_cursor_visible()
+    }
+
+    pub fn switch_to_last_buffer(&mut self) {
+        if self.last_buf_id > 0 {
+            for i in 0..self.buffers.len {
+                if self.buffers[i].id == self.last_buf_id && i != self.active_buf {
+                    self.switch_buffer(i)
+                    return
+                }
+            }
+        }
+        if self.buffers.len > 1 {
+            self.prev_buffer()
+        } else {
+            self.set_status("No previous buffer", false)
+        }
     }
 
     pub fn next_buffer(&mut self) {
@@ -850,27 +1044,320 @@ impl Editor {
         self.switch_buffer((self.active_buf + self.buffers.len - 1) % self.buffers.len)
     }
 
-    pub fn close_buffer(&mut self, force: bool) {
-        if self.buffers[self.active_buf].dirty && !force {
-            self.set_status("Unsaved changes (use :bd! or :q!)", true)
-            return
+    pub fn compute_tab_layout(&self) -> TabLayout {
+        n := self.buffers.len
+        show_counter := n > 1 && self.term_cols >= 32
+        counter_label := if show_counter { f" {self.active_buf + 1}/{n} " } else { "" }
+        counter_w := counter_label.len
+        counter_start_col := if show_counter { self.term_cols - counter_w } else { self.term_cols }
+        avail := self.term_cols - 5 - counter_w
+        if n == 0 || avail <= 4 {
+            return TabLayout {
+                slots: [],
+                has_left_overflow: false,
+                left_arrow_col: -1,
+                has_right_overflow: false,
+                right_arrow_col: -1,
+                counter_label: counter_label,
+                counter_start_col: counter_start_col,
+            }
         }
-        uri := self.buffers[self.active_buf].uri.clone()
+
+        mut names: []string = []
+        mut prefix_ws: []i32 = []
+        mut dirty_ws: []i32 = []
+        mut widths: []i32 = []
+        for i in 0..n {
+            b := &self.buffers[i]
+            nm := b.display_name()
+            pref := f" {i + 1}:{nm}"
+            pw := buf.visual_col(pref.as_str(), pref.len, 4)
+            dw := if b.dirty { 2 } else { 0 }
+            tw := pw + dw + 3
+            names.push(move nm)
+            prefix_ws.push(pw)
+            dirty_ws.push(dw)
+            widths.push(tw)
+        }
+
+        act := if self.active_buf < 0 { 0 } else if self.active_buf >= n { n - 1 } else { self.active_buf }
+        mut ws := act
+        mut we := act + 1
+
+        while ws > 0 || we < n {
+            mut progressed := false
+            if we < n {
+                nwe := we + 1
+                mut need := if ws > 0 { 1 } else { 0 }
+                if nwe < n { need += 1 }
+                for k in ws..nwe {
+                    if k > ws { need += 1 }
+                    need += widths[k]
+                }
+                if need <= avail {
+                    we = nwe
+                    progressed = true
+                }
+            }
+            if ws > 0 {
+                nws := ws - 1
+                mut need := if nws > 0 { 1 } else { 0 }
+                if we < n { need += 1 }
+                for k in nws..we {
+                    if k > nws { need += 1 }
+                    need += widths[k]
+                }
+                if need <= avail {
+                    ws = nws
+                    progressed = true
+                }
+            }
+            if !progressed { break }
+        }
+
+        has_left := ws > 0
+        has_right := we < n
+        mut x := 5
+        left_arrow_col := if has_left { x } else { -1 }
+        if has_left { x += 1 }
+
+        mut slots: []TabSlot = []
+        for i in ws..we {
+            if i > ws { x += 1 }
+            w := widths[i]
+            pw := prefix_ws[i]
+            dw := dirty_ws[i]
+            slots.push(TabSlot {
+                buf_idx: i,
+                start_col: x,
+                end_col: x + w,
+                close_col: x + pw + dw + 1,
+                name: names[i].clone(),
+                dirty: self.buffers[i].dirty,
+                active: i == self.active_buf,
+            })
+            x += w
+        }
+        right_arrow_col := if has_right { x } else { -1 }
+
+        TabLayout {
+            slots: move slots,
+            has_left_overflow: has_left,
+            left_arrow_col: left_arrow_col,
+            has_right_overflow: has_right,
+            right_arrow_col: right_arrow_col,
+            counter_label: counter_label,
+            counter_start_col: counter_start_col,
+        }
+    }
+
+    fn dirty_summary(&self, skip_active: bool) -> string {
+        mut first := ""
+        mut count := 0
+        for i in 0..self.buffers.len {
+            if skip_active && i == self.active_buf { continue }
+            if self.buffers[i].dirty {
+                if count == 0 { first = self.buffers[i].display_name() }
+                count += 1
+            }
+        }
+        if count == 0 { "" }
+        else if count == 1 { first }
+        else { f"{first} (+{count - 1} more)" }
+    }
+
+    pub fn close_buffer_at(&mut self, idx: i32, force: bool) -> bool {
+        if idx < 0 || idx >= self.buffers.len { return false }
+        if self.buffers[idx].dirty && !force {
+            dname := self.buffers[idx].display_name()
+            self.set_status(f"Unsaved changes in {dname} — save with Ctrl+s or force with :bd!", true)
+            return false
+        }
+        if self.buffers.len == 1 {
+            if is_clean_welcome_scratch(&self.buffers[0]) {
+                self.show_welcome = true
+                self.set_status("No open buffers (use :q to quit)", false)
+                return false
+            }
+            closed_name := self.buffers[0].display_name()
+            uri := self.buffers[0].uri.clone()
+            img_key := if self.buffers[0].abs_path.len > 0 { self.buffers[0].abs_path.clone() } else { self.buffers[0].path.clone() }
+            if uri.len > 0 {
+                self.lsp_client.did_close(uri.as_str())
+            }
+            if img_key.len > 0 && self.kitty_uploaded_path == img_key {
+                self.kitty_uploaded_path = ""
+            }
+            self.buffers[0] = buf.Buffer::empty(self.next_buf_id)
+            self.next_buf_id += 1
+            self.active_buf = 0
+            self.last_buf_id = 0
+            self.show_welcome = true
+            if self.mode != .Picker { self.mode = .Normal }
+            self.pending = .None
+            self.dismiss_popups()
+            self.set_status(f"Closed {closed_name}", false)
+            return true
+        }
+
+        closed_id := self.buffers[idx].id
+        closed_name := self.buffers[idx].display_name()
+        uri := self.buffers[idx].uri.clone()
+        img_key := if self.buffers[idx].abs_path.len > 0 { self.buffers[idx].abs_path.clone() } else { self.buffers[idx].path.clone() }
+        was_active := idx == self.active_buf
+        prev_active_id := self.buffers[self.active_buf].id
+
         if uri.len > 0 {
             self.lsp_client.did_close(uri.as_str())
         }
-        if self.buffers.len == 1 {
-            self.should_quit = true
-            return
+        _ := self.buffers.remove(idx)
+
+        if img_key.len > 0 && self.kitty_uploaded_path == img_key {
+            mut still_used := false
+            for b in &self.buffers {
+                bk := if b.abs_path.len > 0 { b.abs_path.as_str() } else { b.path.as_str() }
+                if bk == img_key { still_used = true; break }
+            }
+            if !still_used { self.kitty_uploaded_path = "" }
         }
-        _ := self.buffers.remove(self.active_buf)
-        if self.active_buf >= self.buffers.len {
-            self.active_buf = self.buffers.len - 1
+
+        if !was_active {
+            mut found := 0
+            for i in 0..self.buffers.len {
+                if self.buffers[i].id == prev_active_id { found = i; break }
+            }
+            self.active_buf = found
+        } else {
+            mut next_idx := -1
+            if self.last_buf_id > 0 && self.last_buf_id != closed_id {
+                for i in 0..self.buffers.len {
+                    if self.buffers[i].id == self.last_buf_id { next_idx = i; break }
+                }
+            }
+            if next_idx < 0 {
+                next_idx = if idx >= self.buffers.len { self.buffers.len - 1 } else { idx }
+            }
+            self.active_buf = next_idx
         }
-        self.mode = .Normal
+        if self.last_buf_id == closed_id {
+            self.last_buf_id = 0
+        }
+        if self.mode != .Picker { self.mode = .Normal }
         self.pending = .None
         self.dismiss_popups()
+        self.refresh_git_diff_active()
+        self.ensure_lsp_for_active()
         self.ensure_cursor_visible()
+        self.set_status(f"Closed {closed_name}", false)
+        true
+    }
+
+    pub fn close_buffer(&mut self, force: bool) {
+        _ := self.close_buffer_at(self.active_buf, force)
+    }
+
+    pub fn close_other_buffers(&mut self, force: bool) {
+        if self.buffers.len <= 1 {
+            self.set_status("No other buffers to close", false)
+            return
+        }
+        keep_id := self.buffers[self.active_buf].id
+        mut closed := 0
+        mut skipped := 0
+        mut i := self.buffers.len - 1
+        while i >= 0 {
+            if self.buffers[i].id != keep_id {
+                if self.buffers[i].dirty && !force {
+                    skipped += 1
+                } else if self.close_buffer_at(i, force) {
+                    closed += 1
+                }
+            }
+            i -= 1
+        }
+        if skipped > 0 && closed > 0 {
+            self.set_status(f"Closed {closed} buffer(s) ({skipped} unsaved kept)", true)
+        } else if skipped > 0 {
+            self.set_status(f"Kept {skipped} unsaved buffer(s) (use :bco! to force)", true)
+        } else {
+            self.set_status(f"Closed {closed} other buffer(s)", false)
+        }
+    }
+
+    pub fn close_all_buffers(&mut self, force: bool) {
+        mut closed := 0
+        mut skipped := 0
+        mut i := self.buffers.len - 1
+        while i >= 0 {
+            if self.buffers.len == 1 && is_clean_welcome_scratch(&self.buffers[0]) {
+                break
+            }
+            if self.buffers[i].dirty && !force {
+                skipped += 1
+            } else if self.close_buffer_at(i, force) {
+                closed += 1
+            }
+            i -= 1
+        }
+        if skipped > 0 && closed > 0 {
+            self.set_status(f"Closed {closed} buffer(s) ({skipped} unsaved kept)", true)
+        } else if skipped > 0 {
+            self.set_status(f"Kept {skipped} unsaved buffer(s) (use :bca! to force)", true)
+        } else if closed > 0 {
+            self.set_status(f"Closed {closed} buffer(s)", false)
+        } else {
+            self.set_status("No open buffers to close", false)
+        }
+    }
+
+    pub fn save_all(&mut self) -> bool {
+        mut saved := 0
+        mut unnamed := 0
+        mut errors := 0
+        for i in 0..self.buffers.len {
+            if !self.buffers[i].dirty { continue }
+            if self.buffers[i].path.len == 0 || self.buffers[i].path[0] == b'[' {
+                unnamed += 1
+                continue
+            }
+            match self.buffers[i].save("") {
+                .Ok => {
+                    saved += 1
+                    uri := self.buffers[i].uri.clone()
+                    if uri.len > 0 && self.lsp_client.is_running() && self.lsp_client.initialized {
+                        if !self.lsp_client.opened_uris.contains(uri.clone()) {
+                            lang_id := hl.lsp_language_id(self.buffers[i].lang)
+                            body := self.buffers[i].full_text()
+                            self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), self.buffers[i].version, body.as_str())
+                            self.buffers[i].lsp_synced_version = self.buffers[i].version
+                        } else if self.buffers[i].lsp_synced_version != self.buffers[i].version {
+                            body := self.buffers[i].full_text()
+                            self.lsp_client.did_change(uri.as_str(), self.buffers[i].version, body.as_str())
+                            self.buffers[i].lsp_synced_version = self.buffers[i].version
+                        }
+                        self.lsp_client.did_save(uri.as_str())
+                    }
+                },
+                .Err(_) => {
+                    errors += 1
+                },
+            }
+        }
+        self.refresh_git_diff_active()
+        if errors > 0 {
+            self.set_status(f"Saved {saved} buffer(s) with {errors} error(s)", true)
+            return false
+        }
+        if unnamed > 0 {
+            self.set_status(f"Saved {saved} buffer(s) ({unnamed} unnamed buffer(s) skipped)", true)
+            return false
+        }
+        if saved == 0 {
+            self.set_status("All buffers already saved", false)
+        } else {
+            self.set_status(f"Saved {saved} buffer(s)", false)
+        }
+        true
     }
 
     pub fn save_active(&mut self, override_path: &str) -> bool {
@@ -908,6 +1395,7 @@ impl Editor {
   Ctrl+p / F1        Command Palette (run any action fast)
   Ctrl+b             Toggle File Explorer sidebar
   Ctrl+s             Save current buffer
+  Ctrl+^             Switch to previous/alternate buffer
   Ctrl+o / Ctrl+i    Jump list backward / forward
   Ctrl+Space         Trigger LSP completion (Insert mode)
 
@@ -915,7 +1403,12 @@ impl Editor {
   Space e            Toggle File Explorer sidebar
   Space f            Fuzzy file picker (with live split preview)
   Space g            Live workspace grep (with live split preview)
-  Space b            Open buffer picker
+  Space b            Open buffer picker (Ctrl+d closes highlighted buffer)
+  Space x / Space X  Close current buffer / close other buffers
+  Space Tab          Switch to previous/alternate buffer
+  Space n            New scratch buffer
+  Space 1..9         Switch directly to tab 1..9 (also Alt+1..9)
+  Space q            Quit editor
   Space P / Space ?  Command Palette
   Space d            Diagnostics picker
   Space s            LSP document symbols picker
@@ -953,11 +1446,12 @@ impl Editor {
   d / Alt+d          Delete (+yank) / delete without yank
   c / Alt+c          Change (+yank) / change without yank
   y / p / P / R      Yank / paste after / paste before / replace with yank
-  g (goto): gg ge gh gl gs gd gr gn gp
+  g (goto): gg ge gh gl gs gd gr gw gn gp
   m (match): mm mi<obj> ma<obj>   |   u / U (Undo / Redo)   |   [d / ]d
 
-## Ex Commands
-  :w [path]  :q  :q!  :wq  :x  :e <path>  :new  :bn  :bp  :bd
+## Ex Commands (Up/Down for history, Tab to complete)
+  :w [path]  :wa  :q  :q!  :qa  :wq  :wqa  :x  :e <path[:line[:col]]>
+  :new  :bn  :bp  :b#  :bd [N]  :bc [N]  :bco  :bca  :noh
   :tree  :grep [q]  :palette  :comment  :clip  :config save
   :keymap vim|helix   :theme [name]   :fmt   :lsp [restart|stop|info]
   :diag   :sym   :set ligatures=font|unicode|off|cursor=block|auto|bar|underline|[no]indentguides|[no]autopairs
@@ -970,13 +1464,15 @@ impl Editor {
         self.active_buf = self.buffers.len - 1
         self.mode = .Normal
         self.pending = .None
-        self.set_status("Help buffer opened (:bd to close)", false)
+        self.show_welcome = false
+        self.set_status("Help buffer opened (Space x or :bd to close)", false)
     }
 
     // --- Search ---
     pub fn run_search(&mut self, query: &str, forward: bool, move_cursor: bool) {
         self.search_query = query.str()
         self.search_forward = forward
+        self.search_hl_active = self.search_query.len > 0
         if self.search_query.len == 0 || !move_cursor { return }
         self.search_next(forward)
     }
@@ -986,6 +1482,7 @@ impl Editor {
             self.set_status("No search pattern", false)
             return
         }
+        self.search_hl_active = true
         b := &mut self.buffers[self.active_buf]
         matches := b.find_search_matches(self.search_query.as_str())
         if matches.len == 0 {
@@ -1672,7 +2169,13 @@ impl Editor {
             PickerEntry { label: "Explorer: Toggle File Sidebar", detail: "Space e / Ctrl+b", path: "", line: 0, col: 0, buf_idx: 2 },
             PickerEntry { label: "Files: Find File in Workspace", detail: "Space f", path: "", line: 0, col: 0, buf_idx: 3 },
             PickerEntry { label: "Grep: Search Text in Workspace", detail: "Space g", path: "", line: 0, col: 0, buf_idx: 4 },
-            PickerEntry { label: "Buffers: Switch Open Buffer", detail: "Space b", path: "", line: 0, col: 0, buf_idx: 5 },
+            PickerEntry { label: "Buffers: Switch / Close Open Buffer", detail: "Space b", path: "", line: 0, col: 0, buf_idx: 5 },
+            PickerEntry { label: "Buffer: Close Current Buffer", detail: "Space x / :bd", path: "", line: 0, col: 0, buf_idx: 22 },
+            PickerEntry { label: "Buffer: Close Other Buffers", detail: "Space X / :bco", path: "", line: 0, col: 0, buf_idx: 23 },
+            PickerEntry { label: "Buffer: Switch to Previous Buffer", detail: "Space Tab / :b#", path: "", line: 0, col: 0, buf_idx: 24 },
+            PickerEntry { label: "Buffer: New Scratch Buffer", detail: "Space n / :new", path: "", line: 0, col: 0, buf_idx: 25 },
+            PickerEntry { label: "File: Save Current Buffer", detail: "Ctrl+s / :w", path: "", line: 0, col: 0, buf_idx: 26 },
+            PickerEntry { label: "File: Save All Buffers", detail: ":wa", path: "", line: 0, col: 0, buf_idx: 27 },
             PickerEntry { label: "LSP: Document Symbols", detail: "Space s", path: "", line: 0, col: 0, buf_idx: 6 },
             PickerEntry { label: "LSP: Workspace Diagnostics", detail: "Space d", path: "", line: 0, col: 0, buf_idx: 7 },
             PickerEntry { label: "LSP: Format Document", detail: "Space =", path: "", line: 0, col: 0, buf_idx: 8 },
@@ -1688,7 +2191,9 @@ impl Editor {
             PickerEntry { label: "LSP: Restart Language Server", detail: ":lsp restart", path: "", line: 0, col: 0, buf_idx: 17 },
             PickerEntry { label: "Keyboard: Layout & System Locale", detail: "Space L / :layout", path: "", line: 0, col: 0, buf_idx: 20 },
             PickerEntry { label: "View: Cycle Image Mode (Auto / Kitty / Blocks / Off)", detail: ":set images=...", path: "", line: 0, col: 0, buf_idx: 21 },
+            PickerEntry { label: "Jump: Goto Word (gw)", detail: "gw", path: "", line: 0, col: 0, buf_idx: 29 },
             PickerEntry { label: "Help: Open Keybinding Reference", detail: ":help", path: "", line: 0, col: 0, buf_idx: 18 },
+            PickerEntry { label: "Editor: Quit", detail: "Space q / :q", path: "", line: 0, col: 0, buf_idx: 28 },
         ]
         self.start_picker(.Commands, "Command Palette", move items)
     }
@@ -1759,6 +2264,14 @@ impl Editor {
                 iname := img.image_protocol_name(self.image_protocol)
                 self.set_status(f"Images: {iname}", false)
             },
+            22 => { self.close_buffer(false) },
+            23 => { self.close_other_buffers(false) },
+            24 => { self.switch_to_last_buffer() },
+            25 => { self.new_scratch() },
+            26 => { _ := self.save_active("") },
+            27 => { _ := self.save_all() },
+            28 => { self.execute_command("q") },
+            29 => { self.start_jump_word() },
             _ => {},
         }
     }
@@ -1889,21 +2402,69 @@ impl Editor {
         self.start_picker(.Files, "Files", move items)
     }
 
-    pub fn open_buffer_picker(&mut self) {
+    fn build_buffer_picker_items(&self) -> []PickerEntry {
         mut items: []PickerEntry = []
         for i in 0..self.buffers.len {
             b := &self.buffers[i]
             dirty_mark := if b.dirty { " [+]" } else { "" }
+            act_prefix := if i == self.active_buf { "● active · " } else { "" }
             items.push(PickerEntry {
-                label: f"{b.display_name()}{dirty_mark}",
-                detail: f"{b.line_count()}L",
+                label: f"{i + 1}: {b.display_name()}{dirty_mark}",
+                detail: f"{act_prefix}{b.line_count()}L",
                 path: b.path.clone(),
                 line: b.cursor().line,
                 col: b.cursor().col,
                 buf_idx: i,
             })
         }
+        items
+    }
+
+    pub fn open_buffer_picker(&mut self) {
+        mut items := self.build_buffer_picker_items()
         self.start_picker(.Buffers, "Buffers", move items)
+        act := self.active_buf
+        match &mut self.picker {
+            .Some(p) => {
+                if act >= 0 && act < p.filtered.len {
+                    p.selected = act
+                }
+            },
+            .None => {},
+        }
+        self.update_picker_preview()
+    }
+
+    fn refresh_buffer_picker(&mut self, keep_query: string, keep_sel: i32) {
+        if self.buffers.len == 1 && self.show_welcome {
+            self.picker = .None
+            self.mode = .Normal
+            self.preview.lines.clear()
+            return
+        }
+        mut items := self.build_buffer_picker_items()
+        match &mut self.picker {
+            .Some(p) => {
+                p.items = move items
+                p.query = keep_query.clone()
+                p.selected = keep_sel
+            },
+            .None => { return },
+        }
+        self.update_picker_filter()
+        match &mut self.picker {
+            .Some(p) => {
+                if p.filtered.len == 0 {
+                    p.selected = 0
+                } else if keep_sel >= p.filtered.len {
+                    p.selected = p.filtered.len - 1
+                } else if keep_sel >= 0 {
+                    p.selected = keep_sel
+                }
+            },
+            .None => {},
+        }
+        self.update_picker_preview()
     }
 
     pub fn open_diag_picker(&mut self) {
@@ -2040,27 +2601,35 @@ impl Editor {
 
         if cmd == "w" || cmd == "write" {
             _ := self.save_active(arg.as_str())
-        } else if cmd == "q" || cmd == "quit" {
+        } else if cmd == "wa" || cmd == "wall" || cmd == "write-all" {
+            _ := self.save_all()
+        } else if cmd == "q" || cmd == "quit" || cmd == "qa" || cmd == "qall" {
             if self.any_dirty() {
-                self.set_status("Unsaved changes (use :q! to force quit)", true)
+                ds := self.dirty_summary(false)
+                self.set_status(f"Unsaved changes in {ds} — use :wa or :q!", true)
             } else {
                 self.should_quit = true
             }
-        } else if cmd == "q!" || cmd == "quit!" {
+        } else if cmd == "q!" || cmd == "quit!" || cmd == "qa!" || cmd == "qall!" {
             self.should_quit = true
+        } else if cmd == "wqa" || cmd == "xa" {
+            if self.save_all() && !self.any_dirty() {
+                self.should_quit = true
+            }
         } else if cmd == "wq" || cmd == "x" {
             if self.save_active(arg.as_str()) {
                 if !self.any_other_dirty() {
                     self.should_quit = true
                 } else {
-                    self.set_status("Other buffers have unsaved changes", true)
+                    ds := self.dirty_summary(true)
+                    self.set_status(f"Unsaved changes in {ds} — use :wqa or :q!", true)
                 }
             }
         } else if cmd == "e" || cmd == "edit" {
             if arg.len == 0 {
                 self.open_file_picker()
             } else {
-                self.open_file(arg.as_str(), true)
+                self.open_file_or_location(arg.as_str(), true)
             }
         } else if cmd == "new" || cmd == "enew" {
             self.new_scratch()
@@ -2068,13 +2637,45 @@ impl Editor {
             self.next_buffer()
         } else if cmd == "bp" || cmd == "bprev" {
             self.prev_buffer()
-        } else if cmd == "bd" || cmd == "bdelete" {
-            self.close_buffer(false)
-        } else if cmd == "bd!" {
-            self.close_buffer(true)
+        } else if cmd == "b#" {
+            self.switch_to_last_buffer()
+        } else if cmd == "bd" || cmd == "bdelete" || cmd == "bc" || cmd == "buffer-close" || cmd == "close" {
+            if arg.len > 0 {
+                n := parse.integer(arg)
+                if n.ok && n.value >= 1 && i32(n.value) <= self.buffers.len {
+                    _ := self.close_buffer_at(i32(n.value) - 1, false)
+                } else {
+                    self.set_status(f"No buffer {arg}", true)
+                }
+            } else {
+                self.close_buffer(false)
+            }
+        } else if cmd == "bd!" || cmd == "bdelete!" || cmd == "bc!" || cmd == "buffer-close!" || cmd == "close!" {
+            if arg.len > 0 {
+                n := parse.integer(arg)
+                if n.ok && n.value >= 1 && i32(n.value) <= self.buffers.len {
+                    _ := self.close_buffer_at(i32(n.value) - 1, true)
+                } else {
+                    self.set_status(f"No buffer {arg}", true)
+                }
+            } else {
+                self.close_buffer(true)
+            }
+        } else if cmd == "bco" || cmd == "buffer-close-others" || cmd == "bdother" || cmd == "only" {
+            self.close_other_buffers(false)
+        } else if cmd == "bco!" || cmd == "buffer-close-others!" || cmd == "bdother!" || cmd == "only!" {
+            self.close_other_buffers(true)
+        } else if cmd == "bca" || cmd == "buffer-close-all" || cmd == "bda" {
+            self.close_all_buffers(false)
+        } else if cmd == "bca!" || cmd == "buffer-close-all!" || cmd == "bda!" {
+            self.close_all_buffers(true)
+        } else if cmd == "noh" || cmd == "nohl" || cmd == "nohlsearch" {
+            self.search_hl_active = false
         } else if cmd == "b" || cmd == "buffer" {
             if arg.len == 0 {
                 self.open_buffer_picker()
+            } else if arg == "#" {
+                self.switch_to_last_buffer()
             } else {
                 n := parse.integer(arg)
                 if n.ok && n.value >= 1 && i32(n.value) <= self.buffers.len {
@@ -2600,6 +3201,38 @@ impl Editor {
             self.ensure_tree_visible()
             return
         }
+        if ev.key == .Home || ev.key == .Char(`g`) {
+            self.tree.selected = 0
+            self.ensure_tree_visible()
+            return
+        }
+        if ev.key == .End || ev.key == .Char(`G`) {
+            if self.tree.nodes.len > 0 {
+                self.tree.selected = self.tree.nodes.len - 1
+            }
+            self.ensure_tree_visible()
+            return
+        }
+        if ev.key == .PageDown || (ev.ctrl && ev.key == .Char(`d`)) {
+            vh := self.viewport_height()
+            step := if ev.ctrl { if vh > 2 { vh / 2 } else { 1 } } else { if vh > 2 { vh - 1 } else { 1 } }
+            if self.tree.nodes.len > 0 {
+                self.tree.selected += step
+                if self.tree.selected >= self.tree.nodes.len {
+                    self.tree.selected = self.tree.nodes.len - 1
+                }
+            }
+            self.ensure_tree_visible()
+            return
+        }
+        if ev.key == .PageUp || (ev.ctrl && ev.key == .Char(`u`)) {
+            vh := self.viewport_height()
+            step := if ev.ctrl { if vh > 2 { vh / 2 } else { 1 } } else { if vh > 2 { vh - 1 } else { 1 } }
+            self.tree.selected -= step
+            if self.tree.selected < 0 { self.tree.selected = 0 }
+            self.ensure_tree_visible()
+            return
+        }
         match ev.key {
             .Char(`q`) => {
                 self.tree.open = false
@@ -2638,10 +3271,11 @@ impl Editor {
 
     fn ensure_tree_visible(&mut self) {
         vh := self.viewport_height()
+        list_h := if vh > 1 { vh - 1 } else { 1 }
         if self.tree.selected < self.tree.scroll_y {
             self.tree.scroll_y = self.tree.selected
-        } else if self.tree.selected >= self.tree.scroll_y + vh {
-            self.tree.scroll_y = self.tree.selected - vh + 1
+        } else if self.tree.selected >= self.tree.scroll_y + list_h {
+            self.tree.scroll_y = self.tree.selected - list_h + 1
         }
         if self.tree.scroll_y < 0 { self.tree.scroll_y = 0 }
     }
@@ -3020,10 +3654,227 @@ impl Editor {
         self.buffers[self.active_buf].preferred_vis_col = buf.visual_col(self.buffers[self.active_buf].line_at(cur.line), cur.col, self.tab_width)
     }
 
+    pub fn start_prompt(&mut self, mode: EditorMode) {
+        self.mode = mode
+        self.cmd_input = ""
+        self.cmd_cursor = 0
+        self.history_idx = -1
+        self.history_draft = ""
+        self.dismiss_popups()
+        if mode == .SearchForward || mode == .SearchBackward {
+            self.saved_search_query = self.search_query.clone()
+            self.saved_search_hl = self.search_hl_active
+        }
+    }
+
+    fn sync_live_search(&mut self) {
+        if self.mode == .SearchForward || self.mode == .SearchBackward {
+            self.search_query = self.cmd_input.clone()
+            self.search_hl_active = self.cmd_input.len > 0
+        }
+    }
+
+    fn push_prompt_history(&mut self, is_cmd: bool, entry: string) {
+        if entry.len == 0 { return }
+        if is_cmd {
+            if self.cmd_history.len > 0 && self.cmd_history[self.cmd_history.len - 1] == entry {
+                return
+            }
+            self.cmd_history.push(entry.clone())
+            if self.cmd_history.len > 100 {
+                _ := self.cmd_history.remove(0)
+            }
+        } else {
+            if self.search_history.len > 0 && self.search_history[self.search_history.len - 1] == entry {
+                return
+            }
+            self.search_history.push(entry.clone())
+            if self.search_history.len > 100 {
+                _ := self.search_history.remove(0)
+            }
+        }
+    }
+
+    fn navigate_prompt_history(&mut self, dir: i32) {
+        is_cmd := self.mode == .Command
+        is_search := self.mode == .SearchForward || self.mode == .SearchBackward
+        if !is_cmd && !is_search { return }
+        hist_len := if is_cmd { self.cmd_history.len } else { self.search_history.len }
+        if hist_len == 0 { return }
+
+        if self.history_idx < 0 {
+            if dir >= 0 { return }
+            self.history_draft = self.cmd_input.clone()
+            self.history_idx = hist_len - 1
+        } else {
+            next_idx := self.history_idx + dir
+            if next_idx < 0 {
+                self.history_idx = 0
+            } else if next_idx >= hist_len {
+                self.history_idx = -1
+                self.cmd_input = self.history_draft.clone()
+                self.cmd_cursor = self.cmd_input.len
+                self.sync_live_search()
+                return
+            } else {
+                self.history_idx = next_idx
+            }
+        }
+        item := if is_cmd {
+            self.cmd_history[self.history_idx].clone()
+        } else {
+            self.search_history[self.history_idx].clone()
+        }
+        self.cmd_input = item
+        self.cmd_cursor = self.cmd_input.len
+        self.sync_live_search()
+    }
+
+    fn longest_common_prefix(items: &[]string) -> string {
+        if items.len == 0 { return "" }
+        mut pref := items[0].clone()
+        for i in 1..items.len {
+            cur := items[i].as_str()
+            mut k := 0
+            while k < pref.len && k < cur.len && pref[k] == cur[k] {
+                k += 1
+            }
+            k = buf.snap_utf8_col(pref.as_str(), k)
+            pref = (&pref[0..k]).str()
+        }
+        pref
+    }
+
+    fn complete_command_prompt(&mut self) {
+        if self.mode != .Command { return }
+        raw := self.cmd_input.clone()
+        mut sp := -1
+        for i in 0..raw.len {
+            if raw[i] == b' ' { sp = i; break }
+        }
+        mut candidates: []string = []
+        mut base_prefix := ""
+        mut arg_pref := ""
+        mut is_arg := false
+
+        if sp < 0 {
+            arg_pref = raw.clone()
+            all_cmds: []string = [
+                "w", "wa", "wq", "wqa", "q", "q!", "qa", "qa!", "x",
+                "e", "new", "b", "bn", "bp", "b#",
+                "bd", "bd!", "bc", "bc!", "bco", "bco!", "bca", "bca!",
+                "noh", "keymap", "theme", "layout", "locale", "fmt",
+                "diag", "sym", "tree", "grep", "palette", "comment",
+                "clip", "config", "lsp", "set", "help",
+            ]
+            for c in &all_cmds {
+                if text.starts_with(c.as_str(), arg_pref.as_str()) {
+                    candidates.push(c.clone())
+                }
+            }
+        } else {
+            is_arg = true
+            cmd_tok := (&raw[0..sp]).str()
+            base_prefix = f"{cmd_tok} "
+            arg_pref = (&raw[(sp + 1)..raw.len]).str()
+
+            if cmd_tok == "config" {
+                if text.starts_with("save", arg_pref.as_str()) { candidates.push("save") }
+            } else if cmd_tok == "lsp" {
+                opts: []string = ["restart", "stop", "info"]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+            } else if cmd_tok == "keymap" {
+                opts: []string = ["vim", "helix"]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+            } else if cmd_tok == "theme" || cmd_tok == "colorscheme" {
+                themes := theme.all_themes()
+                low_pref := ascii_lower_str(arg_pref.as_str())
+                for t in &themes {
+                    low_name := ascii_lower_str(t.name.as_str())
+                    if text.starts_with(low_name.as_str(), low_pref.as_str()) {
+                        candidates.push(move low_name)
+                    }
+                }
+            } else if cmd_tok == "layout" {
+                lays := layout.all_layouts()
+                for l in &lays {
+                    if text.starts_with(l.name.as_str(), arg_pref.as_str()) {
+                        candidates.push(l.name.clone())
+                    }
+                }
+            } else if cmd_tok == "set" {
+                opts: []string = [
+                    "number", "nonumber", "relativenumber", "norelativenumber",
+                    "tabwidth=", "ligatures=font", "ligatures=unicode", "ligatures=off",
+                    "cursor=block", "cursor=auto", "cursor=bar", "cursor=underline",
+                    "layout=", "images=auto", "images=kitty", "images=blocks", "images=off",
+                    "indentguides", "noindentguides", "autopairs", "noautopairs",
+                ]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+            } else if cmd_tok == "e" || cmd_tok == "edit" || cmd_tok == "w" || cmd_tok == "write" {
+                mut last_sl := -1
+                mut k := arg_pref.len - 1
+                while k >= 0 {
+                    if arg_pref[k] == b'/' { last_sl = k; break }
+                    k -= 1
+                }
+                dir_part := if last_sl >= 0 { (&arg_pref[0..(last_sl + 1)]).str() } else { "" }
+                file_pref := if last_sl >= 0 { (&arg_pref[(last_sl + 1)..arg_pref.len]).str() } else { arg_pref.clone() }
+                scan_dir := if dir_part.len > 0 { dir_part.clone() } else { self.cwd.clone() }
+                if .Ok(entries) := fs.list_dir(scan_dir.str()) {
+                    for ent in &entries {
+                        if ent == ".git" || ent == ".DS_Store" { continue }
+                        if text.starts_with(ent.as_str(), file_pref.as_str()) {
+                            full := path.join(scan_dir.str(), ent.clone())
+                            cand := if fs.is_dir(full.as_str()) {
+                                f"{dir_part}{ent}/"
+                            } else {
+                                f"{dir_part}{ent}"
+                            }
+                            candidates.push(move cand)
+                        }
+                    }
+                }
+                sort_strings(&mut candidates)
+            }
+        }
+
+        if candidates.len == 0 { return }
+        if candidates.len == 1 {
+            self.cmd_input = if is_arg { f"{base_prefix}{candidates[0]}" } else { candidates[0].clone() }
+            self.cmd_cursor = self.cmd_input.len
+            return
+        }
+        lcp := Editor::longest_common_prefix(&candidates)
+        if lcp.len > arg_pref.len {
+            self.cmd_input = if is_arg { f"{base_prefix}{lcp}" } else { lcp }
+            self.cmd_cursor = self.cmd_input.len
+        }
+        mut hint := "Completions:"
+        lim := if candidates.len > 6 { 6 } else { candidates.len }
+        for i in 0..lim {
+            hint += f" {candidates[i]}"
+        }
+        if candidates.len > 6 { hint += " …" }
+        self.set_status(hint, false)
+    }
+
     pub fn handle_prompt_key(&mut self, ev: term.KeyEvent) {
         if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
+            if self.mode == .SearchForward || self.mode == .SearchBackward {
+                self.search_query = self.saved_search_query.clone()
+                self.search_hl_active = self.saved_search_hl
+            }
             self.cmd_input = ""
             self.cmd_cursor = 0
+            self.history_idx = -1
+            self.history_draft = ""
             self.mode = .Normal
             return
         }
@@ -3032,14 +3883,72 @@ impl Editor {
             cur_mode := self.mode
             self.cmd_input = ""
             self.cmd_cursor = 0
+            self.history_idx = -1
+            self.history_draft = ""
             self.mode = .Normal
             match cur_mode {
-                .Command => { self.execute_command(input.as_str()) },
-                .SearchForward => { self.run_search(input.as_str(), true, true) },
-                .SearchBackward => { self.run_search(input.as_str(), false, true) },
+                .Command => {
+                    self.push_prompt_history(true, input.clone())
+                    self.execute_command(input.as_str())
+                },
+                .SearchForward => {
+                    self.push_prompt_history(false, input.clone())
+                    self.run_search(input.as_str(), true, true)
+                },
+                .SearchBackward => {
+                    self.push_prompt_history(false, input.clone())
+                    self.run_search(input.as_str(), false, true)
+                },
                 .SelectMatches => { self.select_matches_in_selections(input.as_str()) },
                 .SplitSelection => { self.split_selections_by(input.as_str()) },
                 _ => {},
+            }
+            return
+        }
+        if ev.key == .Up || (ev.ctrl && ev.key == .Char(`p`)) {
+            self.navigate_prompt_history(-1)
+            return
+        }
+        if ev.key == .Down || (ev.ctrl && ev.key == .Char(`n`)) {
+            self.navigate_prompt_history(1)
+            return
+        }
+        if ev.key == .Tab && self.mode == .Command {
+            self.complete_command_prompt()
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`a`) {
+            self.cmd_cursor = 0
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`e`) {
+            self.cmd_cursor = self.cmd_input.len
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`u`) {
+            s := self.cmd_input.as_str()
+            self.cmd_input = (&s[self.cmd_cursor..s.len]).str()
+            self.cmd_cursor = 0
+            self.sync_live_search()
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`k`) {
+            s := self.cmd_input.as_str()
+            self.cmd_input = (&s[0..self.cmd_cursor]).str()
+            self.sync_live_search()
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`w`) {
+            if self.cmd_cursor > 0 {
+                s := self.cmd_input.as_str()
+                mut c := self.cmd_cursor
+                while c > 0 && s[c - 1] == b' ' { c -= 1 }
+                while c > 0 && s[c - 1] != b' ' {
+                    c = buf.prev_char_col(s, c)
+                }
+                self.cmd_input = f"{&s[0..c]}{&s[self.cmd_cursor..s.len]}"
+                self.cmd_cursor = c
+                self.sync_live_search()
             }
             return
         }
@@ -3049,8 +3958,22 @@ impl Editor {
                 s := self.cmd_input.as_str()
                 self.cmd_input = f"{&s[0..prev_c]}{&s[self.cmd_cursor..s.len]}"
                 self.cmd_cursor = prev_c
+                self.sync_live_search()
             } else if self.cmd_input.len == 0 {
+                if self.mode == .SearchForward || self.mode == .SearchBackward {
+                    self.search_query = self.saved_search_query.clone()
+                    self.search_hl_active = self.saved_search_hl
+                }
                 self.mode = .Normal
+            }
+            return
+        }
+        if ev.key == .Delete {
+            if self.cmd_cursor < self.cmd_input.len {
+                nxt_c := buf.next_char_col(self.cmd_input.as_str(), self.cmd_cursor)
+                s := self.cmd_input.as_str()
+                self.cmd_input = f"{&s[0..self.cmd_cursor]}{&s[nxt_c..s.len]}"
+                self.sync_live_search()
             }
             return
         }
@@ -3071,6 +3994,7 @@ impl Editor {
                     s := self.cmd_input.as_str()
                     self.cmd_input = f"{&s[0..self.cmd_cursor]}{ins}{&s[self.cmd_cursor..s.len]}"
                     self.cmd_cursor += ins.len
+                    self.sync_live_search()
                 }
             },
             _ => {},
@@ -3094,6 +4018,95 @@ impl Editor {
         }
         if ev.key == .Enter {
             self.confirm_picker()
+            return
+        }
+        if (ev.ctrl && (ev.key == .Char(`d`) || ev.key == .Char(`x`))) || ev.key == .Delete {
+            mut is_bufs := false
+            mut target_idx := -1
+            mut cur_q := ""
+            mut cur_sel := 0
+            match &self.picker {
+                .Some(p) => {
+                    if p.kind == .Buffers {
+                        is_bufs = true
+                        cur_q = p.query.clone()
+                        cur_sel = p.selected
+                        if p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                            target_idx = p.items[p.filtered[p.selected]].buf_idx
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if is_bufs {
+                if target_idx >= 0 && self.close_buffer_at(target_idx, false) {
+                    self.refresh_buffer_picker(cur_q, cur_sel)
+                }
+                return
+            }
+        }
+        if ev.ctrl && ev.key == .Char(`u`) {
+            mut changed := false
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.query.len > 0 {
+                        p.query = ""
+                        p.selected = 0
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            if changed { self.update_picker_filter() }
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`w`) {
+            mut changed := false
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.query.len > 0 {
+                        s := p.query.as_str()
+                        mut c := s.len
+                        while c > 0 && s[c - 1] == b' ' { c -= 1 }
+                        while c > 0 && s[c - 1] != b' ' {
+                            c = buf.prev_char_col(s, c)
+                        }
+                        p.query = (&s[0..c]).str()
+                        p.selected = 0
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            if changed { self.update_picker_filter() }
+            return
+        }
+        if ev.key == .PageDown {
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.filtered.len > 0 {
+                        p.selected += 10
+                        if p.selected >= p.filtered.len { p.selected = p.filtered.len - 1 }
+                    }
+                },
+                .None => {},
+            }
+            self.apply_picker_live_preview()
+            self.update_picker_preview()
+            return
+        }
+        if ev.key == .PageUp {
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.filtered.len > 0 {
+                        p.selected -= 10
+                        if p.selected < 0 { p.selected = 0 }
+                    }
+                },
+                .None => {},
+            }
+            self.apply_picker_live_preview()
+            self.update_picker_preview()
             return
         }
         if ev.key == .Down || (ev.ctrl && ev.key == .Char(`n`)) || (ev.ctrl && ev.key == .Char(`j`)) {
@@ -3157,31 +4170,278 @@ impl Editor {
         }
     }
 
+    pub fn start_jump_word(&mut self) {
+        if self.show_welcome || self.is_active_image() { return }
+        vh := self.viewport_height()
+        cc := self.code_cols()
+        tw := self.tab_width
+        b := &self.buffers[self.active_buf]
+        cur := b.cursor()
+        cur_vis := buf.visual_col(b.line_at(cur.line), cur.col, tw)
+        end_row := if b.scroll_y + vh < b.line_count() { b.scroll_y + vh } else { b.line_count() }
+
+        mut cands: []JumpTarget = []
+        mut dists: []i32 = []
+        mut order: []i32 = []
+
+        mut r := b.scroll_y
+        if r < 0 { r = 0 }
+        while r < end_row {
+            ls := b.line_at(r)
+            mut vis := 0
+            mut bi := 0
+            while bi < ls.len {
+                nxt := buf.next_char_col(ls, bi)
+                cw := buf.char_display_width(ls, bi, nxt, vis, tw)
+                if is_jump_word_byte(ls[bi]) && (bi == 0 || !is_jump_word_byte(ls[bi - 1])) {
+                    mut w_end := nxt
+                    while w_end < ls.len && is_jump_word_byte(ls[w_end]) {
+                        w_end = buf.next_char_col(ls, w_end)
+                    }
+                    if vis >= b.scroll_x && vis < b.scroll_x + cc {
+                        dl := if r >= cur.line { r - cur.line } else { cur.line - r }
+                        dc := if vis >= cur_vis { vis - cur_vis } else { cur_vis - vis }
+                        order.push(cands.len)
+                        dists.push(dl * 40 + dc)
+                        cands.push(JumpTarget {
+                            line: r,
+                            col: bi,
+                            end_col: w_end,
+                            vis_col: vis,
+                            label: "",
+                        })
+                    }
+                }
+                vis += cw
+                bi = nxt
+            }
+            r += 1
+        }
+
+        if cands.len == 0 {
+            self.set_status("No visible words to jump to", false)
+            return
+        }
+
+        // Insertion sort indices by distance from primary cursor
+        mut i := 1
+        while i < order.len {
+            key_idx := order[i]
+            key_dist := dists[key_idx]
+            mut j := i - 1
+            while j >= 0 && dists[order[j]] > key_dist {
+                order[j + 1] = order[j]
+                j -= 1
+            }
+            order[j + 1] = key_idx
+            i += 1
+        }
+
+        a_len := JUMP_ALPHABET.len
+        max_targets := a_len * a_len
+        n := if order.len > max_targets { max_targets } else { order.len }
+
+        mut single_cnt := n
+        if n > a_len {
+            mut prefix_cnt := (n - a_len + a_len - 2) / (a_len - 1)
+            if prefix_cnt > a_len { prefix_cnt = a_len }
+            single_cnt = a_len - prefix_cnt
+        }
+
+        mut targets: []JumpTarget = []
+        targets.reserve(n)
+        for ti in 0..n {
+            src := &cands[order[ti]]
+            lbl := if ti < single_cnt {
+                rune(i32(JUMP_ALPHABET[ti])).str()
+            } else {
+                off := ti - single_cnt
+                p1 := single_cnt + (off / a_len)
+                p2 := off % a_len
+                c1 := rune(i32(JUMP_ALPHABET[p1]))
+                c2 := rune(i32(JUMP_ALPHABET[p2]))
+                f"{c1}{c2}"
+            }
+            targets.push(JumpTarget {
+                line: src.line,
+                col: src.col,
+                end_col: src.end_col,
+                vis_col: src.vis_col,
+                label: lbl,
+            })
+        }
+
+        ret_mode := self.mode
+        self.jump_word = JumpWordState {
+            targets: move targets,
+            prefix: "",
+            return_mode: ret_mode,
+        }
+        self.mode = .JumpWord
+        self.pending = .None
+        self.count = 0
+        self.dismiss_popups()
+    }
+
+    pub fn cancel_jump_word(&mut self) {
+        self.mode = self.jump_word.return_mode
+        self.jump_word.targets.clear()
+        self.jump_word.prefix = ""
+    }
+
+    pub fn handle_jump_word_key(&mut self, ev: term.KeyEvent) {
+        if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
+            self.cancel_jump_word()
+            return
+        }
+        if ev.key == .Backspace {
+            if self.jump_word.prefix.len > 0 {
+                self.jump_word.prefix = ""
+            } else {
+                self.cancel_jump_word()
+            }
+            return
+        }
+        match ev.key {
+            .Char(ch) => {
+                if ev.ctrl || ev.alt { return }
+                low_ch := if ch >= `A` && ch <= `Z` {
+                    rune(i32(ch) + 32)
+                } else {
+                    ch
+                }
+                next_pref := f"{self.jump_word.prefix}{low_ch}"
+                mut found_idx := -1
+                mut match_count := 0
+                for i in 0..self.jump_word.targets.len {
+                    lbl := self.jump_word.targets[i].label.as_str()
+                    if lbl == next_pref {
+                        found_idx = i
+                        break
+                    }
+                    if text.starts_with(lbl, next_pref.as_str()) {
+                        match_count += 1
+                    }
+                }
+                if found_idx >= 0 {
+                    t_line := self.jump_word.targets[found_idx].line
+                    t_col := self.jump_word.targets[found_idx].col
+                    ret_mode := self.jump_word.return_mode
+                    self.push_jump(self.current_location())
+                    b := &mut self.buffers[self.active_buf]
+                    pos := b.clamp_pos(buf.Pos { line: t_line, col: t_col }, ret_mode == .Insert || self.keymap == .Helix || ret_mode == .Visual)
+                    if ret_mode == .Select {
+                        b.selections[b.primary].head = pos
+                    } else if ret_mode == .Visual || ret_mode == .VisualLine {
+                        b.selections[0].head = pos
+                    } else {
+                        b.set_primary_cursor(pos)
+                    }
+                    b.preferred_vis_col = buf.visual_col(b.line_at(pos.line), pos.col, self.tab_width)
+                    self.mode = ret_mode
+                    self.jump_word.targets.clear()
+                    self.jump_word.prefix = ""
+                    self.ensure_cursor_visible()
+                } else if match_count > 0 {
+                    self.jump_word.prefix = next_pref
+                } else {
+                    self.cancel_jump_word()
+                    self.set_status("Jump cancelled", false)
+                }
+            },
+            _ => {},
+        }
+    }
+
     pub fn handle_mouse(&mut self, ev: term.MouseEvent) {
-        if self.mode == .Picker { return }
+        if self.mode == .JumpWord {
+            self.cancel_jump_word()
+        }
+        if self.mode == .Picker {
+            if ev.kind == .ScrollUp {
+                match &mut self.picker {
+                    .Some(p) => {
+                        if p.filtered.len > 0 && p.selected > 0 {
+                            p.selected -= 1
+                        }
+                    },
+                    .None => {},
+                }
+                self.apply_picker_live_preview()
+                self.update_picker_preview()
+            } else if ev.kind == .ScrollDown {
+                match &mut self.picker {
+                    .Some(p) => {
+                        if p.filtered.len > 0 && p.selected + 1 < p.filtered.len {
+                            p.selected += 1
+                        }
+                    },
+                    .None => {},
+                }
+                self.apply_picker_live_preview()
+                self.update_picker_preview()
+            }
+            return
+        }
+        sw := self.sidebar_width()
         match ev.kind {
             .ScrollUp => {
+                if sw > 0 && ev.col < sw {
+                    self.tree.scroll_y -= 3
+                    if self.tree.scroll_y < 0 { self.tree.scroll_y = 0 }
+                    return
+                }
                 b := &mut self.buffers[self.active_buf]
                 b.scroll_y -= 3
                 if b.scroll_y < 0 { b.scroll_y = 0 }
             },
             .ScrollDown => {
+                if sw > 0 && ev.col < sw {
+                    list_h := if self.viewport_height() > 1 { self.viewport_height() - 1 } else { 1 }
+                    max_ty := if self.tree.nodes.len > list_h { self.tree.nodes.len - list_h } else { 0 }
+                    self.tree.scroll_y += 3
+                    if self.tree.scroll_y > max_ty { self.tree.scroll_y = max_ty }
+                    return
+                }
                 b := &mut self.buffers[self.active_buf]
                 b.scroll_y += 3
                 max_sy := if b.line_count() > 1 { b.line_count() - 1 } else { 0 }
                 if b.scroll_y > max_sy { b.scroll_y = max_sy }
             },
-            .LeftDown => {
+            .LeftDown | .MiddleDown => {
                 if ev.row == 0 {
-                    // Clicking tab bar cycles buffers when multiple open
-                    if self.buffers.len > 1 { self.next_buffer() }
+                    tl := self.compute_tab_layout()
+                    if ev.kind == .LeftDown {
+                        if tl.has_left_overflow && ev.col == tl.left_arrow_col {
+                            self.prev_buffer()
+                            return
+                        }
+                        if tl.has_right_overflow && ev.col == tl.right_arrow_col {
+                            self.next_buffer()
+                            return
+                        }
+                    }
+                    for slot in &tl.slots {
+                        if ev.col >= slot.start_col && ev.col < slot.end_col {
+                            if ev.kind == .MiddleDown || ev.col == slot.close_col {
+                                _ := self.close_buffer_at(slot.buf_idx, false)
+                            } else {
+                                self.switch_buffer(slot.buf_idx)
+                            }
+                            return
+                        }
+                    }
                     return
                 }
+                if ev.kind == .MiddleDown { return }
                 vh := self.viewport_height()
                 if ev.row >= 1 && ev.row <= vh {
-                    sw := self.sidebar_width()
                     if sw > 0 && ev.col < sw {
-                        idx := self.tree.scroll_y + (ev.row - 1)
+                        if ev.row == 1 {
+                            self.mode = .Tree
+                            return
+                        }
+                        idx := self.tree.scroll_y + (ev.row - 2)
                         if idx >= 0 && idx < self.tree.nodes.len {
                             self.tree.selected = idx
                             self.mode = .Tree
