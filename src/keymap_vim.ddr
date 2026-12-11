@@ -1,0 +1,1090 @@
+capability filesystem, process, unsafe
+
+import .buffer as buf
+import .editor as ed_mod
+import .layout as layout
+import .term as term
+
+fn eff_count(ed: &mut ed_mod.Editor) -> i32 {
+    c := if ed.count > 0 { ed.count } else { 1 }
+    ed.count = 0
+    c
+}
+
+fn is_blank_line(s: &str) -> bool {
+    for b in s.bytes() {
+        if b != b' ' && b != b'\t' { return false }
+    }
+    true
+}
+
+fn prev_paragraph(b: &buf.Buffer, start_line: i32, count: i32) -> buf.Pos {
+    mut r := start_line
+    for _ in 0..count {
+        if r <= 0 { r = 0; break }
+        r -= 1
+        while r > 0 && is_blank_line(b.line_at(r)) { r -= 1 }
+        while r > 0 && !is_blank_line(b.line_at(r - 1)) { r -= 1 }
+    }
+    buf.Pos { line: r, col: 0 }
+}
+
+fn next_paragraph(b: &buf.Buffer, start_line: i32, count: i32) -> buf.Pos {
+    mut r := start_line
+    max_r := b.line_count() - 1
+    for _ in 0..count {
+        if r >= max_r { r = max_r; break }
+        r += 1
+        while r < max_r && is_blank_line(b.line_at(r)) { r += 1 }
+        while r < max_r && !is_blank_line(b.line_at(r + 1)) { r += 1 }
+        if r < max_r { r += 1 }
+    }
+    buf.Pos { line: r, col: 0 }
+}
+
+fn move_vert(b: &mut buf.Buffer, delta: i32, tab_width: i32, inclusive_eol: bool) -> buf.Pos {
+    cur := b.cursor()
+    mut nr := cur.line + delta
+    if nr < 0 { nr = 0 }
+    if nr >= b.line_count() { nr = b.line_count() - 1 }
+    vis := b.preferred_vis_col
+    raw_c := buf.byte_col_from_visual(b.line_at(nr), vis, tab_width)
+    nc := buf.clamp_col(b.line_at(nr), raw_c, inclusive_eol)
+    buf.Pos { line: nr, col: nc }
+}
+
+fn apply_motion_pos(ed: &mut ed_mod.Editor, ch: rune, count: i32) -> Option<(buf.Pos, bool, bool)> {
+    // Returns (target_pos, is_linewise, is_inclusive_end)
+    b := &mut ed.buffers[ed.active_buf]
+    cur := b.cursor()
+    tw := ed.tab_width
+    match ch {
+        `h` => {
+            c := mut_col_left(b.line_at(cur.line), cur.col, count)
+            b.preferred_vis_col = buf.visual_col(b.line_at(cur.line), c, tw)
+            .Some((buf.Pos { line: cur.line, col: c }, false, false))
+        },
+        `l` => {
+            c := mut_col_right(b.line_at(cur.line), cur.col, count, ed.mode == .Visual)
+            b.preferred_vis_col = buf.visual_col(b.line_at(cur.line), c, tw)
+            .Some((buf.Pos { line: cur.line, col: c }, false, false))
+        },
+        `j` => {
+            np := move_vert(b, count, tw, ed.mode == .Visual)
+            .Some((np, true, false))
+        },
+        `k` => {
+            np := move_vert(b, -count, tw, ed.mode == .Visual)
+            .Some((np, true, false))
+        },
+        `0` => {
+            b.preferred_vis_col = 0
+            .Some((buf.Pos { line: cur.line, col: 0 }, false, false))
+        },
+        `^` => {
+            c := b.first_non_blank(cur.line)
+            b.preferred_vis_col = buf.visual_col(b.line_at(cur.line), c, tw)
+            .Some((buf.Pos { line: cur.line, col: c }, false, false))
+        },
+        `$` => {
+            line_s := b.line_at(cur.line)
+            end_c := if ed.mode == .Visual || ed.pending != .None {
+                line_s.len
+            } else {
+                buf.clamp_col(line_s, line_s.len, false)
+            }
+            b.preferred_vis_col = buf.visual_col(line_s, end_c, tw)
+            .Some((buf.Pos { line: cur.line, col: end_c }, false, true))
+        },
+        `w` | `W` => {
+            big := ch == `W`
+            mut p := cur
+            for _ in 0..count { p = b.move_word_forward(p, big) }
+            p = b.clamp_pos(p, ed.mode == .Visual || ed.pending != .None)
+            b.preferred_vis_col = buf.visual_col(b.line_at(p.line), p.col, tw)
+            .Some((p, false, false))
+        },
+        `b` | `B` => {
+            big := ch == `B`
+            mut p := cur
+            for _ in 0..count { p = b.move_word_backward(p, big) }
+            b.preferred_vis_col = buf.visual_col(b.line_at(p.line), p.col, tw)
+            .Some((p, false, false))
+        },
+        `e` | `E` => {
+            big := ch == `E`
+            mut p := cur
+            for _ in 0..count { p = b.move_word_end(p, big) }
+            b.preferred_vis_col = buf.visual_col(b.line_at(p.line), p.col, tw)
+            .Some((p, false, true))
+        },
+        `G` => {
+            target_r := if count > 1 {
+                if count - 1 < b.line_count() { count - 1 } else { b.line_count() - 1 }
+            } else if ed.count == 0 {
+                b.line_count() - 1
+            } else { 0 }
+            c := b.first_non_blank(target_r)
+            b.preferred_vis_col = buf.visual_col(b.line_at(target_r), c, tw)
+            .Some((buf.Pos { line: target_r, col: c }, true, false))
+        },
+        `%` => {
+            match b.find_matching_bracket(cur) {
+                .Some(mp) => {
+                    b.preferred_vis_col = buf.visual_col(b.line_at(mp.line), mp.col, tw)
+                    .Some((mp, false, true))
+                },
+                .None => .None,
+            }
+        },
+        `{` => {
+            p := prev_paragraph(b, cur.line, count)
+            b.preferred_vis_col = 0
+            .Some((p, true, false))
+        },
+        `}` => {
+            p := next_paragraph(b, cur.line, count)
+            b.preferred_vis_col = 0
+            .Some((p, true, false))
+        },
+        _ => .None,
+    }
+}
+
+fn mut_col_left(line: &str, col: i32, count: i32) -> i32 {
+    mut c := col
+    for _ in 0..count {
+        if c <= 0 { break }
+        c = buf.prev_char_col(line, c)
+    }
+    c
+}
+
+fn mut_col_right(line: &str, col: i32, count: i32, inclusive_eol: bool) -> i32 {
+    mut c := col
+    max_c := if inclusive_eol { line.len } else { buf.clamp_col(line, line.len, false) }
+    for _ in 0..count {
+        if c >= max_c { break }
+        c = buf.next_char_col(line, c)
+    }
+    if c > max_c { max_c } else { c }
+}
+
+fn finish_operator_range(ed: &mut ed_mod.Editor, op: ed_mod.PendingOp, raw_a: buf.Pos, raw_b: buf.Pos, linewise: bool, inclusive_end: bool) {
+    if ed.buffers[ed.active_buf].read_only && op != .Yank {
+        ed.set_status("Buffer is read-only", true)
+        return
+    }
+    b := &mut ed.buffers[ed.active_buf]
+    if linewise {
+        s_line := if raw_a.line <= raw_b.line { raw_a.line } else { raw_b.line }
+        e_line := if raw_a.line >= raw_b.line { raw_a.line } else { raw_b.line }
+        apply_line_operator(ed, op, s_line, e_line)
+        return
+    }
+
+    (s, mut e) := if buf.pos_le(raw_a, raw_b) { (raw_a, raw_b) } else { (raw_b, raw_a) }
+    if inclusive_end {
+        el := b.line_at(e.line)
+        if e.col < el.len {
+            e = buf.Pos { line: e.line, col: buf.next_char_col(el, e.col) }
+        }
+    }
+    apply_char_operator(ed, op, s, e)
+}
+
+fn apply_char_operator(ed: &mut ed_mod.Editor, op: ed_mod.PendingOp, s: buf.Pos, e: buf.Pos) {
+    b := &mut ed.buffers[ed.active_buf]
+    if op == .Yank {
+        ed.yank_text = b.text_in_range(s, e)
+        ed.yank_linewise = false
+        b.set_primary_cursor(b.clamp_pos(s, false))
+        ed.set_status("Yanked", false)
+        return
+    }
+    if op == .Delete || op == .Change {
+        if b.read_only { ed.set_status("Buffer is read-only", true); return }
+        b.snapshot_undo()
+        deleted := b.delete_range(s, e)
+        ed.yank_text = deleted
+        ed.yank_linewise = false
+        if op == .Change {
+            b.set_primary_cursor(b.clamp_pos(s, true))
+            b.insert_grouping = true
+            ed.mode = .Insert
+        } else {
+            b.set_primary_cursor(b.clamp_pos(s, false))
+        }
+        return
+    }
+    if op == .Indent {
+        b.indent_lines(s.line, e.line, ed.tab_width)
+    } else if op == .Dedent {
+        b.dedent_lines(s.line, e.line, ed.tab_width)
+    }
+}
+
+fn apply_line_operator(ed: &mut ed_mod.Editor, op: ed_mod.PendingOp, s_line: i32, e_line: i32) {
+    b := &mut ed.buffers[ed.active_buf]
+    s := if s_line < 0 { 0 } else { s_line }
+    e := if e_line >= b.line_count() { b.line_count() - 1 } else { e_line }
+    if e < s { return }
+    if op == .Yank {
+        mut out := ""
+        for r in s..(e + 1) {
+            if r > s { out += "\n" }
+            out += b.lines[r].clone()
+        }
+        ed.yank_text = out
+        ed.yank_linewise = true
+        nlines := e - s + 1
+        ed.set_status(f"{nlines} lines yanked", false)
+        return
+    }
+    if op == .Indent {
+        if b.read_only { ed.set_status("Buffer is read-only", true); return }
+        b.indent_lines(s, e, ed.tab_width)
+        c := b.first_non_blank(s)
+        b.set_primary_cursor(buf.Pos { line: s, col: c })
+        return
+    }
+    if op == .Dedent {
+        if b.read_only { ed.set_status("Buffer is read-only", true); return }
+        b.dedent_lines(s, e, ed.tab_width)
+        c := b.first_non_blank(s)
+        b.set_primary_cursor(buf.Pos { line: s, col: c })
+        return
+    }
+    if op == .Delete || op == .Change {
+        if b.read_only { ed.set_status("Buffer is read-only", true); return }
+        b.snapshot_undo()
+        mut yanked := ""
+        for r in s..(e + 1) {
+            if r > s { yanked += "\n" }
+            yanked += b.lines[r].clone()
+        }
+        ed.yank_text = yanked
+        ed.yank_linewise = true
+
+        if op == .Change {
+            // Keep indent of first line
+            line0 := b.line_at(s)
+            mut ws := 0
+            while ws < line0.len && (line0[ws] == b' ' || line0[ws] == b'\t') { ws += 1 }
+            indent := (&line0[0..ws]).str()
+            end_pos := buf.Pos { line: e, col: b.line_at(e).len }
+            _ := b.replace_range(buf.Pos { line: s, col: 0 }, end_pos, indent.as_str())
+            b.set_primary_cursor(buf.Pos { line: s, col: indent.len })
+            b.insert_grouping = true
+            ed.mode = .Insert
+            return
+        }
+
+        // Delete lines s..=e
+        if s == 0 && e + 1 >= b.line_count() {
+            b.lines = [""]
+            b.set_primary_cursor(buf.Pos { line: 0, col: 0 })
+        } else if e + 1 < b.line_count() {
+            _ := b.delete_range(buf.Pos { line: s, col: 0 }, buf.Pos { line: e + 1, col: 0 })
+            nc := b.first_non_blank(s)
+            b.set_primary_cursor(buf.Pos { line: s, col: nc })
+        } else {
+            // Deleting up to last line
+            prev_r := s - 1
+            prev_len := b.line_at(prev_r).len
+            _ := b.delete_range(buf.Pos { line: prev_r, col: prev_len }, buf.Pos { line: e, col: b.line_at(e).len })
+            nc := b.first_non_blank(prev_r)
+            b.set_primary_cursor(buf.Pos { line: prev_r, col: nc })
+        }
+    }
+}
+
+fn paste_text(ed: &mut ed_mod.Editor, after: bool) {
+    if ed.buffers[ed.active_buf].read_only {
+        ed.set_status("Buffer is read-only", true)
+        return
+    }
+    if ed.yank_text.len == 0 { return }
+    b := &mut ed.buffers[ed.active_buf]
+    b.snapshot_undo()
+    cur := b.cursor()
+    txt := ed.yank_text.clone()
+    if ed.yank_linewise {
+        if after {
+            end_col := b.line_at(cur.line).len
+            ins := "\n" + txt
+            _ := b.insert_text_at(buf.Pos { line: cur.line, col: end_col }, ins.as_str())
+            nr := cur.line + 1
+            b.set_primary_cursor(buf.Pos { line: nr, col: b.first_non_blank(nr) })
+        } else {
+            ins := txt + "\n"
+            _ := b.insert_text_at(buf.Pos { line: cur.line, col: 0 }, ins.as_str())
+            b.set_primary_cursor(buf.Pos { line: cur.line, col: b.first_non_blank(cur.line) })
+        }
+        return
+    }
+    line_s := b.line_at(cur.line)
+    ins_col := if after && line_s.len > 0 { buf.next_char_col(line_s, cur.col) } else { cur.col }
+    end_p := b.insert_text_at(buf.Pos { line: cur.line, col: ins_col }, txt.as_str())
+    last_c := if end_p.col > 0 { buf.prev_char_col(b.line_at(end_p.line), end_p.col) } else { 0 }
+    b.set_primary_cursor(buf.Pos { line: end_p.line, col: last_c })
+}
+
+fn delete_multi_visual(ed: &mut ed_mod.Editor, enter_insert: bool) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+    mut yanked := ""
+    for i in 0..b.selections.len {
+        if i > 0 { yanked += "\n" }
+        (s, e) := b.selections[i].ordered()
+        yanked += b.text_in_range(s, e)
+    }
+    ed.yank_text = yanked
+    ed.yank_linewise = false
+
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        (s, e) := b.selections[idx].ordered()
+        line_diff := e.line - s.line
+        col_diff := if line_diff == 0 { e.col - s.col } else { 0 }
+        _ := b.delete_range(s, e)
+        b.selections[idx] = buf.Selection::point(s)
+        mut k := idx + 1
+        while k < b.selections.len {
+            if line_diff > 0 {
+                if b.selections[k].anchor.line == e.line {
+                    b.selections[k].anchor.col = b.selections[k].anchor.col - e.col + s.col
+                    b.selections[k].head.col = b.selections[k].head.col - e.col + s.col
+                }
+                b.selections[k].anchor.line -= line_diff
+                b.selections[k].head.line -= line_diff
+            } else if b.selections[k].anchor.line == s.line {
+                b.selections[k].anchor.col -= col_diff
+                b.selections[k].head.col -= col_diff
+            }
+            k += 1
+        }
+        idx -= 1
+    }
+    b.clamp_selections(true)
+    if enter_insert {
+        b.insert_grouping = true
+        ed.dismiss_popups()
+        ed.mode = .Insert
+    } else {
+        ed.mode = .Normal
+    }
+}
+
+fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
+    ed.pending = .None
+    match ch {
+        `e` => { ed.toggle_tree() },
+        `f` => { ed.open_file_picker() },
+        `g` => { ed.open_grep_picker("") },
+        `b` => { ed.open_buffer_picker() },
+        `P` | `?` => { ed.open_command_palette() },
+        `c` => { ed.toggle_comment() },
+        `y` => { ed.yank_to_clipboard() },
+        `p` => { ed.paste_from_clipboard() },
+        `d` => { ed.open_diag_picker() },
+        `s` => { ed.request_symbols() },
+        `T` => { ed.open_theme_picker() },
+        `L` => { ed.open_layout_picker() },
+        `k` => { ed.request_hover() },
+        `=` => { ed.request_formatting() },
+        `/` => {
+            ed.mode = .SearchForward
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `w` => { _ := ed.save_active("") },
+        _ => {},
+    }
+}
+
+pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
+    // Global shortcuts
+    if ev.ctrl && ev.key == .Char(`s`) {
+        _ := ed.save_active("")
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`n`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.select_next_occurrence()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`o`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.jump_back()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`i`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.jump_forward()
+        return
+    }
+    if ev.key == .F(1) || (ev.ctrl && ev.key == .Char(`p`)) {
+        ed.pending = .None
+        ed.count = 0
+        ed.open_command_palette()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`b`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.toggle_tree()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`r`) {
+        ed.pending = .None
+        ed.count = 0
+        if !ed.buffers[ed.active_buf].redo() {
+            ed.set_status("Already at newest change", false)
+        }
+        return
+    }
+    if ev.ctrl && (ev.key == .Char(`d`) || ev.key == .Char(`u`) || ev.key == .Char(`f`)) {
+        vh := ed.viewport_height()
+        half := if vh > 2 { vh / 2 } else { 1 }
+        step := match ev.key {
+            .Char(`d`) => half,
+            .Char(`u`) => -half,
+            _ => vh,
+        }
+        b := &mut ed.buffers[ed.active_buf]
+        np := move_vert(b, step, ed.tab_width, ed.mode == .Visual)
+        if ed.mode == .Visual || ed.mode == .VisualLine {
+            b.selections[0].head = np
+        } else {
+            b.set_primary_cursor(np)
+        }
+        return
+    }
+
+    if ev.key == .Escape {
+        ed.pending = .None
+        ed.count = 0
+        ed.dismiss_popups()
+        if ed.mode == .Visual || ed.mode == .VisualLine {
+            ed.mode = .Normal
+            b := &mut ed.buffers[ed.active_buf]
+            p := b.clamp_pos(b.cursor(), false)
+            b.set_primary_cursor(p)
+        } else if ed.buffers[ed.active_buf].selections.len > 1 {
+            ed.buffers[ed.active_buf].collapse_to_primary()
+        }
+        return
+    }
+
+    if ev.alt {
+        match ev.key {
+            .Up => { ed.add_cursor_vertical(-1); return },
+            .Down => { ed.add_cursor_vertical(1); return },
+            _ => {},
+        }
+    }
+
+    // Arrow / Home / End / PageUp / PageDown convenience in Normal/Visual
+    match ev.key {
+        .Left => { cnt := eff_count(ed); move_or_extend_motion(ed, `h`, cnt); return },
+        .Right => { cnt := eff_count(ed); move_or_extend_motion(ed, `l`, cnt); return },
+        .Up => { cnt := eff_count(ed); move_or_extend_motion(ed, `k`, cnt); return },
+        .Down => { cnt := eff_count(ed); move_or_extend_motion(ed, `j`, cnt); return },
+        .Home => { move_or_extend_motion(ed, `0`, 1); return },
+        .End => { move_or_extend_motion(ed, `$`, 1); return },
+        .PageUp => {
+            vh := ed.viewport_height()
+            b := &mut ed.buffers[ed.active_buf]
+            np := move_vert(b, -vh, ed.tab_width, ed.mode == .Visual)
+            b.set_primary_cursor(np)
+            return
+        },
+        .PageDown => {
+            vh := ed.viewport_height()
+            b := &mut ed.buffers[ed.active_buf]
+            np := move_vert(b, vh, ed.tab_width, ed.mode == .Visual)
+            b.set_primary_cursor(np)
+            return
+        },
+        _ => {},
+    }
+
+    raw_ch := match ev.key {
+        .Char(c) => c,
+        .Enter => {
+            cnt := eff_count(ed)
+            move_or_extend_motion(ed, `j`, cnt)
+            return
+        },
+        .Backspace => {
+            cnt := eff_count(ed)
+            move_or_extend_motion(ed, `h`, cnt)
+            return
+        },
+        _ => { return },
+    }
+    if ev.ctrl || ev.alt { return }
+    ch := match ed.pending {
+        .ReplaceChar | .FindChar(_, _) | .OpFindChar(_, _, _) => raw_ch,
+        _ => layout.normalize_normal_key(ed.effective_layout(), raw_ch),
+    }
+
+    // Pending single-char targets
+    match ed.pending {
+        .Leader => { handle_leader_key(ed, ch); return },
+        .ReplaceChar => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            b := &mut ed.buffers[ed.active_buf]
+            if b.read_only { ed.set_status("Buffer is read-only", true); return }
+            cur := b.cursor()
+            line_s := b.line_at(cur.line)
+            if cur.col >= line_s.len { return }
+            mut end_c := cur.col
+            mut n := 0
+            while n < cnt && end_c < line_s.len {
+                end_c = buf.next_char_col(line_s, end_c)
+                n += 1
+            }
+            if n < cnt { return }
+            mut rep := ""
+            s_ch := ch.str()
+            for _ in 0..cnt { rep += s_ch }
+            b.snapshot_undo()
+            _ := b.replace_range(cur, buf.Pos { line: cur.line, col: end_c }, rep.as_str())
+            b.set_primary_cursor(cur)
+            return
+        },
+        .FindChar(fwd, till) => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            ed.last_find = .Some((ch, fwd, till))
+            b := &mut ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            match b.find_char_on_line(cur, ch, fwd, till, cnt) {
+                .Some(target) => {
+                    if ed.mode == .Visual {
+                        b.selections[0].head = target
+                    } else {
+                        b.set_primary_cursor(target)
+                    }
+                    b.preferred_vis_col = buf.visual_col(b.line_at(target.line), target.col, ed.tab_width)
+                },
+                .None => {},
+            }
+            return
+        },
+        .TextObj(around) => {
+            // Standalone text object only used when operator pending or visual; if visual:
+            ed.pending = .None
+            if ed.mode == .Visual {
+                b := &mut ed.buffers[ed.active_buf]
+                if .Some((s, e)) := b.find_text_object(b.cursor(), ch, around) {
+                    last_e := if e.col > 0 { buf.Pos { line: e.line, col: buf.prev_char_col(b.line_at(e.line), e.col) } } else { e }
+                    b.selections = [buf.Selection { anchor: s, head: last_e }]
+                }
+            }
+            return
+        },
+        .ViewZ => {
+            ed.pending = .None
+            ed.count = 0
+            vh := ed.viewport_height()
+            b := &mut ed.buffers[ed.active_buf]
+            cur_line := b.cursor().line
+            if ch == `z` {
+                b.scroll_y = cur_line - vh / 2
+            } else if ch == `t` {
+                b.scroll_y = cur_line
+            } else if ch == `b` {
+                b.scroll_y = cur_line - vh + 1
+            }
+            if b.scroll_y < 0 { b.scroll_y = 0 }
+            return
+        },
+        .BracketPrev => {
+            ed.pending = .None
+            ed.count = 0
+            if ch == `d` { ed.jump_diagnostic(false) }
+            return
+        },
+        .BracketNext => {
+            ed.pending = .None
+            ed.count = 0
+            if ch == `d` { ed.jump_diagnostic(true) }
+            return
+        },
+        .Goto => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            if ch == `g` {
+                target_r := if cnt > 1 { cnt - 1 } else { 0 }
+                b := &mut ed.buffers[ed.active_buf]
+                pos := b.clamp_pos(buf.Pos { line: target_r, col: b.first_non_blank(target_r) }, ed.mode == .Visual)
+                if ed.mode == .Visual || ed.mode == .VisualLine {
+                    b.selections[0].head = pos
+                } else {
+                    b.set_primary_cursor(pos)
+                }
+            } else if ch == `c` {
+                if ed.mode == .Visual || ed.mode == .VisualLine {
+                    ed.toggle_comment()
+                    ed.mode = .Normal
+                } else {
+                    ed.pending = .CommentLine
+                }
+            } else if ch == `d` {
+                ed.request_definition()
+            } else if ch == `r` {
+                ed.request_references()
+            } else if ch == `t` {
+                ed.next_buffer()
+            } else if ch == `T` {
+                ed.prev_buffer()
+            }
+            return
+        },
+        _ => {},
+    }
+
+    // Operator-pending mode (Delete / Change / Yank / Indent / Dedent)
+    if ed.pending == .Delete || ed.pending == .Change || ed.pending == .Yank || ed.pending == .Indent || ed.pending == .Dedent {
+        op := ed.pending
+        // Check text object sub-prefix i / a
+        if ch == `i` || ch == `a` {
+            // We store pending op? Wait: use MatchInside/MatchAround to encode? No, let's handle nested wait cleanly:
+            // Actually let's use a simpler pattern: if op == Delete/Change/Yank and user pressed `i`/`a`, wait?
+            // Let's handle it right here? We can't block for next key without state!
+            // Let's check: we have MatchInside / MatchAround in PendingOp, or we can encode `Delete + i`?
+            // Wait: `PendingOp` doesn't hold `(op, around)`. Let's check if we need another variant or handle `ci"`/`diw`/`yi(` cleanly!
+            // Wait: if we don't change `editor.ddr`, we can store `op` temporarily in `ed.cmd_input`? No, cleaner: use `MatchInside`/`MatchAround`? No, that loses `op`!
+            // Better: add `OpTextObj(PendingOp, bool)` or handle via `ed.pending`? Let's check: `editor.ddr` is right next door and only `PendingOp` is an enum! Wait: Dunder allows recursive enums only with Box, or simpler: add `DelTextObj(bool)`, `ChgTextObj(bool)`, `YankTextObj(bool)` in `editor.ddr`, OR even cleaner: `OpKind { Del, Chg, Yank }` + `OpTextObj(i32, bool)` where i32 is 0=del, 1=chg, 2=yank!
+            // Let's check: we haven't checked `editor.ddr` into anything immutable — let's use `OpTextObj(i32, bool)` or `OpFindChar(i32, bool, bool)` or `OpGoto(i32)`! Wait: `PendingOp` in `editor.ddr` can have `OpTextObj(i32, bool)` and `OpFindChar(i32, bool, bool)` and `OpGoto(i32)`! That makes `diw`, `ci"`, `yi(`, `dfx`, `dt;`, `dgg` work 100% natively!
+            op_code := match op { .Delete => 0, .Change => 1, _ => 2 }
+            if op == .Delete || op == .Change || op == .Yank {
+                // We'll add those 3 variants to PendingOp in editor.ddr right after writing this!
+                ed.pending = .OpTextObj(op_code, ch == `a`)
+                return
+            }
+        }
+        if ch == `f` || ch == `F` || ch == `t` || ch == `T` {
+            op_code := match op { .Delete => 0, .Change => 1, _ => 2 }
+            ed.pending = .OpFindChar(op_code, ch == `f` || ch == `t`, ch == `t` || ch == `T`)
+            return
+        }
+        if ch == `g` {
+            op_code := match op { .Delete => 0, .Change => 1, .Yank => 2, .Indent => 3, _ => 4 }
+            ed.pending = .OpGoto(op_code)
+            return
+        }
+        if ch >= `1` && ch <= `9` {
+            ed.count = ed.count * 10 + i32(ch) - i32(`0`)
+            return
+        }
+        if ch == `0` && ed.count > 0 {
+            ed.count = ed.count * 10
+            return
+        }
+
+        ed.pending = .None
+        cnt := eff_count(ed)
+        // Doubled operator (dd, cc, yy, >>, <<)
+        is_doubled := (op == .Delete && ch == `d`) ||
+            (op == .Change && ch == `c`) ||
+            (op == .Yank && ch == `y`) ||
+            (op == .Indent && ch == `>`) ||
+            (op == .Dedent && ch == `<`)
+        if is_doubled {
+            cur_line := ed.buffers[ed.active_buf].cursor().line
+            apply_line_operator(ed, op, cur_line, cur_line + cnt - 1)
+            return
+        }
+        // Motion target
+        start_pos := ed.buffers[ed.active_buf].cursor()
+        match apply_motion_pos(ed, ch, cnt) {
+            .Some((end_pos, linewise, inclusive_end)) => {
+                finish_operator_range(ed, op, start_pos, end_pos, linewise, inclusive_end)
+            },
+            .None => {},
+        }
+        return
+    }
+
+    match ed.pending {
+        .OpTextObj(op_code, around) => {
+            ed.pending = .None
+            ed.count = 0
+            op := match op_code { 0 => ed_mod.PendingOp.Delete, 1 => ed_mod.PendingOp.Change, _ => ed_mod.PendingOp.Yank }
+            b := &ed.buffers[ed.active_buf]
+            match b.find_text_object(b.cursor(), ch, around) {
+                .Some((s, e)) => { apply_char_operator(ed, op, s, e) },
+                .None => {},
+            }
+            return
+        },
+        .OpFindChar(op_code, fwd, till) => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            ed.last_find = .Some((ch, fwd, till))
+            op := match op_code { 0 => ed_mod.PendingOp.Delete, 1 => ed_mod.PendingOp.Change, _ => ed_mod.PendingOp.Yank }
+            b := &ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            match b.find_char_on_line(cur, ch, fwd, till, cnt) {
+                .Some(target) => {
+                    finish_operator_range(ed, op, cur, target, false, fwd)
+                },
+                .None => {},
+            }
+            return
+        },
+        .CommentLine => {
+            ed.pending = .None
+            ed.count = 0
+            if ch == `c` {
+                ed.toggle_comment()
+            }
+            return
+        },
+        .OpGoto(op_code) => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            if ch == `g` {
+                op := match op_code {
+                    0 => ed_mod.PendingOp.Delete,
+                    1 => ed_mod.PendingOp.Change,
+                    2 => ed_mod.PendingOp.Yank,
+                    3 => ed_mod.PendingOp.Indent,
+                    _ => ed_mod.PendingOp.Dedent,
+                }
+                cur_line := ed.buffers[ed.active_buf].cursor().line
+                target_line := if cnt > 1 { cnt - 1 } else { 0 }
+                finish_operator_range(ed, op, buf.Pos { line: cur_line, col: 0 }, buf.Pos { line: target_line, col: 0 }, true, false)
+            }
+            return
+        },
+        _ => {},
+    }
+
+    // Visual & Visual-Line mode
+    if ed.mode == .Visual || ed.mode == .VisualLine {
+        if ch >= `1` && ch <= `9` {
+            ed.count = ed.count * 10 + i32(ch) - i32(`0`)
+            return
+        }
+        if ch == `0` && ed.count > 0 {
+            ed.count = ed.count * 10
+            return
+        }
+        if ch == `v` && ed.mode == .Visual {
+            ed.mode = .Normal
+            b := &mut ed.buffers[ed.active_buf]
+            b.set_primary_cursor(b.clamp_pos(b.cursor(), false))
+            return
+        }
+        if ch == `V` && ed.mode == .VisualLine {
+            ed.mode = .Normal
+            b := &mut ed.buffers[ed.active_buf]
+            b.set_primary_cursor(b.clamp_pos(b.cursor(), false))
+            return
+        }
+        if ch == `v` { ed.mode = .Visual; return }
+        if ch == `V` { ed.mode = .VisualLine; return }
+        if ch == `o` {
+            b := &mut ed.buffers[ed.active_buf]
+            b.selections[0].flip()
+            return
+        }
+        if ch == `i` || ch == `a` {
+            ed.pending = .TextObj(ch == `a`)
+            return
+        }
+        if ch == `f` || ch == `F` || ch == `t` || ch == `T` {
+            ed.pending = .FindChar(ch == `f` || ch == `t`, ch == `t` || ch == `T`)
+            return
+        }
+        if ch == `g` { ed.pending = .Goto; return }
+        if ch == `d` || ch == `x` || ch == `c` || ch == `y` || ch == `>` || ch == `<` {
+            if ed.buffers[ed.active_buf].selections.len > 1 && (ch == `d` || ch == `x` || ch == `c`) {
+                delete_multi_visual(ed, ch == `c`)
+                return
+            }
+            op := match ch {
+                `d` | `x` => ed_mod.PendingOp.Delete,
+                `c` => ed_mod.PendingOp.Change,
+                `y` => ed_mod.PendingOp.Yank,
+                `>` => ed_mod.PendingOp.Indent,
+                _ => ed_mod.PendingOp.Dedent,
+            }
+            sel := ed.buffers[ed.active_buf].primary_sel()
+            (s, e) := sel.ordered()
+            is_lw := ed.mode == .VisualLine
+            ed.mode = .Normal
+            finish_operator_range(ed, op, s, e, is_lw, !is_lw)
+            return
+        }
+        if ch == `J` {
+            sel := ed.buffers[ed.active_buf].primary_sel()
+            (s, e) := sel.ordered()
+            ed.mode = .Normal
+            if !ed.buffers[ed.active_buf].read_only {
+                ed.buffers[ed.active_buf].join_lines(s.line, e.line)
+            }
+            return
+        }
+        cnt := eff_count(ed)
+        move_or_extend_motion(ed, ch, cnt)
+        return
+    }
+
+    // Normal mode counts
+    if ch >= `1` && ch <= `9` {
+        ed.count = ed.count * 10 + i32(ch) - i32(`0`)
+        return
+    }
+    if ch == `0` && ed.count > 0 {
+        ed.count = ed.count * 10
+        return
+    }
+
+    // Normal mode prefixes
+    if ch == ` ` { ed.pending = .Leader; return }
+    if ch == `g` { ed.pending = .Goto; return }
+    if ch == `z` { ed.pending = .ViewZ; return }
+    if ch == `[` { ed.pending = .BracketPrev; return }
+    if ch == `]` { ed.pending = .BracketNext; return }
+    if ch == `r` { ed.pending = .ReplaceChar; return }
+    if ch == `f` || ch == `F` || ch == `t` || ch == `T` {
+        ed.pending = .FindChar(ch == `f` || ch == `t`, ch == `t` || ch == `T`)
+        return
+    }
+    if ch == `d` { ed.pending = .Delete; return }
+    if ch == `c` { ed.pending = .Change; return }
+    if ch == `y` { ed.pending = .Yank; return }
+    if ch == `>` { ed.pending = .Indent; return }
+    if ch == `<` { ed.pending = .Dedent; return }
+
+    cnt := eff_count(ed)
+    match ch {
+        `;` | `,` => {
+            match ed.last_find {
+                .Some((fch, fwd, till)) => {
+                    eff_fwd := if ch == `;` { fwd } else { !fwd }
+                    b := &mut ed.buffers[ed.active_buf]
+                    if .Some(tp) := b.find_char_on_line(b.cursor(), fch, eff_fwd, till, cnt) {
+                        b.set_primary_cursor(tp)
+                    }
+                },
+                .None => {},
+            }
+        },
+        `v` => {
+            ed.mode = .Visual
+            b := &mut ed.buffers[ed.active_buf]
+            c := b.cursor()
+            b.selections = [buf.Selection::point(c)]
+        },
+        `V` => {
+            ed.mode = .VisualLine
+            b := &mut ed.buffers[ed.active_buf]
+            c := b.cursor()
+            b.selections = [buf.Selection::point(c)]
+        },
+        `i` => {
+            ed.dismiss_popups()
+            ed.mode = .Insert
+        },
+        `I` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: b.first_non_blank(r) })
+            }
+            ed.mode = .Insert
+        },
+        `a` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                c := b.selections[i].head
+                line_s := b.line_at(c.line)
+                nc := if c.col < line_s.len { buf.next_char_col(line_s, c.col) } else { c.col }
+                b.selections[i] = buf.Selection::point(buf.Pos { line: c.line, col: nc })
+            }
+            ed.mode = .Insert
+        },
+        `A` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: b.line_at(r).len })
+            }
+            ed.mode = .Insert
+        },
+        `o` => {
+            if ed.buffers[ed.active_buf].read_only { ed.set_status("Buffer is read-only", true); return }
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            r := b.cursor().line
+            b.set_primary_cursor(buf.Pos { line: r, col: b.line_at(r).len })
+            b.snapshot_undo()
+            b.insert_grouping = true
+            b.insert_newline_all(true)
+            ed.mode = .Insert
+        },
+        `O` => {
+            if ed.buffers[ed.active_buf].read_only { ed.set_status("Buffer is read-only", true); return }
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            r := b.cursor().line
+            b.snapshot_undo()
+            // Preserve indent of current line
+            line_s := b.line_at(r)
+            mut ws := 0
+            while ws < line_s.len && (line_s[ws] == b' ' || line_s[ws] == b'\t') { ws += 1 }
+            indent := (&line_s[0..ws]).str()
+            ins := indent + "\n"
+            _ := b.insert_text_at(buf.Pos { line: r, col: 0 }, ins.as_str())
+            b.set_primary_cursor(buf.Pos { line: r, col: indent.len })
+            b.insert_grouping = true
+            ed.mode = .Insert
+        },
+        `x` => {
+            b := &mut ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            line_s := b.line_at(cur.line)
+            if line_s.len == 0 { return }
+            mut end_c := cur.col
+            for _ in 0..cnt {
+                if end_c < line_s.len { end_c = buf.next_char_col(line_s, end_c) }
+            }
+            apply_char_operator(ed, .Delete, cur, buf.Pos { line: cur.line, col: end_c })
+        },
+        `X` => {
+            b := &mut ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            if cur.col == 0 { return }
+            mut start_c := cur.col
+            for _ in 0..cnt {
+                if start_c > 0 { start_c = buf.prev_char_col(b.line_at(cur.line), start_c) }
+            }
+            apply_char_operator(ed, .Delete, buf.Pos { line: cur.line, col: start_c }, cur)
+        },
+        `s` => {
+            b := &mut ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            line_s := b.line_at(cur.line)
+            mut end_c := cur.col
+            for _ in 0..cnt {
+                if end_c < line_s.len { end_c = buf.next_char_col(line_s, end_c) }
+            }
+            apply_char_operator(ed, .Change, cur, buf.Pos { line: cur.line, col: end_c })
+        },
+        `S` => {
+            cur_line := ed.buffers[ed.active_buf].cursor().line
+            apply_line_operator(ed, .Change, cur_line, cur_line + cnt - 1)
+        },
+        `D` => {
+            b := &ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            end_col := b.line_at(cur.line).len
+            apply_char_operator(ed, .Delete, cur, buf.Pos { line: cur.line, col: end_col })
+        },
+        `C` => {
+            b := &ed.buffers[ed.active_buf]
+            cur := b.cursor()
+            end_col := b.line_at(cur.line).len
+            apply_char_operator(ed, .Change, cur, buf.Pos { line: cur.line, col: end_col })
+        },
+        `Y` => {
+            cur_line := ed.buffers[ed.active_buf].cursor().line
+            apply_line_operator(ed, .Yank, cur_line, cur_line + cnt - 1)
+        },
+        `p` => { paste_text(ed, true) },
+        `P` => { paste_text(ed, false) },
+        `u` => {
+            if !ed.buffers[ed.active_buf].undo() {
+                ed.set_status("Already at oldest change", false)
+            }
+        },
+        `J` => {
+            b := &mut ed.buffers[ed.active_buf]
+            if b.read_only { ed.set_status("Buffer is read-only", true); return }
+            r := b.cursor().line
+            b.join_lines(r, r + cnt)
+        },
+        `~` => {
+            b := &mut ed.buffers[ed.active_buf]
+            if b.read_only { ed.set_status("Buffer is read-only", true); return }
+            cur := b.cursor()
+            line_s := b.line_at(cur.line)
+            if cur.col < line_s.len {
+                byte_val := line_s[cur.col]
+                if byte_val >= b'a' && byte_val <= b'z' {
+                    b.snapshot_undo()
+                    rep := rune(i32(byte_val - 32)).str()
+                    _ := b.replace_range(cur, buf.Pos { line: cur.line, col: cur.col + 1 }, rep.as_str())
+                } else if byte_val >= b'A' && byte_val <= b'Z' {
+                    b.snapshot_undo()
+                    rep := rune(i32(byte_val + 32)).str()
+                    _ := b.replace_range(cur, buf.Pos { line: cur.line, col: cur.col + 1 }, rep.as_str())
+                }
+                nc := buf.clamp_col(b.line_at(cur.line), buf.next_char_col(b.line_at(cur.line), cur.col), false)
+                b.set_primary_cursor(buf.Pos { line: cur.line, col: nc })
+            }
+        },
+        `:` => {
+            ed.mode = .Command
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `/` => {
+            ed.mode = .SearchForward
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `?` => {
+            ed.mode = .SearchBackward
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `n` => { ed.search_next(ed.search_forward) },
+        `N` => { ed.search_next(!ed.search_forward) },
+        `*` => {
+            b := &ed.buffers[ed.active_buf]
+            w := b.word_at(b.cursor())
+            if w.len > 0 {
+                ed.run_search(w.as_str(), true, true)
+            }
+        },
+        `K` => { ed.request_hover() },
+        _ => {
+            move_or_extend_motion(ed, ch, cnt)
+        },
+    }
+}
+
+fn move_or_extend_motion(ed: &mut ed_mod.Editor, ch: rune, cnt: i32) {
+    match apply_motion_pos(ed, ch, cnt) {
+        .Some((target, _, _)) => {
+            b := &mut ed.buffers[ed.active_buf]
+            if ed.mode == .Visual || ed.mode == .VisualLine {
+                b.selections[0].head = target
+            } else {
+                b.set_primary_cursor(target)
+            }
+        },
+        .None => {},
+    }
+}

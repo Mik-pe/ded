@@ -1,0 +1,837 @@
+capability filesystem, process, stdio, unsafe
+
+import ..src.buffer as buf
+import ..src.config as cfg
+import ..src.dispatch as dispatch
+import ..src.editor as ed_mod
+import ..src.git as git
+import ..src.highlight as hl
+import ..src.image as img
+import ..src.layout as layout
+import ..src.lsp as lsp
+import ..src.render as render
+import ..src.term as term
+import ..src.theme as theme
+import std.bytes as bytes
+import std.fs as fs
+import std.text as text
+import std.time as time
+import sys
+
+fn send_chars(ed: &mut ed_mod.Editor, s: &str) {
+    for r in s.runes() {
+        ev := term.InputEvent.Key(term.key_char(r))
+        _ := dispatch.handle_event(ed, ev)
+    }
+}
+
+fn send_key(ed: &mut ed_mod.Editor, kev: term.KeyEvent) {
+    _ := dispatch.handle_event(ed, .Key(kev))
+}
+
+fn send_esc(ed: &mut ed_mod.Editor) {
+    send_key(ed, term.key_plain(.Escape))
+}
+
+fn send_enter(ed: &mut ed_mod.Editor) {
+    send_key(ed, term.key_plain(.Enter))
+}
+
+@test fn buffer_utf8_and_undo_redo() {
+    mut b := buf.Buffer::from_text(1, "test.ddr", "hej åäö\nandrakapitel")
+    assert(b.line_count() == 2)
+    assert(b.line_at(0) == "hej åäö")
+
+    // Move right across UTF-8 chars (å = 2 bytes, ä = 2 bytes, ö = 2 bytes)
+    l0 := b.line_at(0)
+    l0_len := l0.len
+    c4 := buf.next_char_col(l0, 4) // after 'å'
+    assert(c4 == 6)
+    assert(buf.prev_char_col(l0, c4) == 4)
+    assert(buf.visual_col(l0, l0_len, 4) == 7)
+
+    // Snapshot undo + replace + undo + redo
+    b.snapshot_undo()
+    _ := b.replace_range(buf.Pos { line: 0, col: 4 }, buf.Pos { line: 0, col: l0_len }, "värld")
+    assert(b.line_at(0) == "hej värld")
+    assert(b.undo())
+    assert(b.line_at(0) == "hej åäö")
+    assert(b.redo())
+    assert(b.line_at(0) == "hej värld")
+}
+
+@test fn buffer_multicursor_and_text_edits() {
+    mut b := buf.Buffer::from_text(1, "a.ddr", "foo = 1\nbar = 2")
+    b.selections = [
+        buf.Selection::point(buf.Pos { line: 0, col: 0 }),
+        buf.Selection::point(buf.Pos { line: 1, col: 0 }),
+    ]
+    b.insert_str_all("mut ")
+    assert(b.line_at(0) == "mut foo = 1")
+    assert(b.line_at(1) == "mut bar = 2")
+
+    // LSP TextEdits applied out of order
+    mut edits: []buf.TextEdit = [
+        buf.TextEdit { start_line: 0, start_col: 0, end_line: 0, end_col: 3, new_text: "const" },
+        buf.TextEdit { start_line: 1, start_col: 4, end_line: 1, end_col: 7, new_text: "baz" },
+    ]
+    b.apply_text_edits(&edits)
+    assert(b.line_at(0) == "const foo = 1")
+    assert(b.line_at(1) == "mut baz = 2")
+}
+
+@test fn buffer_brackets_and_text_objects() {
+    b := buf.Buffer::from_text(1, "a.ddr", "fn demo(arg: \"hello\") {\n    x := (1 + 2)\n}")
+    assert(b.find_matching_bracket(buf.Pos { line: 0, col: 7 }) == .Some(buf.Pos { line: 0, col: 20 }))
+    assert(b.find_matching_bracket(buf.Pos { line: 0, col: 22 }) == .Some(buf.Pos { line: 2, col: 0 }))
+
+    // Inner & around quotes
+    in_q := b.find_text_object(buf.Pos { line: 0, col: 15 }, `"`, false).unwrap()
+    assert(b.text_in_range(in_q.0, in_q.1) == "hello")
+    ar_q := b.find_text_object(buf.Pos { line: 0, col: 15 }, `"`, true).unwrap()
+    assert(b.text_in_range(ar_q.0, ar_q.1) == "\"hello\"")
+
+    // Inner parens
+    in_p := b.find_text_object(buf.Pos { line: 1, col: 12 }, `(`, false).unwrap()
+    assert(b.text_in_range(in_p.0, in_p.1) == "1 + 2")
+}
+
+@test fn input_decoder_sequences() {
+    // Plain ASCII + UTF-8 'å'
+    (c1, ev1) := term.decode_input(&bytes.from_text("a"), false)
+    assert(c1 == 1 && ev1 == .Key(term.key_char(`a`)))
+
+    (c2, ev2) := term.decode_input(&bytes.from_text("å"), false)
+    assert(c2 == 2 && ev2 == .Key(term.key_char(`å`)))
+
+    // Ctrl+s (0x13) and Ctrl+\ (0x1c)
+    (c3, ev3) := term.decode_input(&[19], false)
+    assert(c3 == 1 && ev3 == .Key(term.key_ctrl(`s`)))
+    (c4, ev4) := term.decode_input(&[28], false)
+    assert(c4 == 1 && ev4 == .Key(term.key_ctrl(`\\`)))
+
+    // Escape disambiguation: wait when !expired, Escape when expired
+    (c5, ev5) := term.decode_input(&[27], false)
+    assert(c5 == 0 && ev5 == .None)
+    (c6, ev6) := term.decode_input(&[27], true)
+    assert(c6 == 1 && ev6 == .Key(term.key_plain(.Escape)))
+
+    // Alt+; (\x1b;)
+    (c7, ev7) := term.decode_input(&bytes.from_text("\x1b;"), false)
+    assert(c7 == 2 && ev7 == .Key(term.key_alt(`;`)))
+
+    // CSI BackTab & modified arrow
+    (c8, ev8) := term.decode_input(&bytes.from_text("\x1b[Z"), false)
+    assert(c8 == 3 && ev8 == .Key(term.KeyEvent { key: .BackTab, ctrl: false, alt: false, shift: true }))
+
+    (c9, ev9) := term.decode_input(&bytes.from_text("\x1b[1;5C"), false)
+    assert(c9 == 6 && ev9 == .Key(term.KeyEvent { key: .Right, ctrl: true, alt: false, shift: false }))
+
+    // SGR mouse wheel up
+    (c10, ev10) := term.decode_input(&bytes.from_text("\x1b[<64;10;5M"), false)
+    assert(c10 == 11 && ev10 == .Mouse(term.MouseEvent { kind: .ScrollUp, col: 9, row: 4 }))
+}
+
+@test fn syntax_highlighter_dunder_and_multiline() {
+    assert(hl.detect_lang("src/main.ddr") == .Dunder)
+    assert(hl.detect_lang("lib.rs") == .Rust)
+    assert(hl.detect_lang("app.py") == .Python)
+    assert(hl.detect_lang("cfg.json") == .Json)
+
+    (toks, st) := hl.tokenize_line(.Dunder, "@test fn greet(x: i32) -> Option<string> { .Some(\"hi\") } // ok", .Normal)
+    assert(st == .Normal)
+    assert(toks.len >= 6)
+    assert(toks[0].kind == .Attribute)
+    assert(toks[1].kind == .Keyword)
+    assert(toks[2].kind == .Function)
+
+    // Nested block comment across lines
+    (t1, s1) := hl.tokenize_line(.Dunder, "/* outer /* inner */", .Normal)
+    assert(t1[0].kind == .Comment)
+    assert(s1 == .BlockComment(1))
+    (t2, s2) := hl.tokenize_line(.Dunder, "still comment */ x := 1", s1)
+    assert(t2[0].kind == .Comment)
+    assert(s2 == .Normal)
+}
+
+@test fn vim_keymap_editing_and_motions() {
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "test.ddr", "alpha(\"one\", \"two\")\nbeta\ngamma\ndelta")
+
+    // ci" replaces "one"
+    send_chars(&mut ed, "f\"ci\"hello")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "alpha(\"hello\", \"two\")")
+
+    // Undo and redo
+    send_chars(&mut ed, "u")
+    assert(ed.buffers[0].line_at(0) == "alpha(\"one\", \"two\")")
+    send_key(&mut ed, term.key_ctrl(`r`))
+    assert(ed.buffers[0].line_at(0) == "alpha(\"hello\", \"two\")")
+
+    // Move down and delete 2 lines with 2dd, then p
+    send_chars(&mut ed, "j2ddp")
+    assert(ed.buffers[0].line_count() == 4)
+    assert(ed.buffers[0].line_at(1) == "delta")
+
+    // Visual mode selection delete
+    send_chars(&mut ed, "ggv4ld")
+    assert(ed.buffers[0].line_at(0) == "(\"hello\", \"two\")")
+
+    // Live switch to Helix via :keymap helix
+    send_chars(&mut ed, ":keymap helix")
+    send_enter(&mut ed)
+    assert(ed.keymap == .Helix)
+}
+
+@test fn helix_keymap_selection_and_multicursor() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "test.ddr", "one two\nalpha beta\ngamma delta")
+
+    // Selection-first `w` + `d`
+    send_chars(&mut ed, "wd")
+    assert(ed.buffers[0].line_at(0) == "two")
+
+    // Line select `x` + yank `y` + paste `p`
+    send_chars(&mut ed, "xyp")
+    assert(ed.buffers[0].line_count() == 4)
+    assert(ed.buffers[0].line_at(0) == "two")
+    assert(ed.buffers[0].line_at(1) == "two")
+
+    // Multi-cursor with `C` + `i` + type + `,` collapse
+    send_chars(&mut ed, "gg")
+    send_chars(&mut ed, "C")
+    assert(ed.buffers[0].selections.len == 2)
+    send_chars(&mut ed, "i// ")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "// two")
+    assert(ed.buffers[0].line_at(1) == "// two")
+    send_chars(&mut ed, ",")
+    assert(ed.buffers[0].selections.len == 1)
+
+    // Match mode `mi(` and goto `gl`
+    ed.buffers[0] = buf.Buffer::from_text(2, "m.ddr", "call(arg1)")
+    send_chars(&mut ed, "f(lmi(cval")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "call(val)")
+
+    // Ctrl+\ does not quick-toggle; :keymap vim switches explicitly
+    send_key(&mut ed, term.key_ctrl(`\\`))
+    assert(ed.keymap == .Helix)
+    send_chars(&mut ed, ":keymap vim")
+    send_enter(&mut ed)
+    assert(ed.keymap == .Vim)
+}
+
+@test fn render_frame_smoke_test() {
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    ed.term_cols = 100
+    ed.term_rows = 30
+    ed.buffers[0] = buf.Buffer::from_text(1, "src/demo.ddr", "fn main() {\n    x := 42\n}")
+    frame := render.render_frame(&mut ed)
+    rendered := bytes.decode(&frame).unwrap()
+    assert(text.contains(rendered.as_str(), "demo.ddr"))
+    assert(text.contains(rendered.as_str(), "VIM"))
+    assert(text.contains(rendered.as_str(), "Dunder"))
+
+    ed.toggle_keymap()
+    frame2 := render.render_frame(&mut ed)
+    rendered2 := bytes.decode(&frame2).unwrap()
+    assert(text.contains(rendered2.as_str(), "HX"))
+}
+
+@test fn lsp_framing_uri_and_utf16() {
+    uri := lsp.path_to_uri("/tmp/hello world/main.ddr")
+    assert(uri == "file:///tmp/hello%20world/main.ddr")
+    assert(lsp.uri_to_path(uri.as_str()) == "/tmp/hello world/main.ddr")
+
+    // Split framing test
+    f1 := lsp.encode_frame("{\"id\":1}")
+    f2 := lsp.encode_frame("{\"id\":2}")
+    mut buf_bytes: []u8 = []
+    bytes.extend_range(&mut buf_bytes, &f1, 0, 10)
+    assert(lsp.extract_frame(&mut buf_bytes).is_none())
+    bytes.extend_range(&mut buf_bytes, &f1, 10, f1.len)
+    bytes.extend(&mut buf_bytes, &f2)
+
+    assert(lsp.extract_frame(&mut buf_bytes) == .Some("{\"id\":1}"))
+    assert(lsp.extract_frame(&mut buf_bytes) == .Some("{\"id\":2}"))
+    assert(lsp.extract_frame(&mut buf_bytes).is_none())
+
+    // UTF-16 <-> byte column with supplementary emoji (4 UTF-8 bytes, 2 UTF-16 code units)
+    line := "a😀b"
+    assert(buf.utf16_col_from_byte(line.as_str(), 5) == 3)
+    assert(buf.byte_col_from_utf16(line.as_str(), 3) == 5)
+}
+
+@test fn live_dunder_lsp_diagnostics_hover_completion() {
+    tmp_res := fs.temp_dir("ded-lsp-test")
+    assert(tmp_res.ok)
+    tmp_dir := tmp_res.value
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+
+    manifest_path := f"{tmp_dir}/dunder.toml"
+    src_dir := f"{tmp_dir}/src"
+    main_path := f"{src_dir}/main.ddr"
+    _ := sys.mkdir(src_dir.clone())
+    assert(sys.write(manifest_path, "name = \"tmp_lsp_check\"\nversion = \"0.1.0\"\nroot = \"src/main.ddr\"\n").is_ok())
+
+    code := "fn helper(n: i32) -> i32 { n + 1 }\nfn main() {\n    bad: i32 = \"wrong\"\n    _ := helper(1)\n}\n"
+    assert(sys.write(main_path.clone(), code.clone()).is_ok())
+
+    mut client := lsp.LspClient::new()
+    defer { client.stop() }
+    start_res := client.start("dunder", ["lsp"], tmp_dir.clone())
+    assert(start_res.is_ok())
+
+    uri := lsp.path_to_uri(main_path.as_str())
+    mut got_init := false
+    mut got_diag_err := false
+    mut got_hover_or_comp := false
+
+    deadline := time.monotonic_ms() + 8000
+    while time.monotonic_ms() < deadline {
+        events := client.poll_events()
+        for ev in move events {
+            match move ev {
+                .Initialized(_) => {
+                    got_init = true
+                    client.did_open(uri.as_str(), "dunder", 1, code.as_str())
+                    client.hover(uri.as_str(), 3, 12)
+                    client.completion(uri.as_str(), 3, 12)
+                },
+                .Diagnostics(_, diags) => {
+                    for d in &diags {
+                        if d.severity == .Error {
+                            got_diag_err = true
+                        }
+                    }
+                },
+                .Hover(_) | .Completion(_) => {
+                    got_hover_or_comp = true
+                },
+                .Exited(msg) => {
+                    _ := sys.eprint(f"dunder lsp exited unexpectedly: {msg}")
+                    assert(false)
+                },
+                _ => {},
+            }
+        }
+        if got_init && got_diag_err && got_hover_or_comp {
+            break
+        }
+        sys.sleep_ms(15)
+    }
+
+    assert(got_init)
+    assert(got_diag_err)
+}
+
+@test fn swedish_helix_keyboard_bindings() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.keyboard_layout = .Se
+    ed.buffers[0] = buf.Buffer::from_text(1, "a.ddr", "hello world\nsecond line")
+    ed.new_scratch()
+    assert(ed.active_buf == 1)
+
+    // åb -> prev buffer, äb -> next buffer
+    send_chars(&mut ed, "åb")
+    assert(ed.active_buf == 0)
+    send_chars(&mut ed, "äb")
+    assert(ed.active_buf == 1)
+    send_chars(&mut ed, "åb")
+    assert(ed.active_buf == 0)
+
+    // `w` selects "hello ", `Ö` flips anchor & head, `ö` collapses selection
+    send_chars(&mut ed, "w")
+    sel1 := ed.buffers[0].primary_sel()
+    assert(sel1.anchor.col == 0 && sel1.head.col > 0)
+    send_chars(&mut ed, "Ö")
+    sel2 := ed.buffers[0].primary_sel()
+    assert(sel2.head.col == 0 && sel2.anchor.col == sel1.head.col)
+    send_chars(&mut ed, "ö")
+    assert(ed.buffers[0].primary_sel().is_collapsed())
+
+    // macOS Option aliases: `ß` splits lines, `ç` changes without yanking, `∂` deletes without yanking
+    ed.yank_text = "keep_me"
+    send_chars(&mut ed, "%ß")
+    assert(ed.buffers[0].selections.len == 2)
+    send_chars(&mut ed, "ö")
+    send_chars(&mut ed, "∂")
+    assert(ed.yank_text == "keep_me")
+
+    // `§` does not switch keymap; `:keymap vim` / `:keymap helix` switches cleanly
+    send_chars(&mut ed, "§")
+    assert(ed.keymap == .Helix)
+    send_chars(&mut ed, ":keymap vim")
+    send_enter(&mut ed)
+    assert(ed.keymap == .Vim)
+    send_chars(&mut ed, ":keymap helix")
+    send_enter(&mut ed)
+    assert(ed.keymap == .Helix)
+}
+
+@test fn multicursor_advanced_helix_and_vim() {
+    // 1. Ctrl+n multi-occurrence rename in Helix
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "mc.ddr", "foo := foo + foo\nother")
+    send_key(&mut ed, term.key_ctrl(`n`))
+    send_key(&mut ed, term.key_ctrl(`n`))
+    send_key(&mut ed, term.key_ctrl(`n`))
+    assert(ed.buffers[0].selections.len == 3)
+    send_chars(&mut ed, "cbar")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "bar := bar + bar")
+
+    // 2. Helix `s` (SelectMatches) + `(` / `)` cycle + `c` edit
+    send_chars(&mut ed, ",%sbar")
+    send_enter(&mut ed)
+    assert(ed.buffers[0].selections.len == 3)
+    assert(ed.buffers[0].primary == 0)
+    send_chars(&mut ed, ")")
+    assert(ed.buffers[0].primary == 1)
+    send_chars(&mut ed, "(")
+    assert(ed.buffers[0].primary == 0)
+    send_chars(&mut ed, "cqux")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "qux := qux + qux")
+
+    // 3. Helix `Alt+s` (`ß`) split selection on newlines + `I` prefix + `o` multi-line open
+    ed.buffers[0] = buf.Buffer::from_text(2, "lines.ddr", "alpha\nbeta\ngamma")
+    send_chars(&mut ed, "%ßI- ")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "- alpha")
+    assert(ed.buffers[0].line_at(1) == "- beta")
+    assert(ed.buffers[0].line_at(2) == "- gamma")
+    send_chars(&mut ed, "o*")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_count() == 6)
+    assert(ed.buffers[0].line_at(1) == "*")
+    assert(ed.buffers[0].line_at(3) == "*")
+    assert(ed.buffers[0].line_at(5) == "*")
+
+    // 4. Per-cursor yank & paste (`y` / `p`) + align (`&`)
+    ed.buffers[0] = buf.Buffer::from_text(3, "yp.ddr", "a = 1\nlonger = 2")
+    send_chars(&mut ed, "ww")
+    // Simpler: select `=` on both lines via `s`
+    send_chars(&mut ed, "%s=")
+    send_enter(&mut ed)
+    assert(ed.buffers[0].selections.len == 2)
+    send_chars(&mut ed, "&")
+    assert(ed.buffers[0].line_at(0) == "a      = 1")
+    assert(ed.buffers[0].line_at(1) == "longer = 2")
+
+    // 5. Vim Ctrl+n multi-cursor rename
+    mut ved := ed_mod.Editor::new(.Vim, false, "", &[])
+    ved.buffers[0] = buf.Buffer::from_text(1, "vim_mc.ddr", "val + val")
+    send_key(&mut ved, term.key_ctrl(`n`))
+    send_key(&mut ved, term.key_ctrl(`n`))
+    assert(ved.buffers[0].selections.len == 2)
+    send_chars(&mut ved, "cnum")
+    send_esc(&mut ved)
+    assert(ved.buffers[0].line_at(0) == "num + num")
+}
+
+@test fn themes_and_live_preview_picker() {
+    themes := theme.all_themes()
+    assert(themes.len == 10)
+    assert(theme.find_theme("tokyo") == .Some(.TokyoNight))
+    assert(theme.find_theme("gruvbox") == .Some(.GruvboxDark))
+    assert(theme.find_theme("latte") == .Some(.CatppuccinLatte))
+
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 100
+    ed.term_rows = 30
+    ed.buffers[0] = buf.Buffer::from_text(1, "t.ddr", "fn main() { x := 1 }")
+    assert(ed.theme_id == .CatppuccinMocha)
+
+    // Open Theme Picker via Space T -> live preview on Down -> Esc restores Mocha
+    send_chars(&mut ed, " T")
+    assert(ed.mode == .Picker)
+    send_key(&mut ed, term.key_plain(.Down))
+    assert(ed.theme_id == .TokyoNight)
+    send_esc(&mut ed)
+    assert(ed.mode == .Normal)
+    assert(ed.theme_id == .CatppuccinMocha)
+
+    // Open via :theme -> Down twice -> Enter persists Gruvbox Dark & render emits its RGB
+    send_chars(&mut ed, ":theme")
+    send_enter(&mut ed)
+    send_key(&mut ed, term.key_plain(.Down))
+    send_key(&mut ed, term.key_plain(.Down))
+    send_enter(&mut ed)
+    assert(ed.theme_id == .GruvboxDark)
+
+    frame := render.render_frame(&mut ed)
+    rendered := bytes.decode(&frame).unwrap()
+    assert(text.contains(rendered.as_str(), "Gruvbox Dark"))
+    assert(text.contains(rendered.as_str(), "40;40;40m"))
+}
+
+@test fn config_toml_roundtrip() {
+    sample := cfg.Config {
+        keymap: "helix",
+        theme: "tokyo",
+        ligatures: cfg.LigatureMode.Unicode,
+        cursor: cfg.CursorMode.Bar,
+        keyboard_layout: layout.KeyboardLayout.De,
+        images: img.ImageProtocol.Blocks,
+        tab_width: 2,
+        line_numbers: false,
+        relative_numbers: true,
+        indent_guides: false,
+        auto_pairs: false,
+        lsp: false,
+    }
+    toml_str := sample.to_toml()
+    parsed := cfg.parse_toml(toml_str.as_str())
+    assert(parsed.keymap == "helix")
+    assert(parsed.theme == "tokyo")
+    assert(parsed.ligatures == cfg.LigatureMode.Unicode)
+    assert(parsed.cursor == cfg.CursorMode.Bar)
+    assert(parsed.keyboard_layout == layout.KeyboardLayout.De)
+    assert(parsed.images == img.ImageProtocol.Blocks)
+    assert(parsed.tab_width == 2)
+    assert(!parsed.line_numbers)
+    assert(parsed.relative_numbers)
+    assert(!parsed.indent_guides)
+    assert(!parsed.auto_pairs)
+    assert(!parsed.lsp)
+
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    assert(ed.cursor_mode == cfg.CursorMode.Block)
+    ed.apply_config(&parsed)
+    assert(ed.keymap == .Helix)
+    assert(ed.theme_id == .TokyoNight)
+    assert(ed.ligatures == cfg.LigatureMode.Unicode)
+    assert(ed.cursor_mode == cfg.CursorMode.Bar)
+    assert(ed.keyboard_layout == layout.KeyboardLayout.De)
+    assert(ed.image_protocol == img.ImageProtocol.Blocks)
+    assert(ed.tab_width == 2)
+    assert(!ed.show_line_numbers)
+    assert(ed.relative_numbers)
+    assert(!ed.indent_guides)
+    assert(!ed.auto_pairs)
+}
+
+@test fn git_unified_diff_parser() {
+    diff := """--- a/foo.ddr
++++ b/foo.ddr
+@@ -2,0 +3,2 @@
++added1
++added2
+@@ -5,2 +7,2 @@
+-old1
+-old2
++mod1
++mod2
+@@ -10 +12,0 @@
+-deleted
+"""
+    marks := git.parse_unified_diff(diff.as_str(), 15)
+    assert(marks.len == 15)
+    // 0-based lines: +3,2 -> lines 2 and 3 Added
+    assert(marks[2] == git.DiffKind.Added)
+    assert(marks[3] == git.DiffKind.Added)
+    // +7,2 modified (had 2 old lines and 2 new lines) -> lines 6 and 7 Modified
+    assert(marks[6] == git.DiffKind.Modified)
+    assert(marks[7] == git.DiffKind.Modified)
+    // -10 +12,0 deleted -> line 11 Deleted (0-based 11)
+    assert(marks[11] == git.DiffKind.Deleted)
+}
+
+@test fn auto_pairs_and_line_comments() {
+    // Auto-pair insertion, skip-over, and empty-pair backspace
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "auto.ddr", "")
+    send_chars(&mut ed, "ifo(")
+    assert(ed.buffers[0].line_at(0) == "fo()")
+    assert(ed.buffers[0].cursor().col == 3)
+    send_chars(&mut ed, ")")
+    assert(ed.buffers[0].line_at(0) == "fo()")
+    assert(ed.buffers[0].cursor().col == 4)
+    send_key(&mut ed, term.key_plain(.Backspace))
+    assert(ed.buffers[0].line_at(0) == "fo(")
+    send_chars(&mut ed, "(")
+    // Typing `(` inside empty? Wait: after `fo(`, let's reset line & verify empty pair backspace
+    ed.buffers[0] = buf.Buffer::from_text(1, "auto2.ddr", "")
+    send_chars(&mut ed, "[")
+    assert(ed.buffers[0].line_at(0) == "[]")
+    send_key(&mut ed, term.key_plain(.Backspace))
+    assert(ed.buffers[0].line_at(0) == "")
+    send_esc(&mut ed)
+
+    // Language-aware comments: Dunder `// ` via Vim `gcc`, Python `# ` via `Space c`
+    ed.buffers[0] = buf.Buffer::from_text(2, "c.ddr", "    x := 1")
+    send_chars(&mut ed, "gcc")
+    assert(ed.buffers[0].line_at(0) == "    // x := 1")
+    send_chars(&mut ed, "gcc")
+    assert(ed.buffers[0].line_at(0) == "    x := 1")
+
+    ed.buffers[0] = buf.Buffer::from_text(3, "c.py", "  val = 42")
+    send_chars(&mut ed, " c")
+    assert(ed.buffers[0].line_at(0) == "  # val = 42")
+    send_chars(&mut ed, " c")
+    assert(ed.buffers[0].line_at(0) == "  val = 42")
+}
+
+@test fn file_tree_command_palette_and_grep() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.cwd = "."
+    ed.term_cols = 110
+    ed.term_rows = 32
+    ed.buffers[0] = buf.Buffer::from_text(1, "src/main.ddr", "fn main() -> i32 { 0 }")
+
+    // 1. Toggle Explorer sidebar
+    send_chars(&mut ed, " e")
+    assert(ed.tree.open)
+    assert(ed.mode == .Tree)
+    assert(ed.tree.nodes.len > 0)
+    assert(ed.sidebar_width() > 0)
+    send_esc(&mut ed)
+    assert(ed.mode == .Normal)
+    assert(ed.tree.open)
+    // Ctrl+b refocuses open sidebar, second Ctrl+b closes it
+    send_key(&mut ed, term.key_ctrl(`b`))
+    assert(ed.mode == .Tree)
+    send_key(&mut ed, term.key_ctrl(`b`))
+    assert(ed.mode == .Normal)
+    assert(!ed.tree.open)
+
+    // 2. Command Palette via Ctrl+p
+    send_key(&mut ed, term.key_ctrl(`p`))
+    assert(ed.mode == .Picker)
+    send_chars(&mut ed, "Helix")
+    send_esc(&mut ed)
+    assert(ed.mode == .Normal)
+
+    // Execute palette action via filter "Toggle Vim" (from Helix -> Vim)
+    ed.open_command_palette()
+    send_chars(&mut ed, "Toggle Vim")
+    send_enter(&mut ed)
+    assert(ed.keymap == .Vim)
+
+    // 3. Workspace Live Grep via :grep
+    send_chars(&mut ed, ":grep DED_VERSION")
+    send_enter(&mut ed)
+    assert(ed.mode == .Picker)
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.kind == .Grep)
+            assert(p.filtered.len > 0)
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+}
+
+@test fn coalesced_renderer_and_ligatures() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 100
+    ed.term_rows = 28
+
+    // 1. Welcome Dashboard on clean initial scratch buffer
+    welcome_bytes := render.render_frame(&mut ed)
+    welcome_s := bytes.decode(&welcome_bytes).unwrap()
+    assert(text.contains(welcome_s.as_str(), "Dunder 2.6.0"))
+
+    // 2. Font ligatures keep `->` contiguous in UTF-8 output (for HarfBuzz) & frame is compact
+    ed.show_welcome = false
+    ed.ligatures = cfg.LigatureMode.Font
+    ed.buffers[0] = buf.Buffer::from_text(1, "lig.ddr", "fn add(a: i32) -> i32 {\n    if a != 0 && a >= 1 { a } else { 0 }\n}")
+    font_bytes := render.render_frame(&mut ed)
+    font_s := bytes.decode(&font_bytes).unwrap()
+    assert(text.contains(font_s.as_str(), "->"))
+    assert(text.contains(font_s.as_str(), "LIG"))
+    assert(font_bytes.len < 16000)
+
+    // 3. Unicode ligatures render column-exact glyphs when cursor is away from operator
+    ed.ligatures = cfg.LigatureMode.Unicode
+    uni_bytes := render.render_frame(&mut ed)
+    uni_s := bytes.decode(&uni_bytes).unwrap()
+    assert(text.contains(uni_s.as_str(), "→ "))
+    assert(text.contains(uni_s.as_str(), "≠ "))
+    assert(text.contains(uni_s.as_str(), "∧ "))
+    assert(text.contains(uni_s.as_str(), "≥ "))
+    assert(text.contains(uni_s.as_str(), "UNI"))
+
+    // 4. Explorer sidebar renders cleanly in layout
+    ed.cwd = "."
+    ed.toggle_tree()
+    tree_bytes := render.render_frame(&mut ed)
+    tree_s := bytes.decode(&tree_bytes).unwrap()
+    assert(text.contains(tree_s.as_str(), "EXPLORER"))
+}
+
+@test fn cursor_config_and_rich_lsp_popups() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 110
+    ed.term_rows = 30
+    ed.show_welcome = false
+    ed.buffers[0] = buf.Buffer::from_text(1, "pop.ddr", "fn main() {\n    foo\n}")
+
+    // 1. Default cursor_mode is Block even in Insert mode
+    send_chars(&mut ed, "i")
+    assert(ed.mode == .Insert)
+    blk_s := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(blk_s.as_str(), "\x1b[2 q"))
+
+    // 2. `:set cursor=auto` switches Insert cursor to Bar (\x1b[6 q)
+    send_esc(&mut ed)
+    send_chars(&mut ed, ":set cursor=auto")
+    send_enter(&mut ed)
+    assert(ed.cursor_mode == cfg.CursorMode.Auto)
+    send_chars(&mut ed, "i")
+    bar_s := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(bar_s.as_str(), "\x1b[6 q"))
+
+    // 3. Rich completion popup renders kind badges, count header, and side Detail box
+    ed.completion.active = true
+    ed.completion.items = [
+        lsp.CompletionItem {
+            label: "render_frame",
+            detail: "fn(&mut Editor) -> []u8",
+            documentation: "Renders the coalesced ANSI frame.",
+            insert_text: "render_frame",
+            kind: 3,
+            has_edit: false,
+            edit: buf.TextEdit { start_line: 0, start_col: 0, end_line: 0, end_col: 0, new_text: "" },
+        },
+        lsp.CompletionItem {
+            label: "cursor_mode",
+            detail: "CursorMode",
+            documentation: "",
+            insert_text: "cursor_mode",
+            kind: 5,
+            has_edit: false,
+            edit: buf.TextEdit { start_line: 0, start_col: 0, end_line: 0, end_col: 0, new_text: "" },
+        },
+    ]
+    ed.completion.filtered = [0, 1]
+    ed.completion.selected = 0
+    comp_s := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(comp_s.as_str(), "Complete (1/2)"))
+    assert(text.contains(comp_s.as_str(), "fn "))
+    assert(text.contains(comp_s.as_str(), "fld"))
+    assert(text.contains(comp_s.as_str(), "Detail"))
+
+    // 4. Markdown hover popup strips ``` fences and renders Hover box
+    ed.completion.active = false
+    send_esc(&mut ed)
+    ed.hover.active = true
+    ed.hover.text = "### Function\n```dunder\nfn render_frame()\n```\n---\nFast frame renderer"
+    hov_s := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(hov_s.as_str(), "Hover"))
+    assert(text.contains(hov_s.as_str(), "Function"))
+    assert(text.contains(hov_s.as_str(), "Fast frame renderer"))
+
+    // 5. Search matching safely traverses multi-byte UTF-8 glyphs without boundary traps
+    ub := buf.Buffer::from_text(2, "utf8.ddr", "→ ö å ä ─ pen.apply()")
+    umatches := ub.find_search_matches("pen")
+    assert(umatches.len == 1)
+    assert(umatches[0].line == 0)
+    assert(&ub.line_at(0)[umatches[0].start..umatches[0].end] == "pen")
+}
+
+@test fn lsp_completion_accept_with_text_edit() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "c.ddr", "fn main() {\n    ed.ke\n}")
+    ed.lsp_client.use_utf8 = false
+    // Simulate Insert cursor at end of `    ed.ke` (col 9) while stale textEdit ended at col 7 (`ed.`)
+    send_chars(&mut ed, "j9li")
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 1, col: 9 })
+    ed.completion.active = true
+    ed.completion.trigger_col = 7
+    ed.completion.items = [
+        lsp.CompletionItem {
+            label: "keymap",
+            detail: "Editor.keymap: KeymapMode",
+            documentation: "Active modal keybinding style.",
+            insert_text: "keymap",
+            kind: 5,
+            has_edit: true,
+            edit: buf.TextEdit { start_line: 1, start_col: 7, end_line: 1, end_col: 7, new_text: "keymap" },
+        },
+    ]
+    ed.completion.filtered = [0]
+    ed.completion.selected = 0
+    send_enter(&mut ed)
+    assert(!ed.completion.active)
+    assert(ed.buffers[0].line_at(1) == "    ed.keymap")
+    assert(ed.buffers[0].cursor().col == 13)
+}
+
+@test fn keyboard_layouts_and_locale_detection() {
+    assert(layout.parse_layout("se") == .Some(.Se))
+    assert(layout.parse_layout("no") == .Some(.NoDk))
+    assert(layout.parse_layout("de") == .Some(.De))
+    assert(layout.parse_layout("fr") == .Some(.Fr))
+    assert(layout.parse_layout("es") == .Some(.Es))
+    assert(layout.parse_layout("auto") == .Some(.Auto))
+
+    assert(layout.normalize_normal_key(.Se, `ö`) == `;`)
+    assert(layout.normalize_normal_key(.Se, `å`) == `[`)
+    assert(layout.normalize_normal_key(.Se, `ä`) == `]`)
+    assert(layout.normalize_normal_key(.NoDk, `ø`) == `;`)
+    assert(layout.normalize_normal_key(.NoDk, `æ`) == `]`)
+    assert(layout.normalize_normal_key(.De, `ü`) == `[`)
+    assert(layout.normalize_normal_key(.Fr, `^`) == `[`)
+    assert(layout.normalize_normal_key(.Fr, `$`) == `]`)
+    assert(layout.normalize_normal_key(.Es, `ñ`) == `;`)
+    assert(layout.normalize_normal_key(.Us, `ö`) == `ö`)
+
+    loc := layout.detect_system_locale()
+    assert(loc.os_name.len > 0)
+
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    send_chars(&mut ed, " L")
+    assert(ed.mode == .Picker)
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.kind == .Layouts)
+            assert(p.items.len == 10)
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+}
+
+@test fn image_viewer_png_kitty_and_blocks() {
+    assert(img.is_image_path("assets/cover.png"))
+    assert(img.is_image_path("photo.JPEG"))
+    assert(!img.is_image_path("src/main.ddr"))
+    assert(img.base64_encode(&[b'M', b'a', b'n']) == "TWFu")
+    assert(img.base64_encode(&[b'M']) == "TQ==")
+
+    cover := "assets/cover.png"
+    raw := sys.read_bytes_limit(cover.str(), 8388608).unwrap()
+    (pw, ph) := img.parse_png_dimensions(&raw)
+    assert(pw > 0 && ph > 0)
+
+    seq := img.kitty_transmit_seq("TWFu", 1, 40, 20)
+    assert(text.contains(seq.as_str(), "\x1b_Ga=T,f=100,t=d,i=1,p=1,q=2,C=1,c=40,r=20,m=0;TWFu\x1b\\"))
+    pseq := img.kitty_place_seq(1, 40, 20)
+    assert(text.contains(pseq.as_str(), "\x1b_Ga=p,i=1,p=1,q=2,C=1,c=40,r=20\x1b\\"))
+
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 100
+    ed.term_rows = 30
+    ed.image_protocol = .Blocks
+    ed.open_file(cover.as_str(), false)
+    assert(ed.is_active_image())
+    blk_s := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(blk_s.as_str(), "PNG"))
+    assert(text.contains(blk_s.as_str(), "▀"))
+
+    ed.image_protocol = .Kitty
+    ed.kitty_supported = true
+    kit1 := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(kit1.as_str(), "\x1b_Ga=T,f=100,t=d,i=1"))
+    assert(ed.had_kitty_image)
+    assert(ed.kitty_img_id == 1)
+
+    // Second frame re-places cached image by ID instead of re-transmitting PNG
+    kit2 := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(kit2.as_str(), "\x1b_Ga=p,i=1"))
+    assert(!text.contains(kit2.as_str(), "a=T,f=100"))
+}

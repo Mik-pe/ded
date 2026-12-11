@@ -1,0 +1,45 @@
+capability filesystem, process, unsafe
+
+import .editor as ed_mod
+import .keymap_helix as helix
+import .keymap_vim as vim
+import .term as term
+
+pub fn handle_event(ed: &mut ed_mod.Editor, ev: term.InputEvent) -> bool {
+    match ev {
+        .None => false,
+        .Eof => {
+            ed.should_quit = true
+            true
+        },
+        .Mouse(mev) => {
+            ed.handle_mouse(mev)
+            true
+        },
+        .Key(kev) => {
+            // Any key dismisses hover popup unless scrolling? Dismiss hover cleanly on keypress
+            if ed.hover.active && !(kev.key == .Char(`K`) && !kev.ctrl && !kev.alt) {
+                ed.hover.active = false
+            }
+            if ed.mode == .Tree {
+                ed.handle_tree_key(kev)
+            } else if ed.mode == .Picker {
+                ed.handle_picker_key(kev)
+            } else if ed.mode == .Command || ed.mode == .SearchForward || ed.mode == .SearchBackward || ed.mode == .SelectMatches || ed.mode == .SplitSelection {
+                ed.handle_prompt_key(kev)
+            } else if ed.mode == .Insert {
+                ed.handle_insert_key(kev)
+            } else {
+                match ed.keymap {
+                    .Vim => vim.handle_key(ed, kev),
+                    .Helix => helix.handle_key(ed, kev),
+                }
+            }
+            if ed.mode == .Insert || ed.buffers[ed.active_buf].dirty || ed.buffers[ed.active_buf].path != "[scratch]" {
+                ed.show_welcome = false
+            }
+            ed.ensure_cursor_visible()
+            true
+        },
+    }
+}

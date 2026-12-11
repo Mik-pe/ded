@@ -1,0 +1,1900 @@
+import .buffer as buf
+import .config as cfg
+import .editor as ed_mod
+import .git as git
+import .highlight as hl
+import .image as img
+import .layout as layout
+import .lsp as lsp
+import .term as term
+import .theme as theme
+import std.bytes as bytes
+
+fn push_str(out: &mut []u8, s: &str) {
+    bytes.append_str(&mut out, s)
+}
+
+fn push_move(out: &mut []u8, row1: i32, col1: i32) {
+    bytes.append_str(&mut out, f"\x1b[{row1};{col1}H".as_str())
+}
+
+fn push_repeat(out: &mut []u8, s: &str, count: i32) {
+    for _ in 0..count {
+        bytes.append_str(&mut out, s)
+    }
+}
+
+fn push_spaces(out: &mut []u8, count: i32) {
+    for _ in 0..count {
+        out.push(b' ')
+    }
+}
+
+/// Coalescing ANSI SGR pen: emits only changed attributes so identical runs
+/// remain contiguous UTF-8 (preserving HarfBuzz ligatures and shrinking frames).
+struct Pen {
+    has_fg: bool,
+    fg: theme.Rgb,
+    has_bg: bool,
+    bg: theme.Rgb,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    undercurl: bool,
+    has_ul_color: bool,
+    ul_color: theme.Rgb,
+}
+
+impl Pen {
+    pub fn new() -> Pen {
+        dflt := theme.Rgb { r: 0, g: 0, b: 0 }
+        Pen {
+            has_fg: false,
+            fg: dflt,
+            has_bg: false,
+            bg: dflt,
+            bold: false,
+            italic: false,
+            underline: false,
+            undercurl: false,
+            has_ul_color: false,
+            ul_color: dflt,
+        }
+    }
+
+    pub fn reset(&mut self, out: &mut []u8) {
+        if self.has_fg || self.has_bg || self.bold || self.italic || self.underline || self.undercurl || self.has_ul_color {
+            push_str(out, "\x1b[0m")
+            self.has_fg = false
+            self.has_bg = false
+            self.bold = false
+            self.italic = false
+            self.underline = false
+            self.undercurl = false
+            self.has_ul_color = false
+        }
+    }
+
+    pub fn set_fg(&mut self, out: &mut []u8, fg: theme.Rgb) {
+        if !self.has_fg || self.fg != fg {
+            push_str(out, f"\x1b[38;2;{fg.r};{fg.g};{fg.b}m".as_str())
+            self.has_fg = true
+            self.fg = fg
+        }
+    }
+
+    pub fn set_bg(&mut self, out: &mut []u8, bg: theme.Rgb) {
+        if !self.has_bg || self.bg != bg {
+            push_str(out, f"\x1b[48;2;{bg.r};{bg.g};{bg.b}m".as_str())
+            self.has_bg = true
+            self.bg = bg
+        }
+    }
+
+    pub fn set_bold(&mut self, out: &mut []u8, bold: bool) {
+        if self.bold != bold {
+            push_str(out, if bold { "\x1b[1m" } else { "\x1b[22m" })
+            self.bold = bold
+        }
+    }
+
+    pub fn apply(
+        &mut self,
+        out: &mut []u8,
+        fg: theme.Rgb,
+        bg: theme.Rgb,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        undercurl: bool,
+        ul_color: theme.Rgb,
+    ) {
+        self.set_fg(out, fg)
+        self.set_bg(out, bg)
+        self.set_bold(out, bold)
+        if self.italic != italic {
+            push_str(out, if italic { "\x1b[3m" } else { "\x1b[23m" })
+            self.italic = italic
+        }
+        if undercurl {
+            if !self.undercurl {
+                push_str(out, "\x1b[4:3m")
+                self.undercurl = true
+                self.underline = false
+            }
+            if !self.has_ul_color || self.ul_color != ul_color {
+                push_str(out, f"\x1b[58;2;{ul_color.r};{ul_color.g};{ul_color.b}m".as_str())
+                self.has_ul_color = true
+                self.ul_color = ul_color
+            }
+        } else if underline {
+            if self.undercurl || !self.underline {
+                push_str(out, "\x1b[4m")
+                self.undercurl = false
+                self.underline = true
+            }
+            if self.has_ul_color {
+                push_str(out, "\x1b[59m")
+                self.has_ul_color = false
+            }
+        } else {
+            if self.undercurl || self.underline {
+                push_str(out, "\x1b[24m")
+                self.undercurl = false
+                self.underline = false
+            }
+            if self.has_ul_color {
+                push_str(out, "\x1b[59m")
+                self.has_ul_color = false
+            }
+        }
+    }
+}
+
+fn truncate_utf8_cols(s: &str, max_cols: i32, tab_width: i32) -> (string, i32) {
+    if max_cols <= 0 || s.len == 0 { return ("", 0) }
+    mut vis := 0
+    mut i := 0
+    while i < s.len {
+        nxt := buf.next_char_col(s, i)
+        w := buf.char_display_width(s, i, nxt, vis, tab_width)
+        if vis + w > max_cols { break }
+        vis += w
+        i = nxt
+    }
+    ((&s[0..i]).str(), vis)
+}
+
+fn str_cols(s: &str) -> i32 {
+    (_, cols) := truncate_utf8_cols(s, 100000, 4)
+    cols
+}
+
+fn pad_right_num(n: i32, width: i32) -> string {
+    s := n.str()
+    if s.len >= width { return s }
+    mut out := ""
+    for _ in 0..(width - s.len) { out += " " }
+    out + s
+}
+
+fn is_lig_op_byte(b: u8) -> bool {
+    b == b'=' || b == b'!' || b == b'<' || b == b'>' || b == b'-' || b == b':' || b == b'&' || b == b'|'
+}
+
+fn unicode_ligature_at(s: &str, col: i32) -> string {
+    if col + 1 >= s.len { return "" }
+    if col > 0 && is_lig_op_byte(s[col - 1]) { return "" }
+    if col + 2 < s.len && is_lig_op_byte(s[col + 2]) { return "" }
+    a := s[col]
+    c2 := s[col + 1]
+    if a == b'-' && c2 == b'>' { return "→ " }
+    if a == b'=' && c2 == b'>' { return "⇒ " }
+    if a == b'!' && c2 == b'=' { return "≠ " }
+    if a == b'<' && c2 == b'=' { return "≤ " }
+    if a == b'>' && c2 == b'=' { return "≥ " }
+    if a == b'=' && c2 == b'=' { return "≡ " }
+    if a == b':' && c2 == b':' { return "∷ " }
+    if a == b'&' && c2 == b'&' { return "∧ " }
+    if a == b'|' && c2 == b'|' { return "∨ " }
+    ""
+}
+
+fn byte_in_selection(b: &buf.Buffer, row: i32, byte_col: i32, visual_line: bool, ed_mode: ed_mod.EditorMode) -> (bool, bool, bool) {
+    mut selected := false
+    mut sec_cursor := false
+    mut any_cursor := false
+    for i in 0..b.selections.len {
+        sel := b.selections[i]
+        if sel.head.line == row && sel.head.col == byte_col {
+            any_cursor = true
+            if i != b.primary { sec_cursor = true }
+        }
+        if visual_line {
+            (s, e) := sel.ordered()
+            if row >= s.line && row <= e.line {
+                selected = true
+            }
+            continue
+        }
+        if sel.is_collapsed() {
+            if (ed_mode == .Visual || ed_mode == .Select) && sel.head.line == row && sel.head.col == byte_col {
+                selected = true
+            }
+            continue
+        }
+        (s, e) := sel.ordered()
+        pos := buf.Pos { line: row, col: byte_col }
+        if ed_mode == .Visual {
+            if buf.pos_le(s, pos) && buf.pos_le(pos, e) {
+                selected = true
+            }
+        } else {
+            if buf.pos_le(s, pos) && buf.pos_lt(pos, e) {
+                selected = true
+            }
+        }
+    }
+    (selected, sec_cursor, any_cursor)
+}
+
+fn byte_in_search(matches: &[]buf.SearchMatch, row: i32, col: i32) -> bool {
+    for m in matches {
+        if m.line == row && col >= m.start && col < m.end {
+            return true
+        }
+    }
+    false
+}
+
+fn token_kind_at(tokens: &[]hl.Token, byte_col: i32) -> hl.TokenKind {
+    for t in tokens {
+        if byte_col >= t.start && byte_col < t.end {
+            return t.kind
+        }
+        if t.start > byte_col { break }
+    }
+    .Normal
+}
+
+fn line_diag_severity(diags: &[]lsp.Diagnostic, line: i32) -> Option<lsp.DiagSeverity> {
+    mut best: Option<lsp.DiagSeverity> = .None
+    for d in diags {
+        if line >= d.start_line && line <= d.end_line {
+            match best {
+                .None => { best = .Some(d.severity) },
+                .Some(cur) => {
+                    if d.severity == .Error || (d.severity == .Warning && cur != .Error) {
+                        best = .Some(d.severity)
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+fn diag_at_col(diags: &[]lsp.Diagnostic, line: i32, byte_col: i32, use_utf8: bool, line_str: &str) -> Option<lsp.DiagSeverity> {
+    mut best: Option<lsp.DiagSeverity> = .None
+    for d in diags {
+        if line < d.start_line || line > d.end_line { continue }
+        sc := if line == d.start_line {
+            if use_utf8 { d.start_col } else { buf.byte_col_from_utf16(line_str, d.start_col) }
+        } else { 0 }
+        ec := if line == d.end_line {
+            if use_utf8 { d.end_col } else { buf.byte_col_from_utf16(line_str, d.end_col) }
+        } else { line_str.len + 1 }
+        eff_ec := if ec <= sc { sc + 1 } else { ec }
+        if byte_col >= sc && byte_col < eff_ec {
+            best = .Some(d.severity)
+        }
+    }
+    best
+}
+
+fn first_diag_on_line(diags: &[]lsp.Diagnostic, line: i32) -> Option<(lsp.DiagSeverity, string)> {
+    mut best_sev: Option<lsp.DiagSeverity> = .None
+    mut best_msg := ""
+    for d in diags {
+        if line >= d.start_line && line <= d.end_line {
+            if best_sev.is_none() || d.severity == .Error {
+                best_sev = .Some(d.severity)
+                best_msg = d.message.clone()
+                if d.severity == .Error { break }
+            }
+        }
+    }
+    match best_sev {
+        .Some(s) => .Some((s, best_msg)),
+        .None => .None,
+    }
+}
+
+fn diag_color(th: &theme.Theme, sev: lsp.DiagSeverity) -> theme.Rgb {
+    if sev == .Error { th.red }
+    else if sev == .Warning { th.yellow }
+    else { th.blue }
+}
+
+fn should_show_welcome(ed: &ed_mod.Editor) -> bool {
+    if !ed.show_welcome || ed.buffers.len != 1 { return false }
+    b := &ed.buffers[0]
+    !b.dirty && b.path == "[scratch]" && b.line_count() == 1 && b.line_at(0).len == 0
+}
+
+fn render_tabline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    push_move(out, 1, 1)
+    pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
+    push_str(out, " ded ")
+    mut used := 5
+
+    for i in 0..ed.buffers.len {
+        b := &ed.buffers[i]
+        is_active := i == ed.active_buf
+        dirty := if b.dirty { " ●" } else { "" }
+        label := f" {i + 1}:{b.display_name()}{dirty} "
+        lcols := str_cols(label.as_str())
+        if used + lcols >= ed.term_cols { break }
+        if is_active {
+            pen.apply(out, th.text, th.surface0, true, false, false, false, th.base)
+        } else {
+            pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+        }
+        push_str(out, label.as_str())
+        used += lcols
+    }
+
+    pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+    if used < ed.term_cols {
+        push_spaces(out, ed.term_cols - used)
+    }
+    pen.reset(out)
+}
+
+fn render_sidebar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    sw := ed.sidebar_width()
+    vh := ed.viewport_height()
+    if sw <= 2 || vh < 2 { return }
+    focused := ed.mode == .Tree
+    div_fg := if focused { th.blue } else { th.surface1 }
+
+    // Header row (row 2)
+    push_move(out, 2, 1)
+    inner_w := sw - 1
+    if focused {
+        pen.apply(out, th.base, th.blue, true, false, false, false, th.base)
+    } else {
+        pen.apply(out, th.subtext, th.surface0, true, false, false, false, th.base)
+    }
+    (hdr, hw) := truncate_utf8_cols(" EXPLORER", inner_w, 4)
+    push_str(out, hdr.as_str())
+    if hw < inner_w { push_spaces(out, inner_w - hw) }
+    pen.apply(out, div_fg, th.base, false, false, false, false, th.base)
+    push_str(out, "│")
+
+    list_h := vh - 1
+    for r in 0..list_h {
+        idx := ed.tree.scroll_y + r
+        push_move(out, 3 + r, 1)
+        if idx >= ed.tree.nodes.len {
+            pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+            push_spaces(out, inner_w)
+            pen.apply(out, div_fg, th.base, false, false, false, false, th.base)
+            push_str(out, "│")
+            continue
+        }
+        node := &ed.tree.nodes[idx]
+        is_sel := idx == ed.tree.selected
+        row_bg := if is_sel {
+            if focused { th.sel_bg } else { th.surface0 }
+        } else {
+            th.mantle
+        }
+        row_fg := if node.is_dir {
+            th.blue
+        } else if is_sel {
+            th.lavender
+        } else {
+            th.text
+        }
+        mut indent: string = " "
+        for _ in 0..node.depth { indent = f"{indent}  " }
+        icon := if node.is_dir {
+            if node.expanded { "▾ " } else { "▸ " }
+        } else {
+            "· "
+        }
+        line := f"{indent}{icon}{node.name}"
+        (clipped, cw) := truncate_utf8_cols(line.as_str(), inner_w, 4)
+        pen.apply(out, row_fg, row_bg, node.is_dir && (is_sel || node.expanded), false, false, false, th.base)
+        push_str(out, clipped.as_str())
+        if cw < inner_w { push_spaces(out, inner_w - cw) }
+        pen.apply(out, div_fg, th.base, false, false, false, false, th.base)
+        push_str(out, "│")
+    }
+    pen.reset(out)
+}
+
+fn print_centered_plain(out: &mut []u8, row: i32, area_left1: i32, area_w: i32, s: &str, fg: theme.Rgb, bg: theme.Rgb, bold: bool, pen: &mut Pen) {
+    cols := str_cols(s)
+    pad_l := if area_w > cols { (area_w - cols) / 2 } else { 0 }
+    push_move(out, row, area_left1 + pad_l)
+    pen.apply(out, fg, bg, bold, false, false, false, bg)
+    (clipped, _) := truncate_utf8_cols(s, area_w - pad_l, 4)
+    push_str(out, clipped.as_str())
+}
+
+fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    sw := ed.sidebar_width()
+    vh := ed.viewport_height()
+    area_w := ed.term_cols - sw
+    area_left := sw + 1
+    for r in 0..vh {
+        push_move(out, r + 2, area_left)
+        pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+        push_spaces(out, area_w)
+    }
+
+    eff_km := match ed.keymap { .Vim => "Vim", .Helix => "Helix (SE/US)" }
+    th_name := theme.theme_name(ed.theme_id)
+    lig_name := cfg.ligature_mode_name(ed.ligatures)
+    cur_name := cfg.cursor_mode_name(ed.cursor_mode)
+
+    mut logo: []string = [
+        "██████╗  ███████╗ ██████╗ ",
+        "██╔══██╗ ██╔════╝ ██╔══██╗",
+        "██║  ██║ █████╗   ██║  ██║",
+        "██║  ██║ ██╔══╝   ██║  ██║",
+        "██████╔╝ ███████╗ ██████╔╝",
+        "╚═════╝  ╚══════╝ ╚═════╝ ",
+    ]
+    mut logo_colors: []theme.Rgb = [
+        th.mauve,
+        th.lavender,
+        th.blue,
+        th.teal,
+        th.green,
+        th.overlay,
+    ]
+
+    mut actions_key: []string = [
+        "Space f",
+        "Space g",
+        "Space e",
+        "Ctrl+p ",
+        "Space T",
+        "Space c",
+        ":help  ",
+        ":q     ",
+    ]
+    mut actions_desc: []string = [
+        "Fuzzy file picker (split preview)",
+        "Live workspace grep",
+        "Toggle File Explorer sidebar",
+        "Command Palette (all actions)",
+        "Live-preview Theme Picker (10 themes)",
+        "Toggle language-aware line comments",
+        "Keybinding & Ex command reference",
+        "Quit editor",
+    ]
+
+    compact := vh < 22
+    tagline_h := if compact { 2 } else { 3 }
+    pill_h := 2
+    card_h := actions_desc.len + 2
+    total_h := logo.len + tagline_h + pill_h + card_h
+
+    if area_w < 44 || total_h > vh {
+        // Fallback minimal centered banner for very short terminals
+        mid := 2 + vh / 2
+        if mid >= 2 {
+            print_centered_plain(out, mid - 1, area_left, area_w, "ded · Terminal-First Editor · Dunder 2.6.0", th.mauve, th.base, true, pen)
+            print_centered_plain(out, mid + 1, area_left, area_w, "Space f: Files  |  Space g: Grep  |  Ctrl+p: Palette  |  :q: Quit", th.subtext, th.base, false, pen)
+        }
+        pen.reset(out)
+        return
+    }
+
+    mut cur_r := 2 + (vh - total_h) / 2
+
+    // 1. Gradient ANSI Shadow logo
+    for i in 0..logo.len {
+        print_centered_plain(out, cur_r, area_left, area_w, logo[i].as_str(), logo_colors[i], th.base, i < 5, pen)
+        cur_r += 1
+    }
+
+    if !compact { cur_r += 1 }
+    // 2. Centered tagline
+    print_centered_plain(out, cur_r, area_left, area_w, "terminal-first modal editor  ·  Dunder 2.6.0", th.subtext, th.base, false, pen)
+    cur_r += 2
+
+    // 3. Colored status pills row
+    eff_lay := layout.layout_short(ed.effective_layout())
+    mut pills_labels: []string = [
+        f" {eff_km} ",
+        f" {th_name} ",
+        f" lig:{lig_name} ",
+        f" cur:{cur_name} ",
+        f" kbd:{eff_lay} ",
+    ]
+    mut pills_colors: []theme.Rgb = [th.teal, th.lavender, th.peach, th.green, th.blue]
+    if ed.git_branch.len > 0 {
+        pills_labels.push(f" ⎇ {ed.git_branch} ")
+        pills_colors.push(th.mauve)
+    }
+    mut pills_total_w := 0
+    for i in 0..pills_labels.len {
+        if i > 0 { pills_total_w += 1 }
+        pills_total_w += str_cols(pills_labels[i].as_str())
+    }
+    mut px := area_left + (if area_w > pills_total_w { (area_w - pills_total_w) / 2 } else { 0 })
+    for i in 0..pills_labels.len {
+        pw := str_cols(pills_labels[i].as_str())
+        if px + pw > ed.term_cols { break }
+        push_move(out, cur_r, px)
+        pen.apply(out, pills_colors[i], th.surface0, true, false, false, false, th.base)
+        push_str(out, pills_labels[i].as_str())
+        px += pw
+        if i + 1 < pills_labels.len && px < ed.term_cols {
+            pen.apply(out, th.base, th.base, false, false, false, false, th.base)
+            out.push(b' ')
+            px += 1
+        }
+    }
+    cur_r += 2
+
+    // 4. Rounded Quick Actions card
+    card_w := if area_w - 6 < 58 { area_w - 6 } else { 58 }
+    left_c := area_left + (area_w - card_w) / 2
+    draw_box(out, cur_r, left_c, card_w, card_h, "Quick Actions", th, pen)
+    inner_w := card_w - 2
+    for i in 0..actions_desc.len {
+        push_move(out, cur_r + 1 + i, left_c + 1)
+        key_s := f" {actions_key[i]} "
+        kw := str_cols(key_s.as_str())
+        desc_budget := inner_w - kw - 3
+        (desc_clip, dw) := truncate_utf8_cols(actions_desc[i].as_str(), desc_budget, 4)
+
+        pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+        push_str(out, " ")
+        push_str(out, desc_clip.as_str())
+        gap := inner_w - 1 - dw - kw - 1
+        if gap > 0 { push_spaces(out, gap) }
+        pen.apply(out, th.peach, th.surface0, true, false, false, false, th.base)
+        push_str(out, key_s.as_str())
+        pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+        push_str(out, " ")
+    }
+    pen.reset(out)
+}
+
+fn render_image_viewport(
+    out: &mut []u8,
+    sw: i32,
+    vh: i32,
+    term_cols: i32,
+    ed_mode: ed_mod.EditorMode,
+    proto_pref: img.ImageProtocol,
+    kitty_supported: bool,
+    cached_img_id: i32,
+    is_cached: bool,
+    img_data: &img.ImageData,
+    th: &theme.Theme,
+    pen: &mut Pen,
+) -> (bool, bool) {
+    area_w := term_cols - sw
+    area_left := sw + 1
+    for r in 0..vh {
+        push_move(out, r + 2, area_left)
+        pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+        push_spaces(out, area_w)
+    }
+
+    proto := img.resolve_protocol(proto_pref, kitty_supported)
+    proto_s := img.image_protocol_name(proto)
+    kb := img_data.file_bytes / 1024
+    info_s := f" {img_data.format} · {img_data.width}×{img_data.height} · {kb} KB · {proto_s} "
+    print_centered_plain(out, 2, area_left, area_w, info_s.as_str(), th.teal, th.surface0, true, pen)
+
+    avail_rows := vh - 2
+    avail_cols := area_w - 4
+    if avail_rows < 2 || avail_cols < 4 {
+        pen.reset(out)
+        return (false, false)
+    }
+    src_w := if img_data.width > 0 { img_data.width } else if img_data.preview_w > 0 { img_data.preview_w } else { 1 }
+    src_h := if img_data.height > 0 { img_data.height } else if img_data.preview_h > 0 { img_data.preview_h } else { 1 }
+
+    mut disp_cols := avail_cols
+    mut disp_rows := (avail_cols * src_h) / (src_w * 2)
+    if disp_rows > avail_rows {
+        disp_rows = avail_rows
+        disp_cols = (avail_rows * 2 * src_w) / src_h
+    }
+    if disp_cols > avail_cols { disp_cols = avail_cols }
+    if disp_cols < 4 { disp_cols = 4 }
+    if disp_rows < 2 { disp_rows = 2 }
+
+    top_r := 3 + (avail_rows - disp_rows) / 2
+    left_c := area_left + (area_w - disp_cols) / 2
+
+    if proto == .Kitty && ed_mode != .Picker && img_data.png_b64.len > 0 {
+        pen.reset(out)
+        push_move(out, top_r, left_c)
+        if is_cached {
+            seq := img.kitty_place_seq(cached_img_id, disp_cols, disp_rows)
+            push_str(out, seq.as_str())
+            return (true, false)
+        }
+        next_id := cached_img_id + 1
+        seq := img.kitty_transmit_seq(img_data.png_b64.as_str(), next_id, disp_cols, disp_rows)
+        push_str(out, seq.as_str())
+        return (true, true)
+    }
+
+    pw := img_data.preview_w
+    ph := img_data.preview_h
+    if pw <= 0 || ph <= 0 || img_data.pixels.len < pw * ph * 3 {
+        print_centered_plain(out, 3 + avail_rows / 2, area_left, area_w, "(No preview bitmap available)", th.subtext, th.base, false, pen)
+        pen.reset(out)
+        return (false, false)
+    }
+
+    for r in 0..disp_rows {
+        push_move(out, top_r + r, left_c)
+        mut py_top := ((r * 2) * ph) / (disp_rows * 2)
+        mut py_bot := ((r * 2 + 1) * ph) / (disp_rows * 2)
+        if py_top >= ph { py_top = ph - 1 }
+        if py_bot >= ph { py_bot = ph - 1 }
+        for c in 0..disp_cols {
+            mut px := (c * pw) / disp_cols
+            if px >= pw { px = pw - 1 }
+            t_off := (py_top * pw + px) * 3
+            b_off := (py_bot * pw + px) * 3
+            top_c := theme.Rgb { r: img_data.pixels[t_off], g: img_data.pixels[t_off + 1], b: img_data.pixels[t_off + 2] }
+            bot_c := theme.Rgb { r: img_data.pixels[b_off], g: img_data.pixels[b_off + 1], b: img_data.pixels[b_off + 2] }
+            pen.apply(out, top_c, bot_c, false, false, false, false, th.base)
+            push_str(out, "▀")
+        }
+    }
+    pen.reset(out)
+    (false, false)
+}
+
+fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    sw := ed.sidebar_width()
+    vh := ed.viewport_height()
+    gw := ed.gutter_width()
+    cc := ed.code_cols()
+    tw := ed.tab_width
+    use_utf8 := ed.lsp_client.use_utf8
+    is_vline := ed.mode == .VisualLine
+    show_nums := ed.show_line_numbers
+    rel_nums := ed.relative_numbers
+    ed_mode := ed.mode
+    lig_mode := ed.ligatures
+    show_guides := ed.indent_guides
+
+    mut buf_diags: []lsp.Diagnostic = []
+    mut buf_diffs: []git.DiffKind = []
+    abs_key := ed.buffers[ed.active_buf].abs_path.clone()
+    if abs_key.len > 0 {
+        if .Some(dlist) := ed.diagnostics.get_ref(abs_key) {
+            for d in dlist {
+                buf_diags.push(lsp.Diagnostic {
+                    start_line: d.start_line,
+                    start_col: d.start_col,
+                    end_line: d.end_line,
+                    end_col: d.end_col,
+                    severity: d.severity,
+                    message: d.message.clone(),
+                    code: d.code.clone(),
+                })
+            }
+        }
+        if .Some(glist) := ed.git_diffs.get_ref(abs_key) {
+            for gi in 0..glist.len {
+                buf_diffs.push(glist[gi])
+            }
+        }
+    }
+
+    scroll_y := ed.buffers[ed.active_buf].scroll_y
+    scroll_x := ed.buffers[ed.active_buf].scroll_x
+    ed.buffers[ed.active_buf].ensure_hl_states(scroll_y + vh - 1)
+
+    b := &ed.buffers[ed.active_buf]
+    cur := b.cursor()
+    bracket_match := if ed_mode == .Normal || ed_mode == .Visual || ed_mode == .Select {
+        b.find_matching_bracket(cur)
+    } else { .None }
+    search_matches := if ed.search_query.len > 0 {
+        b.find_search_matches(ed.search_query.as_str())
+    } else { [] }
+
+    num_w := gw - 3
+    for screen_r in 0..vh {
+        row_idx := scroll_y + screen_r
+        push_move(out, screen_r + 2, sw + 1)
+        if row_idx >= b.line_count() {
+            pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+            push_str(out, " ~")
+            rem := ed.term_cols - sw - 2
+            if rem > 0 { push_spaces(out, rem) }
+            continue
+        }
+
+        is_cur_line := row_idx == cur.line
+        line_bg := if is_cur_line { th.curline_bg } else { th.base }
+
+        // Sign gutter: diagnostic dot takes priority over git diff mark
+        match line_diag_severity(&buf_diags, row_idx) {
+            .Some(sev) => {
+                pen.apply(out, diag_color(th, sev), th.base, false, false, false, false, th.base)
+                push_str(out, "●")
+            },
+            .None => {
+                gdiff := if row_idx < buf_diffs.len { buf_diffs[row_idx] } else { git.DiffKind.None }
+                match gdiff {
+                    .Added => {
+                        pen.apply(out, th.green, th.base, false, false, false, false, th.base)
+                        push_str(out, "▎")
+                    },
+                    .Modified => {
+                        pen.apply(out, th.yellow, th.base, false, false, false, false, th.base)
+                        push_str(out, "▎")
+                    },
+                    .Deleted => {
+                        pen.apply(out, th.red, th.base, false, false, false, false, th.base)
+                        push_str(out, "▁")
+                    },
+                    .None => {
+                        pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+                        push_str(out, " ")
+                    },
+                }
+            },
+        }
+
+        if show_nums {
+            disp_num := if rel_nums && !is_cur_line {
+                if row_idx > cur.line { row_idx - cur.line } else { cur.line - row_idx }
+            } else { row_idx + 1 }
+            if is_cur_line {
+                pen.apply(out, th.lavender, th.base, true, false, false, false, th.base)
+            } else {
+                pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+            }
+            push_str(out, pad_right_num(disp_num, num_w).as_str())
+            pen.apply(out, th.surface1, th.base, false, false, false, false, th.base)
+            push_str(out, " │")
+        } else {
+            pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+            push_str(out, " ")
+        }
+
+        line_s := b.line_at(row_idx)
+        hl_state := if row_idx < b.hl_states.len { b.hl_states[row_idx] } else { hl.LineState.Normal }
+        (tokens, _) := hl.tokenize_line(b.lang, line_s, hl_state)
+
+        mut indent_end := 0
+        if show_guides {
+            while indent_end < line_s.len && (line_s[indent_end] == b' ' || line_s[indent_end] == b'\t') {
+                indent_end += 1
+            }
+        }
+
+        mut vis := 0
+        mut drawn := 0
+        mut bi := 0
+        while bi < line_s.len && drawn < cc {
+            nxt := buf.next_char_col(line_s, bi)
+            cw := buf.char_display_width(line_s, bi, nxt, vis, tw)
+            if vis + cw <= scroll_x {
+                vis += cw
+                bi = nxt
+                continue
+            }
+            if drawn + cw > cc { break }
+
+            kind := token_kind_at(&tokens, bi)
+            st := hl.token_style_for(th, kind)
+            (is_sel, is_sec_cur, is_any_cur) := byte_in_selection(b, row_idx, bi, is_vline, ed_mode)
+            is_search := byte_in_search(&search_matches, row_idx, bi)
+            is_bmatch := match bracket_match {
+                .Some(mp) => mp.line == row_idx && mp.col == bi,
+                .None => false,
+            }
+            d_sev := diag_at_col(&buf_diags, row_idx, bi, use_utf8, line_s)
+
+            // Optional Unicode operator ligatures (keeps 2-column alignment exact)
+            if lig_mode == .Unicode && nxt == bi + 1 && bi + 1 < line_s.len && drawn + 2 <= cc && !is_any_cur {
+                lig := unicode_ligature_at(line_s, bi)
+                if lig.len > 0 {
+                    (is_sel2, is_sec2, is_any2) := byte_in_selection(b, row_idx, bi + 1, is_vline, ed_mode)
+                    kind2 := token_kind_at(&tokens, bi + 1)
+                    if !is_any2 && !is_sec2 && is_sel2 == is_sel && kind2 == kind {
+                        (fg, bg) := if is_sel {
+                            (st.fg, th.sel_bg)
+                        } else if is_search {
+                            (th.yellow, th.search_bg)
+                        } else {
+                            (st.fg, line_bg)
+                        }
+                        mut uc := false
+                        mut ul_c := th.base
+                        if .Some(sv) := d_sev { uc = true; ul_c = diag_color(th, sv) }
+                        pen.apply(out, fg, bg, st.bold || is_bmatch, st.italic, is_bmatch, uc, ul_c)
+                        push_str(out, lig.as_str())
+                        vis += 2
+                        drawn += 2
+                        bi += 2
+                        continue
+                    }
+                }
+            }
+
+            // Indent guide on leading spaces
+            if show_guides && bi < indent_end && line_s[bi] == b' ' && !is_sel && !is_sec_cur && !is_search && !is_bmatch && d_sev.is_none() && tw > 0 && vis > 0 && (vis % tw == 0) {
+                pen.apply(out, th.surface1, line_bg, false, false, false, false, th.base)
+                push_str(out, "│")
+                vis += cw
+                drawn += cw
+                bi = nxt
+                continue
+            }
+
+            (fg, bg) := if is_sec_cur {
+                (th.sec_cursor_fg, th.sec_cursor_bg)
+            } else if is_sel {
+                (st.fg, th.sel_bg)
+            } else if is_search {
+                (th.yellow, th.search_bg)
+            } else {
+                (st.fg, line_bg)
+            }
+            mut uc := false
+            mut ul_c := th.base
+            if .Some(sv) := d_sev {
+                uc = true
+                ul_c = diag_color(th, sv)
+            }
+
+            pen.apply(out, fg, bg, st.bold || is_bmatch, st.italic, is_bmatch && !uc, uc, ul_c)
+            if line_s[bi] == b'\t' {
+                push_spaces(out, cw)
+            } else if line_s[bi] < 32 {
+                out.push(b' ')
+            } else {
+                push_str(out, &line_s[bi..nxt])
+            }
+
+            vis += cw
+            drawn += cw
+            bi = nxt
+        }
+
+        (eol_sel, eol_sec, _) := byte_in_selection(b, row_idx, line_s.len, is_vline, ed_mode)
+        if drawn < cc && (eol_sec || eol_sel) {
+            if eol_sec {
+                pen.apply(out, th.sec_cursor_fg, th.sec_cursor_bg, false, false, false, false, th.base)
+            } else {
+                pen.apply(out, th.text, th.sel_bg, false, false, false, false, th.base)
+            }
+            out.push(b' ')
+            drawn += 1
+        }
+
+        if drawn + 4 < cc {
+            if .Some((sev, msg)) := first_diag_on_line(&buf_diags, row_idx) {
+                pen.apply(out, diag_color(th, sev), line_bg, false, false, false, false, th.base)
+                push_str(out, "  ")
+                drawn += 2
+                avail := cc - drawn
+                if avail > 4 {
+                    raw_v := f"● {msg}"
+                    (clipped, cl_w) := truncate_utf8_cols(raw_v.as_str(), avail, tw)
+                    push_str(out, clipped.as_str())
+                    drawn += cl_w
+                }
+            }
+        }
+
+        if drawn < cc {
+            pen.apply(out, th.text, line_bg, false, false, false, false, th.base)
+            push_spaces(out, cc - drawn)
+        }
+    }
+    pen.reset(out)
+}
+
+fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    row := ed.term_rows - 1
+    if row < 2 { return }
+    push_move(out, row, 1)
+
+    (mode_label, mode_bg) := match ed.mode {
+        .Normal => (" NORMAL ", th.blue),
+        .Insert => (" INSERT ", th.green),
+        .Visual => (" VISUAL ", th.mauve),
+        .VisualLine => (" V-LINE ", th.mauve),
+        .Select => (" SELECT ", th.teal),
+        .Command => (" COMMAND ", th.peach),
+        .SearchForward | .SearchBackward => (" SEARCH ", th.yellow),
+        .SelectMatches => (" MATCH ", th.peach),
+        .SplitSelection => (" SPLIT ", th.peach),
+        .Picker => (" PICKER ", th.lavender),
+        .Tree => (" TREE ", th.teal),
+    }
+
+    pen.apply(out, th.base, mode_bg, true, false, false, false, th.base)
+    push_str(out, mode_label)
+
+    (km_label, km_fg) := match ed.keymap {
+        .Vim => (" VIM ", th.green),
+        .Helix => (" HX ", th.teal),
+    }
+    pen.apply(out, km_fg, th.surface1, true, false, false, false, th.base)
+    push_str(out, km_label)
+
+    mut used_left := str_cols(mode_label) + str_cols(km_label)
+
+    if ed.git_branch.len > 0 {
+        git_s := f" ⎇ {ed.git_branch} "
+        pen.apply(out, th.lavender, th.surface0, true, false, false, false, th.base)
+        push_str(out, git_s.as_str())
+        used_left += str_cols(git_s.as_str())
+    }
+
+    b := &ed.buffers[ed.active_buf]
+    dirty_s := if b.dirty { " [+]" } else { "" }
+    ro_s := if b.read_only { " [RO]" } else { "" }
+    sel_s := if b.selections.len > 1 { f" ({b.selections.len} sel)" } else { "" }
+    left_info := f" {b.display_name()}{dirty_s}{ro_s}{sel_s} "
+
+    pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+    push_str(out, left_info.as_str())
+    used_left += str_cols(left_info.as_str())
+
+    (errs, warns) := ed.active_diagnostics_count()
+    lsp_s := if ed.lsp_client.is_running() {
+        st := if ed.lsp_client.initialized { "" } else { "…" }
+        f"LSP:{ed.lsp_client.server_name}{st} E:{errs} W:{warns}"
+    } else {
+        "LSP:off"
+    }
+    pend_s := pending_label(ed.pending, ed.count)
+    pend_part := if pend_s.len > 0 { f" [{pend_s}]" } else { "" }
+    cur := b.cursor()
+    vis_col := buf.visual_col(b.line_at(cur.line), cur.col, ed.tab_width) + 1
+    total_l := b.line_count()
+    pct_s := if total_l <= 1 || cur.line == 0 {
+        "Top"
+    } else if cur.line + 1 >= total_l {
+        "Bot"
+    } else {
+        p := ((cur.line + 1) * 100) / total_l
+        f"{p}%"
+    }
+    lname := hl.lang_name(b.lang)
+    tname := theme.theme_name(ed.theme_id)
+    lig_badge := match ed.ligatures {
+        .Font => "LIG",
+        .Unicode => "UNI",
+        .Off => "RAW",
+    }
+    eff_lay := layout.layout_short(ed.effective_layout())
+    right_info := f"{pend_part} {lsp_s} │ {eff_lay} │ {lig_badge} │ {tname} │ {lname} │ Ln {cur.line + 1}:{vis_col} │ {pct_s} "
+    r_cols := str_cols(right_info.as_str())
+
+    mut gap := ed.term_cols - used_left - r_cols
+    if gap < 0 { gap = 0 }
+    push_spaces(out, gap)
+    if used_left + gap < ed.term_cols {
+        avail := ed.term_cols - used_left - gap
+        (r_clipped, _) := truncate_utf8_cols(right_info.as_str(), avail, 4)
+        pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+        push_str(out, r_clipped.as_str())
+    }
+    pen.reset(out)
+}
+
+fn pending_label(p: ed_mod.PendingOp, count: i32) -> string {
+    cnt_s := if count > 0 { count.str() } else { "" }
+    op_s := match p {
+        .None => "",
+        .Delete => "d",
+        .Change => "c",
+        .Yank => "y",
+        .Indent => ">",
+        .Dedent => "<",
+        .Goto => "g",
+        .Leader => "SPC",
+        .Match => "m",
+        .MatchInside => "mi",
+        .MatchAround => "ma",
+        .FindChar(fwd, till) => {
+            if fwd && !till { "f" }
+            else if fwd && till { "t" }
+            else if !fwd && !till { "F" }
+            else { "T" }
+        },
+        .ReplaceChar => "r",
+        .BracketPrev => "[",
+        .BracketNext => "]",
+        .TextObj(around) => if around { "a" } else { "i" },
+        .OpTextObj(code, around) => {
+            oc := match code { 0 => "d", 1 => "c", _ => "y" }
+            oa := if around { "a" } else { "i" }
+            f"{oc}{oa}"
+        },
+        .OpFindChar(code, fwd, till) => {
+            oc := match code { 0 => "d", 1 => "c", _ => "y" }
+            fc := if fwd && !till { "f" } else if fwd && till { "t" } else if !fwd && !till { "F" } else { "T" }
+            f"{oc}{fc}"
+        },
+        .OpGoto(code) => {
+            oc := match code { 0 => "d", 1 => "c", 2 => "y", 3 => ">", _ => "<" }
+            f"{oc}g"
+        },
+        .CommentLine => "gc",
+        .ViewZ => "z",
+    }
+    f"{cnt_s}{op_s}"
+}
+
+fn prompt_prefix(mode: ed_mod.EditorMode) -> string {
+    match mode {
+        .Command => ":",
+        .SearchForward => "/",
+        .SearchBackward => "?",
+        .SelectMatches => "select: ",
+        .SplitSelection => "split: ",
+        _ => "",
+    }
+}
+
+fn is_prompt_mode(mode: ed_mod.EditorMode) -> bool {
+    mode == .Command || mode == .SearchForward || mode == .SearchBackward || mode == .SelectMatches || mode == .SplitSelection
+}
+
+fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    row := ed.term_rows
+    if row < 1 { return }
+    push_move(out, row, 1)
+
+    if is_prompt_mode(ed.mode) {
+        prefix := prompt_prefix(ed.mode)
+        pen.apply(out, th.peach, th.base, false, false, false, false, th.base)
+        push_str(out, prefix.as_str())
+        pen.apply(out, th.text, th.base, false, false, false, false, th.base)
+        (clipped, cw) := truncate_utf8_cols(ed.cmd_input.as_str(), ed.term_cols - prefix.len, 4)
+        push_str(out, clipped.as_str())
+        if prefix.len + cw < ed.term_cols { push_spaces(out, ed.term_cols - prefix.len - cw) }
+        pen.reset(out)
+        return
+    }
+
+    if ed.status_msg.len > 0 {
+        fg := if ed.status_is_err { th.red } else { th.subtext }
+        pen.apply(out, fg, th.base, false, false, false, false, th.base)
+        (clipped, cw) := truncate_utf8_cols(ed.status_msg.as_str(), ed.term_cols, 4)
+        push_str(out, clipped.as_str())
+        if cw < ed.term_cols { push_spaces(out, ed.term_cols - cw) }
+        pen.reset(out)
+        return
+    }
+
+    cur_line := ed.buffers[ed.active_buf].cursor().line
+    line_diags := ed.line_diagnostics(cur_line)
+    if line_diags.len > 0 {
+        d := &line_diags[0]
+        pen.apply(out, diag_color(th, d.severity), th.base, false, false, false, false, th.base)
+        code_part := if d.code.len > 0 { f"[{d.code}] " } else { "" }
+        full := f"● {code_part}{d.message}"
+        (clipped, cw) := truncate_utf8_cols(full.as_str(), ed.term_cols, 4)
+        push_str(out, clipped.as_str())
+        if cw < ed.term_cols { push_spaces(out, ed.term_cols - cw) }
+        pen.reset(out)
+        return
+    }
+
+    pen.apply(out, th.subtext, th.base, false, false, false, false, th.base)
+    push_spaces(out, ed.term_cols)
+    pen.reset(out)
+}
+
+fn draw_box(out: &mut []u8, top_row1: i32, left_col1: i32, width: i32, height: i32, title: &str, th: &theme.Theme, pen: &mut Pen) {
+    if width < 4 || height < 3 { return }
+    pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+    push_move(out, top_row1, left_col1)
+    push_str(out, "╭")
+    inner_w := width - 2
+    if title.len > 0 && inner_w > 4 {
+        t_raw := f" {title} "
+        (t_clip, tw) := truncate_utf8_cols(t_raw.as_str(), inner_w - 2, 4)
+        push_str(out, "─")
+        pen.apply(out, th.lavender, th.mantle, true, false, false, false, th.base)
+        push_str(out, t_clip.as_str())
+        pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+        rem := inner_w - 1 - tw
+        if rem > 0 { push_repeat(out, "─", rem) }
+    } else {
+        push_repeat(out, "─", inner_w)
+    }
+    push_str(out, "╮")
+
+    for r in 1..(height - 1) {
+        push_move(out, top_row1 + r, left_col1)
+        pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+        push_str(out, "│")
+        push_spaces(out, inner_w)
+        push_str(out, "│")
+    }
+
+    push_move(out, top_row1 + height - 1, left_col1)
+    pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+    push_str(out, "╰")
+    push_repeat(out, "─", inner_w)
+    push_str(out, "╯")
+}
+
+fn cursor_screen_pos(ed: &ed_mod.Editor) -> (i32, i32) {
+    sw := ed.sidebar_width()
+    gw := ed.gutter_width()
+    b := &ed.buffers[ed.active_buf]
+    cur := b.cursor()
+    vis_x := buf.visual_col(b.line_at(cur.line), cur.col, ed.tab_width)
+    sr := (cur.line - b.scroll_y) + 2
+    sc := sw + (vis_x - b.scroll_x) + gw + 1
+    (sr, sc)
+}
+
+fn resolve_cursor_style(cm: cfg.CursorMode, is_insert_like: bool) -> term.CursorStyle {
+    match cm {
+        .Block => .Block,
+        .Bar => .Bar,
+        .Underline => .Underline,
+        .Auto => if is_insert_like { term.CursorStyle.Bar } else { term.CursorStyle.Block },
+    }
+}
+
+fn completion_kind_badge(kind: i32, th: &theme.Theme) -> (string, theme.Rgb) {
+    match kind {
+        2 => ("mtd", th.blue),
+        3 => ("fn ", th.blue),
+        4 => ("new", th.peach),
+        5 => ("fld", th.teal),
+        6 => ("var", th.lavender),
+        7 | 22 => ("str", th.yellow),
+        8 => ("ifc", th.yellow),
+        9 => ("mod", th.mauve),
+        10 => ("prp", th.teal),
+        13 | 20 => ("enm", th.peach),
+        14 => ("kw ", th.mauve),
+        15 => ("snp", th.green),
+        21 => ("cst", th.peach),
+        _ => ("txt", th.subtext),
+    }
+}
+
+fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if !ed.completion.active || ed.completion.filtered.len == 0 { return }
+    (cur_r, cur_c) := cursor_screen_pos(ed)
+    total := ed.completion.filtered.len
+    max_items := if total > 10 { 10 } else { total }
+    box_h := max_items + 2
+
+    mut max_lbl := 18
+    start_idx := if ed.completion.selected >= max_items { ed.completion.selected - max_items + 1 } else { 0 }
+    for row_off in 0..max_items {
+        fi := start_idx + row_off
+        if fi >= total { break }
+        it := &ed.completion.items[ed.completion.filtered[fi]]
+        w := str_cols(it.label.as_str()) + 10
+        if w > max_lbl { max_lbl = w }
+    }
+    mut box_w := if max_lbl > 54 { 54 } else { max_lbl }
+    if box_w < 34 { box_w = 34 }
+    if ed.term_cols - 2 < box_w { box_w = ed.term_cols - 2 }
+    if box_w < 18 { return }
+
+    mut top_r := cur_r + 1
+    if top_r + box_h > ed.term_rows - 1 {
+        top_r = cur_r - box_h
+    }
+    if top_r < 2 { top_r = 2 }
+    mut left_c := cur_c
+    if left_c + box_w > ed.term_cols {
+        left_c = ed.term_cols - box_w + 1
+    }
+    if left_c < 1 { left_c = 1 }
+
+    title := f"Complete ({ed.completion.selected + 1}/{total})"
+    draw_box(out, top_r, left_c, box_w, box_h, title.as_str(), th, pen)
+    inner_w := box_w - 2
+
+    mut thumb_start := -1
+    mut thumb_end := -1
+    if total > max_items && max_items > 0 {
+        mut th_len := (max_items * max_items) / total
+        if th_len < 1 { th_len = 1 }
+        thumb_start = (start_idx * (max_items - th_len)) / (total - max_items)
+        thumb_end = thumb_start + th_len
+    }
+
+    for row_off in 0..max_items {
+        fi := start_idx + row_off
+        if fi >= total { break }
+        item_idx := ed.completion.filtered[fi]
+        it := &ed.completion.items[item_idx]
+        is_sel := fi == ed.completion.selected
+        row_bg := if is_sel { th.surface1 } else { th.mantle }
+        lbl_fg := if is_sel { th.text } else { th.subtext }
+        det_fg := if is_sel { th.teal } else { th.overlay }
+        (badge, badge_fg) := completion_kind_badge(it.kind, th)
+
+        push_move(out, top_r + 1 + row_off, left_c + 1)
+        pen.apply(out, badge_fg, row_bg, true, false, false, false, th.base)
+        push_str(out, " ")
+        push_str(out, badge.as_str())
+        push_str(out, " ")
+
+        avail := inner_w - 5
+        mut det_clip := ""
+        mut det_w := 0
+        if it.detail.len > 0 && avail >= 18 {
+            max_d := avail / 2
+            (dc, dw) := truncate_utf8_cols(it.detail.as_str(), max_d, 4)
+            det_clip = dc
+            det_w = dw
+        }
+        lbl_budget := if det_w > 0 { avail - det_w - 2 } else { avail }
+        (lbl_clip, lbl_w) := truncate_utf8_cols(it.label.as_str(), lbl_budget, 4)
+
+        pen.apply(out, lbl_fg, row_bg, is_sel, false, false, false, th.base)
+        push_str(out, lbl_clip.as_str())
+
+        mut used := lbl_w
+        if det_w > 0 {
+            gap := avail - lbl_w - det_w
+            if gap > 0 {
+                push_spaces(out, gap)
+                used += gap
+            }
+            pen.apply(out, det_fg, row_bg, false, false, false, false, th.base)
+            push_str(out, det_clip.as_str())
+            used += det_w
+        }
+        if used < avail {
+            pen.apply(out, lbl_fg, row_bg, false, false, false, false, th.base)
+            push_spaces(out, avail - used)
+        }
+
+        if row_off >= thumb_start && row_off < thumb_end {
+            pen.apply(out, th.lavender, th.mantle, false, false, false, false, th.base)
+            push_str(out, "┃")
+        }
+    }
+
+    // Side Detail / Documentation card when space permits
+    if ed.completion.selected >= 0 && ed.completion.selected < total {
+        sel_it := &ed.completion.items[ed.completion.filtered[ed.completion.selected]]
+        if sel_it.detail.len > 0 || sel_it.documentation.len > 0 {
+            avail_r := ed.term_cols - (left_c + box_w)
+            avail_l := left_c - 1
+            mut doc_left := 0
+            mut doc_w := 0
+            if avail_r >= 28 {
+                doc_left = left_c + box_w + 1
+                doc_w = if avail_r - 1 > 46 { 46 } else { avail_r - 1 }
+            } else if avail_l >= 28 {
+                doc_w = if avail_l - 1 > 46 { 46 } else { avail_l - 1 }
+                doc_left = left_c - doc_w - 1
+            }
+            if doc_w >= 26 {
+                inner_dw := doc_w - 4
+                mut dlines: []string = []
+                mut dkinds: []i32 = [] // 0=doc, 1=sig, 2=sep
+                if sel_it.detail.len > 0 {
+                    sig_wrapped := wrap_lines(sel_it.detail.as_str(), inner_dw)
+                    for sl in &sig_wrapped {
+                        dlines.push(sl.clone())
+                        dkinds.push(1)
+                    }
+                }
+                if sel_it.documentation.len > 0 {
+                    if dlines.len > 0 {
+                        dlines.push("")
+                        dkinds.push(2)
+                    }
+                    doc_wrapped := wrap_lines(sel_it.documentation.as_str(), inner_dw)
+                    for dl in &doc_wrapped {
+                        dlines.push(dl.clone())
+                        dkinds.push(0)
+                    }
+                }
+                max_dl := if dlines.len > 10 { 10 } else { dlines.len }
+                if max_dl > 0 && top_r + max_dl + 2 <= ed.term_rows {
+                    draw_box(out, top_r, doc_left, doc_w, max_dl + 2, "Detail", th, pen)
+                    for di in 0..max_dl {
+                        push_move(out, top_r + 1 + di, doc_left + 1)
+                        k := dkinds[di]
+                        if k == 2 {
+                            pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
+                            push_str(out, " ")
+                            push_repeat(out, "─", doc_w - 4)
+                            push_str(out, " ")
+                        } else {
+                            fg := if k == 1 { th.teal } else { th.text }
+                            pen.apply(out, fg, th.mantle, k == 1, false, false, false, th.base)
+                            push_str(out, " ")
+                            (dc, dw) := truncate_utf8_cols(dlines[di].as_str(), doc_w - 4, 4)
+                            push_str(out, dc.as_str())
+                            if 1 + dw < doc_w - 2 { push_spaces(out, doc_w - 2 - 1 - dw) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pen.reset(out)
+}
+
+fn wrap_lines(txt: &str, max_cols: i32) -> []string {
+    mut out: []string = []
+    mut start := 0
+    mut i := 0
+    while i <= txt.len {
+        if i == txt.len || txt[i] == b'\n' {
+            seg := (&txt[start..i]).str()
+            if seg.len == 0 {
+                out.push("")
+            } else {
+                mut pos := 0
+                while pos < seg.len {
+                    (chunk, _) := truncate_utf8_cols(&seg[pos..seg.len], max_cols, 4)
+                    if chunk.len == 0 { break }
+                    out.push(chunk.clone())
+                    pos += chunk.len
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+struct HoverLine {
+    text: string,
+    kind: i32, // 0 = prose, 1 = code, 2 = heading, 3 = hr
+}
+
+fn parse_hover_lines(txt: &str, max_cols: i32) -> []HoverLine {
+    mut out: []HoverLine = []
+    mut raw_lines: []string = []
+    mut s := 0
+    mut i := 0
+    while i <= txt.len {
+        if i == txt.len || txt[i] == b'\n' {
+            mut end := i
+            if end > s && txt[end - 1] == b'\r' { end -= 1 }
+            raw_lines.push((&txt[s..end]).str())
+            s = i + 1
+        }
+        i += 1
+    }
+    mut in_fence := false
+    for rl in &raw_lines {
+        ls := rl.as_str()
+        if ls.len >= 3 && ls[0] == u8(96) && ls[1] == u8(96) && ls[2] == u8(96) {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            wrapped := wrap_lines(ls, max_cols)
+            for wl in &wrapped {
+                out.push(HoverLine { text: wl.clone(), kind: 1 })
+            }
+            continue
+        }
+        if ls == "---" || ls == "***" || ls == "___" {
+            out.push(HoverLine { text: "", kind: 3 })
+            continue
+        }
+        if ls.len >= 2 && ls[0] == b'#' {
+            mut h := 0
+            while h < ls.len && ls[h] == b'#' { h += 1 }
+            while h < ls.len && ls[h] == b' ' { h += 1 }
+            heading := (&ls[h..ls.len]).str()
+            wrapped := wrap_lines(heading.as_str(), max_cols)
+            for wl in &wrapped {
+                out.push(HoverLine { text: wl.clone(), kind: 2 })
+            }
+            continue
+        }
+        wrapped := wrap_lines(ls, max_cols)
+        for wl in &wrapped {
+            out.push(HoverLine { text: wl.clone(), kind: 0 })
+        }
+    }
+    out
+}
+
+fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if !ed.hover.active || ed.hover.text.len == 0 { return }
+    (cur_r, cur_c) := cursor_screen_pos(ed)
+    mut box_w := 68
+    if ed.term_cols - 4 < box_w { box_w = ed.term_cols - 4 }
+    if box_w < 20 { return }
+    lines := parse_hover_lines(ed.hover.text.as_str(), box_w - 4)
+    max_lines := if lines.len > 14 { 14 } else { lines.len }
+    if max_lines == 0 { return }
+    box_h := max_lines + 2
+
+    mut top_r := cur_r - box_h
+    if top_r < 2 { top_r = cur_r + 1 }
+    if top_r + box_h > ed.term_rows - 1 { top_r = 2 }
+    mut left_c := cur_c
+    if left_c + box_w > ed.term_cols { left_c = ed.term_cols - box_w + 1 }
+    if left_c < 1 { left_c = 1 }
+
+    draw_box(out, top_r, left_c, box_w, box_h, "Hover", th, pen)
+    inner_w := box_w - 2
+    lang := ed.buffers[ed.active_buf].lang
+    mut code_state := hl.LineState.Normal
+
+    for i in 0..max_lines {
+        push_move(out, top_r + 1 + i, left_c + 1)
+        hl_item := &lines[i]
+        if hl_item.kind == 3 {
+            pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
+            push_str(out, " ")
+            push_repeat(out, "─", inner_w - 2)
+            push_str(out, " ")
+        } else if hl_item.kind == 1 {
+            pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+            push_str(out, " ")
+            ls := hl_item.text.as_str()
+            (tokens, next_st) := hl.tokenize_line(lang, ls, code_state)
+            code_state = next_st
+            mut drawn := 1
+            mut bi := 0
+            mut vis := 0
+            while bi < ls.len && drawn < inner_w - 1 {
+                nxt := buf.next_char_col(ls, bi)
+                cw := buf.char_display_width(ls, bi, nxt, vis, 4)
+                if drawn + cw > inner_w - 1 { break }
+                st := hl.token_style_for(th, token_kind_at(&tokens, bi))
+                pen.apply(out, st.fg, th.surface0, st.bold, st.italic, false, false, th.base)
+                if ls[bi] == b'\t' { push_spaces(out, cw) }
+                else if ls[bi] < 32 { out.push(b' ') }
+                else { push_str(out, &ls[bi..nxt]) }
+                vis += cw
+                drawn += cw
+                bi = nxt
+            }
+            if drawn < inner_w {
+                pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+                push_spaces(out, inner_w - drawn)
+            }
+        } else if hl_item.kind == 2 {
+            code_state = .Normal
+            pen.apply(out, th.lavender, th.mantle, true, false, false, false, th.base)
+            push_str(out, " ")
+            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 1, 4)
+            push_str(out, clipped.as_str())
+            if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+        } else {
+            code_state = .Normal
+            pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+            push_str(out, " ")
+            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 1, 4)
+            push_str(out, clipped.as_str())
+            if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+        }
+    }
+    pen.reset(out)
+}
+
+fn has_split_preview(ed: &ed_mod.Editor, p: &ed_mod.PickerState) -> bool {
+    is_preview_kind := p.kind == .Files || p.kind == .Grep || p.kind == .Diagnostics || p.kind == .Symbols || p.kind == .References
+    is_preview_kind && ed.term_cols >= 90 && ed.preview.lines.len > 0
+}
+
+fn picker_geometry(ed: &ed_mod.Editor, kind: ed_mod.PickerKind, split: bool) -> (i32, i32, i32, i32) {
+    if kind == .Themes && ed.term_cols >= 72 {
+        w := 42
+        mut h := 14
+        if h > ed.term_rows - 4 { h = ed.term_rows - 4 }
+        top_r := 2
+        left_c := ed.term_cols - w
+        return (top_r, left_c, w, h)
+    }
+    if split {
+        mut w := 130
+        if w > ed.term_cols - 6 { w = ed.term_cols - 6 }
+        mut h := (ed.term_rows * 72) / 100
+        if h < 16 { h = 16 }
+        if h > ed.term_rows - 4 { h = ed.term_rows - 4 }
+        top_r := (ed.term_rows - h) / 2 + 1
+        left_c := (ed.term_cols - w) / 2 + 1
+        return (top_r, left_c, w, h)
+    }
+    mut w := (ed.term_cols * 72) / 100
+    if w < 36 { w = ed.term_cols - 4 }
+    if w > ed.term_cols - 2 { w = ed.term_cols - 2 }
+    mut h := (ed.term_rows * 65) / 100
+    if h < 10 { h = ed.term_rows - 4 }
+    if h > ed.term_rows - 3 { h = ed.term_rows - 3 }
+    top_r := (ed.term_rows - h) / 2 + 1
+    left_c := (ed.term_cols - w) / 2 + 1
+    (top_r, left_c, w, h)
+}
+
+fn render_preview_line(
+    out: &mut []u8,
+    line_s: &str,
+    lang: hl.Lang,
+    line_no1: i32,
+    is_focus: bool,
+    width: i32,
+    th: &theme.Theme,
+    pen: &mut Pen,
+    hl_state: hl.LineState,
+) -> hl.LineState {
+    bg := if is_focus { th.curline_bg } else { th.mantle }
+    num_fg := if is_focus { th.lavender } else { th.overlay }
+    num_s := pad_right_num(line_no1, 4)
+    pen.apply(out, num_fg, bg, is_focus, false, false, false, th.base)
+    push_str(out, f"{num_s} ".as_str())
+
+    mut drawn := 5
+    avail := width - 5
+    (tokens, next_state) := hl.tokenize_line(lang, line_s, hl_state)
+    mut bi := 0
+    mut vis := 0
+    while bi < line_s.len && drawn < width {
+        nxt := buf.next_char_col(line_s, bi)
+        cw := buf.char_display_width(line_s, bi, nxt, vis, 4)
+        if drawn + cw > width { break }
+        kind := token_kind_at(&tokens, bi)
+        st := hl.token_style_for(th, kind)
+        pen.apply(out, st.fg, bg, st.bold, st.italic, false, false, th.base)
+        if line_s[bi] == b'\t' {
+            push_spaces(out, cw)
+        } else if line_s[bi] < 32 {
+            out.push(b' ')
+        } else {
+            push_str(out, &line_s[bi..nxt])
+        }
+        vis += cw
+        drawn += cw
+        bi = nxt
+    }
+    _ := avail
+    if drawn < width {
+        pen.apply(out, th.text, bg, false, false, false, false, th.base)
+        push_spaces(out, width - drawn)
+    }
+    next_state
+}
+
+fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if ed.mode != .Picker { return }
+    match &ed.picker {
+        .None => {},
+        .Some(p) => {
+            is_themes := p.kind == .Themes
+            split := has_split_preview(ed, p)
+            (top_r, left_c, w, h) := picker_geometry(ed, p.kind, split)
+            if w < 12 || h < 6 { return }
+            count_info := if is_themes {
+                f"Themes · Live Preview ({p.filtered.len}/{p.items.len})"
+            } else {
+                f"{p.title} ({p.filtered.len}/{p.items.len})"
+            }
+            draw_box(out, top_r, left_c, w, h, count_info.as_str(), th, pen)
+            inner_w := w - 2
+
+            mut left_w := inner_w
+            mut right_w := 0
+            if split {
+                left_w = (inner_w * 44) / 100
+                if left_w < 20 { left_w = 20 }
+                right_w = inner_w - 1 - left_w
+                if right_w < 16 {
+                    left_w = inner_w
+                    right_w = 0
+                }
+            }
+            do_split := right_w > 0
+
+            // Query / preview header row
+            push_move(out, top_r + 1, left_c + 1)
+            pen.apply(out, th.peach, th.surface0, false, false, false, false, th.base)
+            push_str(out, " > ")
+            pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+            (q_clip, qw) := truncate_utf8_cols(p.query.as_str(), left_w - 3, 4)
+            push_str(out, q_clip.as_str())
+            if 3 + qw < left_w { push_spaces(out, left_w - 3 - qw) }
+            if do_split {
+                pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+                push_str(out, "│")
+                pen.apply(out, th.teal, th.surface0, true, false, false, false, th.base)
+                (p_hdr, pw) := truncate_utf8_cols(f" Preview: {ed.preview.path}".as_str(), right_w, 4)
+                push_str(out, p_hdr.as_str())
+                if pw < right_w { push_spaces(out, right_w - pw) }
+            }
+
+            // Divider row
+            push_move(out, top_r + 2, left_c + 1)
+            pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
+            push_repeat(out, "─", left_w)
+            if do_split {
+                push_str(out, "┼")
+                push_repeat(out, "─", right_w)
+            }
+
+            list_h := h - 4
+            if list_h <= 0 {
+                pen.reset(out)
+                return
+            }
+            start_idx := if p.selected >= list_h { p.selected - list_h + 1 } else { 0 }
+            mut pv_state := hl.LineState.Normal
+            for row_off in 0..list_h {
+                fi := start_idx + row_off
+                push_move(out, top_r + 3 + row_off, left_c + 1)
+                if fi >= p.filtered.len {
+                    pen.apply(out, th.subtext, th.mantle, false, false, false, false, th.base)
+                    push_spaces(out, left_w)
+                } else {
+                    entry := &p.items[p.filtered[fi]]
+                    is_sel := fi == p.selected
+                    if is_sel {
+                        pen.apply(out, th.text, th.surface1, false, false, false, false, th.base)
+                        push_str(out, "▸ ")
+                    } else {
+                        pen.apply(out, th.subtext, th.mantle, false, false, false, false, th.base)
+                        push_str(out, "  ")
+                    }
+                    row_txt := if entry.detail.len > 0 { f"{entry.label}  ({entry.detail})" } else { entry.label.clone() }
+                    (clipped, cw) := truncate_utf8_cols(row_txt.as_str(), left_w - 2, 4)
+                    push_str(out, clipped.as_str())
+                    if 2 + cw < left_w { push_spaces(out, left_w - 2 - cw) }
+                }
+                if do_split {
+                    pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+                    push_str(out, "│")
+                    if row_off < ed.preview.lines.len {
+                        abs_l := ed.preview.start_line + row_off
+                        pv_state = render_preview_line(
+                            out,
+                            ed.preview.lines[row_off].as_str(),
+                            ed.preview.lang,
+                            abs_l + 1,
+                            abs_l == ed.preview.focus_line,
+                            right_w,
+                            th,
+                            pen,
+                            pv_state,
+                        )
+                    } else {
+                        pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+                        push_spaces(out, right_w)
+                    }
+                }
+            }
+            pen.reset(out)
+        },
+    }
+}
+
+fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if ed.mode == .Picker || ed.mode == .Insert || ed.mode == .Tree || is_prompt_mode(ed.mode) {
+        return
+    }
+    mut title := ""
+    mut hints: []string = []
+    match ed.pending {
+        .Leader => {
+            title = "Space (Leader)"
+            hints = [
+                "e  Explorer",
+                "f  Files",
+                "g  Live grep",
+                "b  Buffers",
+                "P  Cmd palette",
+                "c  Comment line",
+                "y/p Clipboard",
+                "T  Theme picker",
+                "L  Layout/Locale",
+                "d  Diagnostics",
+                "s  Symbols",
+                "k  Hover",
+                "=  Format",
+                "/  Search",
+                "w  Save file",
+            ]
+        },
+        .Goto => {
+            title = "Goto (g)"
+            if ed.keymap == .Helix {
+                hints = [
+                    "g  File start",
+                    "e  File end",
+                    "h  Line start",
+                    "l  Line end",
+                    "s  First non-blank",
+                    "d  Goto definition",
+                    "r  References",
+                    "n/p Next/Prev buffer",
+                ]
+            } else {
+                hints = [
+                    "g  File start",
+                    "cc Toggle comment",
+                    "d  Goto definition",
+                    "r  References",
+                    "t  Next buffer",
+                    "T  Prev buffer",
+                ]
+            }
+        },
+        .Match => {
+            title = "Match (m)"
+            hints = [
+                "m   Matching bracket",
+                "i<c> Select inside",
+                "a<c> Select around",
+            ]
+        },
+        .BracketPrev | .BracketNext => {
+            title = "Jump"
+            hints = ["d  Diagnostic", "b  Prev/Next buffer"]
+        },
+        _ => { return },
+    }
+    if hints.len == 0 || ed.term_cols < 34 || ed.term_rows < 12 { return }
+    box_w := 28
+    box_h := hints.len + 2
+    top_r := ed.term_rows - 2 - box_h
+    left_c := ed.term_cols - box_w
+    if top_r < 2 || left_c < 1 { return }
+
+    draw_box(out, top_r, left_c, box_w, box_h, title.as_str(), th, pen)
+    inner_w := box_w - 2
+    for i in 0..hints.len {
+        push_move(out, top_r + 1 + i, left_c + 1)
+        pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
+        push_str(out, " ")
+        (clipped, cw) := truncate_utf8_cols(hints[i].as_str(), inner_w - 1, 4)
+        push_str(out, clipped.as_str())
+        if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+    }
+    pen.reset(out)
+}
+
+pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
+    th := theme.get_theme(ed.theme_id)
+    mut out: []u8 = []
+    out.reserve(16384)
+    mut pen := Pen::new()
+    push_str(&mut out, "\x1b[?2026h\x1b[?25l\x1b[H")
+
+    is_img := ed.is_active_image()
+    proto_now := img.resolve_protocol(ed.image_protocol, ed.kitty_supported)
+    if ed.had_kitty_image {
+        if !is_img || proto_now != .Kitty {
+            push_str(&mut out, img.kitty_clear_seq().as_str())
+            ed.kitty_uploaded_path = ""
+        } else {
+            push_str(&mut out, img.kitty_hide_seq().as_str())
+        }
+        ed.had_kitty_image = false
+    }
+
+    render_tabline(&mut out, ed, &th, &mut pen)
+    render_sidebar(&mut out, ed, &th, &mut pen)
+
+    is_welcome := should_show_welcome(ed) && (ed.term_cols - ed.sidebar_width()) >= 46 && ed.viewport_height() >= 12
+    if is_welcome {
+        render_welcome(&mut out, ed, &th, &mut pen)
+    } else if is_img {
+        sw := ed.sidebar_width()
+        vh := ed.viewport_height()
+        tc := ed.term_cols
+        em := ed.mode
+        ip := ed.image_protocol
+        ks := ed.kitty_supported
+        cur_id := ed.kitty_img_id
+        img_key := if ed.buffers[ed.active_buf].abs_path.len > 0 {
+            ed.buffers[ed.active_buf].abs_path.clone()
+        } else {
+            ed.buffers[ed.active_buf].path.clone()
+        }
+        is_cached := img_key == ed.kitty_uploaded_path && ed.kitty_img_id > 0
+        mut active_kitty := false
+        mut uploaded_new := false
+        if .Some(idata) := ed.images.get_ref(img_key) {
+            (ak, un) := render_image_viewport(&mut out, sw, vh, tc, em, ip, ks, cur_id, is_cached, idata, &th, &mut pen)
+            active_kitty = ak
+            uploaded_new = un
+        }
+        ed.had_kitty_image = active_kitty
+        if uploaded_new {
+            ed.kitty_img_id += 1
+            ed.kitty_uploaded_path = img_key
+        }
+    } else {
+        render_viewport(&mut out, ed, &th, &mut pen)
+    }
+    render_statusline(&mut out, ed, &th, &mut pen)
+    render_command_bar(&mut out, ed, &th, &mut pen)
+
+    render_completion_popup(&mut out, ed, &th, &mut pen)
+    render_hover_popup(&mut out, ed, &th, &mut pen)
+    render_which_key(&mut out, ed, &th, &mut pen)
+    render_picker_modal(&mut out, ed, &th, &mut pen)
+
+    mut cur_row1 := 2
+    mut cur_col1 := 1
+    mut cstyle := term.CursorStyle.Block
+
+    if ed.mode == .Picker {
+        match &ed.picker {
+            .Some(p) => {
+                split := has_split_preview(ed, p)
+                (tr, lc, w, _) := picker_geometry(ed, p.kind, split)
+                inner_w := w - 2
+                left_w := if split {
+                    mut lw := (inner_w * 44) / 100
+                    if lw < 20 { lw = 20 }
+                    if inner_w - 1 - lw >= 16 { lw } else { inner_w }
+                } else { inner_w }
+                cur_row1 = tr + 1
+                q_vis := buf.visual_col(p.query.as_str(), p.query.len, 4)
+                max_q := left_w - 4
+                off := if q_vis > max_q { max_q } else { q_vis }
+                cur_col1 = lc + 4 + off
+                cstyle = resolve_cursor_style(ed.cursor_mode, true)
+            },
+            .None => {},
+        }
+    } else if ed.mode == .Tree {
+        vh := ed.viewport_height()
+        mut rel := ed.tree.selected - ed.tree.scroll_y
+        if rel < 0 { rel = 0 }
+        if rel >= vh - 1 { rel = vh - 2 }
+        cur_row1 = 3 + rel
+        cur_col1 = 2
+        cstyle = resolve_cursor_style(ed.cursor_mode, false)
+    } else if is_prompt_mode(ed.mode) {
+        cur_row1 = ed.term_rows
+        prefix_len := prompt_prefix(ed.mode).len
+        vis_c := buf.visual_col(ed.cmd_input.as_str(), ed.cmd_cursor, 4)
+        cur_col1 = 1 + prefix_len + vis_c
+        if cur_col1 > ed.term_cols { cur_col1 = ed.term_cols }
+        cstyle = resolve_cursor_style(ed.cursor_mode, true)
+    } else {
+        (sr, sc) := cursor_screen_pos(ed)
+        cur_row1 = sr
+        cur_col1 = sc
+        cstyle = resolve_cursor_style(ed.cursor_mode, ed.mode == .Insert)
+    }
+
+    hide_cursor := (is_welcome || is_img) && ed.mode == .Normal
+    if !hide_cursor {
+        push_move(&mut out, cur_row1, cur_col1)
+        match cstyle {
+            .Block => { push_str(&mut out, "\x1b[2 q") },
+            .Bar => { push_str(&mut out, "\x1b[6 q") },
+            .Underline => { push_str(&mut out, "\x1b[4 q") },
+        }
+        push_str(&mut out, "\x1b[?25h")
+    }
+    push_str(&mut out, "\x1b[?2026l")
+    out
+}

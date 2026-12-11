@@ -1,0 +1,394 @@
+capability filesystem, process
+
+import std.bytes as bytes
+import std.fs as fs
+import std.path as path
+import std.process as proc
+import std.text as text
+import std.time as time
+import sys
+
+@derive(Eq)
+pub enum ImageProtocol {
+    Auto,
+    Kitty,
+    Blocks,
+    Off,
+}
+
+pub fn parse_image_protocol(s: &str) -> Option<ImageProtocol> {
+    if s == "auto" { return .Some(.Auto) }
+    if s == "kitty" { return .Some(.Kitty) }
+    if s == "blocks" || s == "halfblocks" || s == "unicode" { return .Some(.Blocks) }
+    if s == "off" || s == "none" { return .Some(.Off) }
+    .None
+}
+
+pub fn image_protocol_name(p: ImageProtocol) -> string {
+    match p {
+        .Auto => "auto",
+        .Kitty => "kitty",
+        .Blocks => "blocks",
+        .Off => "off",
+    }
+}
+
+pub fn is_image_path(p: &str) -> bool {
+    text.ends_with_ignore_ascii_case(p, ".png") ||
+        text.ends_with_ignore_ascii_case(p, ".jpg") ||
+        text.ends_with_ignore_ascii_case(p, ".jpeg") ||
+        text.ends_with_ignore_ascii_case(p, ".gif") ||
+        text.ends_with_ignore_ascii_case(p, ".webp") ||
+        text.ends_with_ignore_ascii_case(p, ".bmp")
+}
+
+pub fn detect_kitty_graphics() -> bool {
+    if proc.env("REX_SESSION").unwrap_or("").len > 0 { return true }
+    if proc.env("REX_BLOCK").unwrap_or("").len > 0 { return true }
+    if proc.env("REX_PANE_ID").unwrap_or("").len > 0 { return true }
+    if proc.env("KITTY_WINDOW_ID").unwrap_or("").len > 0 { return true }
+    if proc.env("GHOSTTY_RESOURCES_DIR").unwrap_or("").len > 0 { return true }
+    tp := proc.env("TERM_PROGRAM").unwrap_or("")
+    if text.contains_ignore_ascii_case(tp.as_str(), "rex") ||
+        text.contains_ignore_ascii_case(tp.as_str(), "ghostty") ||
+        text.contains_ignore_ascii_case(tp.as_str(), "wezterm") ||
+        text.contains_ignore_ascii_case(tp.as_str(), "kitty") ||
+        text.contains_ignore_ascii_case(tp.as_str(), "konsole") {
+        return true
+    }
+    term := proc.env("TERM").unwrap_or("")
+    text.contains_ignore_ascii_case(term.as_str(), "kitty") ||
+        text.contains_ignore_ascii_case(term.as_str(), "ghostty")
+}
+
+pub fn resolve_protocol(pref: ImageProtocol, terminal_supports_kitty: bool) -> ImageProtocol {
+    if pref == .Auto {
+        if terminal_supports_kitty || detect_kitty_graphics() { return .Kitty }
+        return .Blocks
+    }
+    pref
+}
+
+pub struct ImageData {
+    path: string,
+    format: string,
+    width: i32,
+    height: i32,
+    file_bytes: i64,
+    png_b64: string,
+    preview_w: i32,
+    preview_h: i32,
+    pixels: []u8, // packed RGB (preview_w * preview_h * 3), top-down
+}
+
+pub fn base64_encode(data: &[]u8) -> string {
+    alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    mut out: []u8 = []
+    out.reserve(((data.len + 2) / 3) * 4)
+    mut i := 0
+    while i < data.len {
+        b0 := i32(data[i])
+        has1 := i + 1 < data.len
+        has2 := i + 2 < data.len
+        b1 := if has1 { i32(data[i + 1]) } else { 0 }
+        b2 := if has2 { i32(data[i + 2]) } else { 0 }
+
+        n := b0.shl(16).bit_or(b1.shl(8)).bit_or(b2)
+        out.push(alpha[n.shr(18).bit_and(63)])
+        out.push(alpha[n.shr(12).bit_and(63)])
+        out.push(if has1 { alpha[n.shr(6).bit_and(63)] } else { b'=' })
+        out.push(if has2 { alpha[n.bit_and(63)] } else { b'=' })
+        i += 3
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn read_u32_be(d: &[]u8, off: i32) -> i32 {
+    i32(d[off]).shl(24)
+        .bit_or(i32(d[off + 1]).shl(16))
+        .bit_or(i32(d[off + 2]).shl(8))
+        .bit_or(i32(d[off + 3]))
+}
+
+fn read_u16_le(d: &[]u8, off: i32) -> i32 {
+    i32(d[off]).bit_or(i32(d[off + 1]).shl(8))
+}
+
+fn read_i32_le(d: &[]u8, off: i32) -> i32 {
+    i32(d[off])
+        .bit_or(i32(d[off + 1]).shl(8))
+        .bit_or(i32(d[off + 2]).shl(16))
+        .bit_or(i32(d[off + 3]).shl(24))
+}
+
+pub fn parse_png_dimensions(raw: &[]u8) -> (i32, i32) {
+    if raw.len < 24 { return (0, 0) }
+    if raw[0] != 137 || raw[1] != 80 || raw[2] != 78 || raw[3] != 71 ||
+        raw[4] != 13 || raw[5] != 10 || raw[6] != 26 || raw[7] != 10 {
+        return (0, 0)
+    }
+    w := read_u32_be(raw, 16)
+    h := read_u32_be(raw, 20)
+    (w, h)
+}
+
+pub fn parse_bmp_rgb(raw: &[]u8) -> Option<(i32, i32, []u8)> {
+    if raw.len < 54 || raw[0] != b'B' || raw[1] != b'M' {
+        return .None
+    }
+    pix_off := read_i32_le(raw, 10)
+    dib_sz := read_i32_le(raw, 14)
+    if dib_sz < 12 || pix_off < 0 || pix_off >= raw.len {
+        return .None
+    }
+    w := read_i32_le(raw, 18)
+    raw_h := read_i32_le(raw, 22)
+    bpp := read_u16_le(raw, 28)
+    comp := read_i32_le(raw, 30)
+    if w <= 0 || raw_h == 0 || (bpp != 24 && bpp != 32) {
+        return .None
+    }
+    if comp != 0 && comp != 3 {
+        return .None
+    }
+    top_down := raw_h < 0
+    h := if top_down { -raw_h } else { raw_h }
+    if w > 4096 || h > 4096 { return .None }
+
+    bytes_per_px := bpp / 8
+    row_stride := ((w * bpp + 31) / 32) * 4
+    if pix_off + row_stride * h > raw.len {
+        return .None
+    }
+
+    mut out: []u8 = []
+    out.reserve(w * h * 3)
+    for y in 0..h {
+        src_row := if top_down { y } else { h - 1 - y }
+        row_base := pix_off + src_row * row_stride
+        for x in 0..w {
+            p := row_base + x * bytes_per_px
+            b := raw[p]
+            g := raw[p + 1]
+            r := raw[p + 2]
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+    }
+    .Some((w, h, move out))
+}
+
+fn sips_dimensions(file_path: &str) -> (i32, i32) {
+    mut cmd := proc.Command::new("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file_path.str()])
+    cmd.set_stdio(.Null, .Pipe, .Null)
+    cmd.set_timeout(1200)
+    out := cmd.exec()
+    if !out.succeeded() { return (0, 0) }
+    txt := out.stdout_text()
+    mut w := 0
+    mut h := 0
+    mut s := 0
+    mut i := 0
+    while i <= txt.len {
+        if i == txt.len || txt[i] == b'\n' {
+            line := &txt[s..i]
+            mut k := 0
+            while k < line.len && line[k] != b':' { k += 1 }
+            if k < line.len {
+                val_s := &line[(k + 1)..line.len]
+                mut vs := 0
+                while vs < val_s.len && (val_s[vs] == b' ' || val_s[vs] == b'\t') { vs += 1 }
+                mut ve := val_s.len
+                while ve > vs && (val_s[ve - 1] == b' ' || val_s[ve - 1] == b'\r') { ve -= 1 }
+                if ve > vs {
+                    mut num := 0
+                    for idx in vs..ve {
+                        ch := val_s[idx]
+                        if ch >= b'0' && ch <= b'9' {
+                            num = num * 10 + i32(ch - b'0')
+                        }
+                    }
+                    if text.contains(line, "pixelWidth") { w = num }
+                    else if text.contains(line, "pixelHeight") { h = num }
+                }
+            }
+            s = i + 1
+        }
+        i += 1
+    }
+    (w, h)
+}
+
+fn convert_to_scaled_bmp(src_path: &str, max_px: i32) -> Option<(i32, i32, []u8)> {
+    base_tmp := proc.env("TMPDIR").unwrap_or("/tmp")
+    stamp := time.monotonic_ms()
+    tmp_bmp := path.join(base_tmp, f"ded_img_{stamp}.bmp")
+
+    mut cmd := proc.Command::new("sips", ["-s", "format", "bmp", "-Z", max_px.str(), src_path.str(), "--out", tmp_bmp.clone()])
+    cmd.set_stdio(.Null, .Null, .Null)
+    cmd.set_timeout(1500)
+    out := cmd.exec()
+    mut loaded: Option<(i32, i32, []u8)> = .None
+    if out.succeeded() && fs.exists(tmp_bmp.as_str()) {
+        if .Ok(raw_bmp) := sys.read_bytes_limit(tmp_bmp.clone(), 16777216) {
+            loaded = parse_bmp_rgb(&raw_bmp)
+        }
+    } else {
+        // Linux / ImageMagick fallback
+        mut mag := proc.Command::new("magick", [src_path.str(), "-resize", f"{max_px}x{max_px}", f"BMP3:{tmp_bmp}"])
+        mag.set_stdio(.Null, .Null, .Null)
+        mag.set_timeout(1500)
+        mout := mag.exec()
+        if mout.succeeded() && fs.exists(tmp_bmp.as_str()) {
+            if .Ok(raw_bmp) := sys.read_bytes_limit(tmp_bmp.clone(), 16777216) {
+                loaded = parse_bmp_rgb(&raw_bmp)
+            }
+        }
+    }
+    _ := fs.remove_all(tmp_bmp)
+    loaded
+}
+
+fn convert_to_png_bytes(src_path: &str) -> Option<[]u8> {
+    base_tmp := proc.env("TMPDIR").unwrap_or("/tmp")
+    stamp := time.monotonic_ms()
+    tmp_png := path.join(base_tmp, f"ded_kitty_{stamp}.png")
+    mut cmd := proc.Command::new("sips", ["-s", "format", "png", src_path.str(), "--out", tmp_png.clone()])
+    cmd.set_stdio(.Null, .Null, .Null)
+    cmd.set_timeout(1500)
+    out := cmd.exec()
+    mut res: Option<[]u8> = .None
+    if out.succeeded() && fs.exists(tmp_png.as_str()) {
+        if .Ok(raw_png) := sys.read_bytes_limit(tmp_png.clone(), 8388608) {
+            res = .Some(move raw_png)
+        }
+    } else {
+        mut mag := proc.Command::new("magick", [src_path.str(), f"PNG:{tmp_png}"])
+        mag.set_stdio(.Null, .Null, .Null)
+        mag.set_timeout(1500)
+        mout := mag.exec()
+        if mout.succeeded() && fs.exists(tmp_png.as_str()) {
+            if .Ok(raw_png) := sys.read_bytes_limit(tmp_png.clone(), 8388608) {
+                res = .Some(move raw_png)
+            }
+        }
+    }
+    _ := fs.remove_all(tmp_png)
+    res
+}
+
+fn image_format_label(p: &str) -> string {
+    if text.ends_with_ignore_ascii_case(p, ".png") { return "PNG" }
+    if text.ends_with_ignore_ascii_case(p, ".jpg") || text.ends_with_ignore_ascii_case(p, ".jpeg") { return "JPEG" }
+    if text.ends_with_ignore_ascii_case(p, ".gif") { return "GIF" }
+    if text.ends_with_ignore_ascii_case(p, ".webp") { return "WEBP" }
+    if text.ends_with_ignore_ascii_case(p, ".bmp") { return "BMP" }
+    "IMG"
+}
+
+pub fn load_image(file_path: &str, max_px: i32, want_kitty: bool) -> Result<ImageData, string> {
+    raw := match sys.read_bytes_limit(file_path.str(), 12582912) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(f"read failed: {e}") },
+    }
+    fmt_lbl := image_format_label(file_path)
+    mut w := 0
+    mut h := 0
+    mut png_b64 := ""
+
+    if fmt_lbl == "PNG" {
+        (pw, ph) := parse_png_dimensions(&raw)
+        w = pw
+        h = ph
+        if raw.len <= 12582912 {
+            png_b64 = base64_encode(&raw)
+        }
+    } else if fmt_lbl == "BMP" {
+        if .Some((bw, bh, _)) := parse_bmp_rgb(&raw) {
+            w = bw
+            h = bh
+        }
+    }
+    if w == 0 || h == 0 {
+        (sw, sh) := sips_dimensions(file_path)
+        w = sw
+        h = sh
+    }
+
+    if png_b64.len == 0 && raw.len <= 12582912 && (want_kitty || detect_kitty_graphics()) {
+        if .Some(png_bytes) := convert_to_png_bytes(file_path) {
+            png_b64 = base64_encode(&png_bytes)
+        }
+    }
+
+    mut prev_w := 0
+    mut prev_h := 0
+    mut pixels: []u8 = []
+    if .Some((bw, bh, pix)) := convert_to_scaled_bmp(file_path, max_px) {
+        prev_w = bw
+        prev_h = bh
+        pixels = move pix
+        if w == 0 || h == 0 {
+            w = bw
+            h = bh
+        }
+    } else if fmt_lbl == "BMP" {
+        if .Some((bw, bh, pix)) := parse_bmp_rgb(&raw) {
+            prev_w = bw
+            prev_h = bh
+            pixels = move pix
+        }
+    }
+
+    .Ok(ImageData {
+        path: file_path.str(),
+        format: fmt_lbl,
+        width: w,
+        height: h,
+        file_bytes: i64(raw.len),
+        png_b64: png_b64,
+        preview_w: prev_w,
+        preview_h: prev_h,
+        pixels: move pixels,
+    })
+}
+
+pub fn kitty_clear_seq() -> string {
+    "\x1b_Ga=d,d=A,q=2\x1b\\"
+}
+
+pub fn kitty_hide_seq() -> string {
+    "\x1b_Ga=d,d=a,q=2\x1b\\"
+}
+
+pub fn kitty_place_seq(img_id: i32, cols: i32, rows: i32) -> string {
+    f"\x1b_Ga=p,i={img_id},p=1,q=2,C=1,c={cols},r={rows}\x1b\\"
+}
+
+pub fn kitty_transmit_seq(png_b64: &str, img_id: i32, cols: i32, rows: i32) -> string {
+    if png_b64.len == 0 { return "" }
+    chunk_sz := 4096
+    mut out: []u8 = []
+    out.reserve(png_b64.len + 16384)
+    mut offset := 0
+    mut first := true
+    while offset < png_b64.len {
+        mut end := offset + chunk_sz
+        if end > png_b64.len { end = png_b64.len }
+        more := if end < png_b64.len { 1 } else { 0 }
+        chunk := &png_b64[offset..end]
+        if first {
+            hdr := f"\x1b_Ga=T,f=100,t=d,i={img_id},p=1,q=2,C=1,c={cols},r={rows},m={more};"
+            bytes.append_str(&mut out, hdr.as_str())
+            first = false
+        } else {
+            hdr := f"\x1b_Gm={more};"
+            bytes.append_str(&mut out, hdr.as_str())
+        }
+        bytes.append_str(&mut out, chunk)
+        bytes.append_str(&mut out, "\x1b\\")
+        offset = end
+    }
+    bytes.decode(&out).unwrap_or_default()
+}

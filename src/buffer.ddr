@@ -1,0 +1,1444 @@
+capability filesystem
+
+import .highlight as hl
+import std.bytes as bytes
+import std.fs as fs
+import std.path as path
+import std.terminal as sterm
+import std.text as text
+import std.time as time
+import sys
+
+@derive(Eq)
+pub struct Pos {
+    line: i32,
+    col: i32,
+}
+
+@derive(Eq)
+pub struct Selection {
+    anchor: Pos,
+    head: Pos,
+}
+
+@derive(Eq)
+pub struct TextEdit {
+    start_line: i32,
+    start_col: i32,
+    end_line: i32,
+    end_col: i32,
+    new_text: string,
+}
+
+@derive(Eq)
+pub struct SearchMatch {
+    line: i32,
+    start: i32,
+    end: i32,
+}
+
+pub struct UndoState {
+    lines: []string,
+    selections: []Selection,
+    primary: i32,
+}
+
+pub struct Buffer {
+    id: i32,
+    path: string,
+    abs_path: string,
+    uri: string,
+    lang: hl.Lang,
+    read_only: bool,
+    lines: []string,
+    selections: []Selection,
+    primary: i32,
+    preferred_vis_col: i32,
+    scroll_y: i32,
+    scroll_x: i32,
+    dirty: bool,
+    version: i64,
+    lsp_synced_version: i64,
+    last_edit_ms: i64,
+    undo_stack: []UndoState,
+    redo_stack: []UndoState,
+    insert_grouping: bool,
+    hl_states: []hl.LineState,
+    hl_dirty_from: i32,
+}
+
+pub fn pos_lt(a: Pos, b: Pos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+pub fn pos_le(a: Pos, b: Pos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col <= b.col)
+}
+
+pub fn pos_gt(a: Pos, b: Pos) -> bool {
+    pos_lt(b, a)
+}
+
+pub fn pos_min(a: Pos, b: Pos) -> Pos {
+    if pos_lt(a, b) { a } else { b }
+}
+
+pub fn pos_max(a: Pos, b: Pos) -> Pos {
+    if pos_lt(a, b) { b } else { a }
+}
+
+impl Selection {
+    pub fn point(p: Pos) -> Selection {
+        Selection { anchor: p, head: p }
+    }
+
+    pub fn ordered(&self) -> (Pos, Pos) {
+        if pos_le(self.anchor, self.head) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn flip(&mut self) {
+        tmp := self.anchor
+        self.anchor = self.head
+        self.head = tmp
+    }
+}
+
+pub fn is_utf8_boundary(s: &str, idx: i32) -> bool {
+    if idx <= 0 || idx >= s.len { return true }
+    b := s[idx]
+    b < 128 || b >= 192
+}
+
+pub fn prev_char_col(line: &str, col: i32) -> i32 {
+    if col <= 0 { return 0 }
+    mut i := if col > line.len { line.len } else { col }
+    i -= 1
+    while i > 0 && !is_utf8_boundary(line, i) {
+        i -= 1
+    }
+    i
+}
+
+pub fn next_char_col(line: &str, col: i32) -> i32 {
+    if col >= line.len { return line.len }
+    mut i := if col < 0 { 0 } else { col }
+    i += 1
+    while i < line.len && !is_utf8_boundary(line, i) {
+        i += 1
+    }
+    i
+}
+
+pub fn snap_utf8_col(line: &str, col: i32) -> i32 {
+    if col <= 0 { return 0 }
+    if col >= line.len { return line.len }
+    mut i := col
+    while i > 0 && !is_utf8_boundary(line, i) {
+        i -= 1
+    }
+    i
+}
+
+pub fn clamp_col(line: &str, col: i32, inclusive_eol: bool) -> i32 {
+    if line.len == 0 { return 0 }
+    if inclusive_eol {
+        if col <= 0 { return 0 }
+        if col >= line.len { return line.len }
+        return snap_utf8_col(line, col)
+    }
+    max_col := prev_char_col(line, line.len)
+    if col <= 0 { return 0 }
+    if col >= max_col { return max_col }
+    snap_utf8_col(line, col)
+}
+
+pub fn char_display_width(s: &str, start: i32, end: i32, vis_col: i32, tab_width: i32) -> i32 {
+    if end <= start || start < 0 || end > s.len { return 0 }
+    if end - start == 1 {
+        b := s[start]
+        if b == b'\t' {
+            tw := if tab_width > 0 { tab_width } else { 4 }
+            return tw - (vis_col % tw)
+        }
+        if b >= 32 && b < 127 { return 1 }
+        return 1
+    }
+    sterm.columns(&s[start..end]).unwrap_or(1)
+}
+
+pub fn visual_col(line: &str, byte_col: i32, tab_width: i32) -> i32 {
+    limit := snap_utf8_col(line, byte_col)
+    mut vis := 0
+    mut i := 0
+    while i < limit {
+        next_i := next_char_col(line, i)
+        vis += char_display_width(line, i, next_i, vis, tab_width)
+        i = next_i
+    }
+    vis
+}
+
+pub fn byte_col_from_visual(line: &str, target_vis: i32, tab_width: i32) -> i32 {
+    if target_vis <= 0 || line.len == 0 { return 0 }
+    mut vis := 0
+    mut i := 0
+    while i < line.len {
+        next_i := next_char_col(line, i)
+        w := char_display_width(line, i, next_i, vis, tab_width)
+        if vis + w > target_vis {
+            return i
+        }
+        vis += w
+        i = next_i
+    }
+    line.len
+}
+
+pub fn utf16_col_from_byte(line: &str, byte_col: i32) -> i32 {
+    limit := snap_utf8_col(line, byte_col)
+    mut u16_col := 0
+    mut i := 0
+    while i < limit {
+        b := line[i]
+        next_i := next_char_col(line, i)
+        if b >= 240 {
+            u16_col += 2
+        } else {
+            u16_col += 1
+        }
+        i = next_i
+    }
+    u16_col
+}
+
+pub fn byte_col_from_utf16(line: &str, utf16_col: i32) -> i32 {
+    if utf16_col <= 0 || line.len == 0 { return 0 }
+    mut u16_pos := 0
+    mut i := 0
+    while i < line.len && u16_pos < utf16_col {
+        b := line[i]
+        step := if b >= 240 { 2 } else { 1 }
+        if u16_pos + step > utf16_col {
+            break
+        }
+        u16_pos += step
+        i = next_char_col(line, i)
+    }
+    i
+}
+
+pub fn resolve_abs_path(p: &str) -> string {
+    if p.len == 0 { return "" }
+    if fs.exists(p) {
+        rp := fs.realpath(p.str())
+        if rp.ok { return rp.value }
+    }
+    if path.is_absolute(p.str()) {
+        return path.normalize(p.str())
+    }
+    cwd_res := fs.cwd()
+    cwd := if cwd_res.ok { cwd_res.value } else { "." }
+    path.normalize(path.join(cwd, p.str()))
+}
+
+pub fn path_to_uri(abs_path: &str) -> string {
+    if abs_path.len == 0 { return "" }
+    mut out: []u8 = []
+    bytes.append_str(&mut out, "file://")
+    hex := "0123456789ABCDEF"
+    for b in abs_path.bytes() {
+        is_safe := (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+            (b >= b'0' && b <= b'9') || b == b'/' || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+        if is_safe {
+            out.push(b)
+        } else {
+            out.push(b'%')
+            out.push(u8(hex[i32(b) / 16]))
+            out.push(u8(hex[i32(b) % 16]))
+        }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn split_lines_normalized(content: &str) -> []string {
+    mut lines: []string = []
+    mut start := 0
+    mut i := 0
+    while i < content.len {
+        if content[i] == b'\n' {
+            mut end := i
+            if end > start && content[end - 1] == b'\r' { end -= 1 }
+            lines.push((&content[start..end]).str())
+            start = i + 1
+        }
+        i += 1
+    }
+    mut tail_end := content.len
+    if tail_end > start && content[tail_end - 1] == b'\r' { tail_end -= 1 }
+    // If file ended with a trailing newline, keep empty final line only if file was non-empty?
+    // Standard Unix text files end with '\n': drop empty trailing slot after final '\n' unless empty file.
+    if start < tail_end || lines.len == 0 {
+        lines.push((&content[start..tail_end]).str())
+    }
+    if lines.len == 0 { lines.push("") }
+    lines
+}
+
+fn clone_lines(src: &[]string) -> []string {
+    mut out: []string = []
+    out.reserve(src.len)
+    for l in src { out.push(l.clone()) }
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b >= 128
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+enum CharClass { Space, Word, Punct }
+
+fn char_class(line: &str, col: i32) -> CharClass {
+    if col < 0 || col >= line.len { return .Space }
+    b := line[col]
+    if is_space_byte(b) { return .Space }
+    if is_word_byte(b) { return .Word }
+    .Punct
+}
+
+impl Buffer {
+    pub fn empty(id: i32) -> Buffer {
+        mut lines: []string = [""]
+        mut sels: []Selection = [Selection::point(Pos { line: 0, col: 0 })]
+        Buffer {
+            id: id,
+            path: "[scratch]",
+            abs_path: "",
+            uri: "",
+            lang: .Plain,
+            read_only: false,
+            lines: move lines,
+            selections: move sels,
+            primary: 0,
+            preferred_vis_col: 0,
+            scroll_y: 0,
+            scroll_x: 0,
+            dirty: false,
+            version: 1,
+            lsp_synced_version: 0,
+            last_edit_ms: 0,
+            undo_stack: [],
+            redo_stack: [],
+            insert_grouping: false,
+            hl_states: [.Normal],
+            hl_dirty_from: 0,
+        }
+    }
+
+    pub fn from_text(id: i32, file_path: string, content: &str) -> Buffer {
+        mut lines := split_lines_normalized(content)
+        mut hl_states: []hl.LineState = []
+        hl_states.reserve(lines.len)
+        for _ in 0..lines.len { hl_states.push(.Normal) }
+        abs_p := if file_path.len > 0 && file_path[0] != b'[' { resolve_abs_path(file_path.as_str()) } else { "" }
+        uri := path_to_uri(abs_p.as_str())
+        lang := hl.detect_lang(file_path.as_str())
+        mut sels: []Selection = [Selection::point(Pos { line: 0, col: 0 })]
+        Buffer {
+            id: id,
+            path: file_path.clone(),
+            abs_path: abs_p,
+            uri: uri,
+            lang: lang,
+            read_only: false,
+            lines: move lines,
+            selections: move sels,
+            primary: 0,
+            preferred_vis_col: 0,
+            scroll_y: 0,
+            scroll_x: 0,
+            dirty: false,
+            version: 1,
+            lsp_synced_version: 0,
+            last_edit_ms: 0,
+            undo_stack: [],
+            redo_stack: [],
+            insert_grouping: false,
+            hl_states: move hl_states,
+            hl_dirty_from: 0,
+        }
+    }
+
+    pub fn open_file(id: i32, file_path: &str) -> Result<Buffer, string> {
+        if !fs.exists(file_path) {
+            mut b := Buffer::from_text(id, file_path.clone(), "")
+            return .Ok(move b)
+        }
+        if fs.is_dir(file_path) {
+            return .Err(f"'{file_path}' is a directory")
+        }
+        match sys.read(file_path.clone()) {
+            .Ok(content) => .Ok(Buffer::from_text(id, file_path.clone(), content.as_str())),
+            .Err(e) => .Err(f"open '{file_path}': {e}"),
+        }
+    }
+
+    pub fn save(&mut self, override_path: &str) -> Result<(), string> {
+        target := if override_path.len > 0 { override_path.clone() } else { self.path.clone() }
+        if target.len == 0 || target[0] == b'[' {
+            return .Err("No file name")
+        }
+        mut out := self.full_text()
+        if out.len > 0 || self.lines.len > 1 {
+            out += "\n"
+        }
+        match sys.write(target.clone(), out) {
+            .Ok => {
+                self.path = target.clone()
+                self.abs_path = resolve_abs_path(target.as_str())
+                self.uri = path_to_uri(self.abs_path.as_str())
+                self.lang = hl.detect_lang(target.as_str())
+                self.dirty = false
+                self.read_only = false
+                self.hl_dirty_from = 0
+                .Ok
+            },
+            .Err(e) => .Err(f"write '{target}': {e}"),
+        }
+    }
+
+    pub fn display_name(&self) -> string {
+        if self.path.len == 0 { return "[scratch]" }
+        if self.path[0] == b'[' { return self.path.clone() }
+        path.basename(self.path.clone())
+    }
+
+    pub fn line_count(&self) -> i32 { self.lines.len }
+
+    pub fn line_at(&self, row: i32) -> &str from self.lines {
+        if row < 0 || row >= self.lines.len { return "" }
+        self.lines[row].as_str()
+    }
+
+    pub fn full_text(&self) -> string {
+        mut out: []u8 = []
+        mut est := 0
+        for l in &self.lines { est += l.len + 1 }
+        out.reserve(est)
+        for i in 0..self.lines.len {
+            if i > 0 { out.push(b'\n') }
+            bytes.append_str(&mut out, self.lines[i].as_str())
+        }
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn primary_sel(&self) -> Selection {
+        idx := if self.primary >= 0 && self.primary < self.selections.len { self.primary } else { 0 }
+        self.selections[idx]
+    }
+
+    pub fn cursor(&self) -> Pos {
+        self.primary_sel().head
+    }
+
+    pub fn set_primary_cursor(&mut self, p: Pos) {
+        clamped := self.clamp_pos(p, true)
+        self.selections = [Selection::point(clamped)]
+        self.primary = 0
+    }
+
+    pub fn clamp_pos(&self, p: Pos, inclusive_eol: bool) -> Pos {
+        r := if p.line < 0 { 0 } else if p.line >= self.lines.len { self.lines.len - 1 } else { p.line }
+        c := clamp_col(self.lines[r].as_str(), p.col, inclusive_eol)
+        Pos { line: r, col: c }
+    }
+
+    pub fn clamp_selections(&mut self, inclusive_eol: bool) {
+        for i in 0..self.selections.len {
+            self.selections[i].anchor = self.clamp_pos(self.selections[i].anchor, inclusive_eol)
+            self.selections[i].head = self.clamp_pos(self.selections[i].head, inclusive_eol)
+        }
+        if self.primary < 0 || self.primary >= self.selections.len { self.primary = 0 }
+    }
+
+    pub fn collapse_to_primary(&mut self) {
+        p := self.primary_sel()
+        self.selections = [p]
+        self.primary = 0
+    }
+
+    pub fn dedup_sort_selections(&mut self) {
+        if self.selections.len <= 1 { return }
+        primary_val := self.primary_sel()
+        // Insertion sort by ordered start position
+        mut i := 1
+        while i < self.selections.len {
+            key := self.selections[i]
+            (ks, _) := key.ordered()
+            mut j := i - 1
+            while j >= 0 {
+                (js, _) := self.selections[j].ordered()
+                if pos_lt(ks, js) {
+                    self.selections[j + 1] = self.selections[j]
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            self.selections[j + 1] = key
+            i += 1
+        }
+        // Deduplicate overlapping/identical selections
+        mut merged: []Selection = []
+        for s in &self.selections {
+            if merged.len == 0 {
+                merged.push(s)
+                continue
+            }
+            last := merged[merged.len - 1]
+            (ls, le) := last.ordered()
+            (cs, ce) := s.ordered()
+            if pos_le(cs, le) && !(last.is_collapsed() && s.is_collapsed() && ls != cs) {
+                // Merge overlapping
+                new_start := pos_min(ls, cs)
+                new_end := pos_max(le, ce)
+                if pos_le(last.anchor, last.head) {
+                    merged[merged.len - 1] = Selection { anchor: new_start, head: new_end }
+                } else {
+                    merged[merged.len - 1] = Selection { anchor: new_end, head: new_start }
+                }
+            } else if last == s {
+                continue
+            } else {
+                merged.push(s)
+            }
+        }
+        self.selections = move merged
+        mut new_primary := 0
+        for idx in 0..self.selections.len {
+            if self.selections[idx] == primary_val {
+                new_primary = idx
+                break
+            }
+        }
+        self.primary = new_primary
+    }
+
+    fn mark_edited(&mut self, dirty_from_line: i32) {
+        self.dirty = true
+        self.version += 1
+        self.last_edit_ms = time.monotonic_ms()
+        if dirty_from_line < self.hl_dirty_from {
+            self.hl_dirty_from = if dirty_from_line < 0 { 0 } else { dirty_from_line }
+        }
+        while self.hl_states.len < self.lines.len {
+            self.hl_states.push(.Normal)
+        }
+        if self.hl_states.len > self.lines.len {
+            // Shrink by slicing
+            self.hl_states = (&self.hl_states[0..self.lines.len]).clone()
+        }
+    }
+
+    pub fn snapshot_undo(&mut self) {
+        snap := UndoState {
+            lines: clone_lines(&self.lines),
+            selections: self.selections.clone(),
+            primary: self.primary,
+        }
+        self.undo_stack.push(move snap)
+        if self.undo_stack.len > 200 {
+            // Drop oldest entry
+            mut trimmed: []UndoState = []
+            trimmed.reserve(200)
+            for i in 1..self.undo_stack.len {
+                trimmed.push(UndoState {
+                    lines: clone_lines(&self.undo_stack[i].lines),
+                    selections: self.undo_stack[i].selections.clone(),
+                    primary: self.undo_stack[i].primary,
+                })
+            }
+            self.undo_stack = move trimmed
+        }
+        self.redo_stack.clear()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo_stack.len == 0 { return false }
+        cur := UndoState {
+            lines: clone_lines(&self.lines),
+            selections: self.selections.clone(),
+            primary: self.primary,
+        }
+        self.redo_stack.push(move cur)
+        prev := self.undo_stack.pop()
+        self.lines = move prev.lines
+        self.selections = move prev.selections
+        self.primary = prev.primary
+        if self.lines.len == 0 { self.lines.push("") }
+        if self.selections.len == 0 { self.selections.push(Selection::point(Pos { line: 0, col: 0 })) }
+        self.hl_dirty_from = 0
+        self.mark_edited(0)
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.redo_stack.len == 0 { return false }
+        cur := UndoState {
+            lines: clone_lines(&self.lines),
+            selections: self.selections.clone(),
+            primary: self.primary,
+        }
+        self.undo_stack.push(move cur)
+        nxt := self.redo_stack.pop()
+        self.lines = move nxt.lines
+        self.selections = move nxt.selections
+        self.primary = nxt.primary
+        if self.lines.len == 0 { self.lines.push("") }
+        if self.selections.len == 0 { self.selections.push(Selection::point(Pos { line: 0, col: 0 })) }
+        self.hl_dirty_from = 0
+        self.mark_edited(0)
+        true
+    }
+
+    pub fn text_in_range(&self, raw_start: Pos, raw_end: Pos) -> string {
+        s := self.clamp_pos(raw_start, true)
+        e := self.clamp_pos(raw_end, true)
+        if !pos_lt(s, e) { return "" }
+        if s.line == e.line {
+            return self.lines[s.line][s.col..e.col]
+        }
+        mut out: []u8 = []
+        bytes.append_str(&mut out, &self.lines[s.line][s.col..self.lines[s.line].len])
+        out.push(b'\n')
+        mut row := s.line + 1
+        while row < e.line {
+            bytes.append_str(&mut out, self.lines[row].as_str())
+            out.push(b'\n')
+            row += 1
+        }
+        bytes.append_str(&mut out, &self.lines[e.line][0..e.col])
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn insert_text_at(&mut self, raw_pos: Pos, ins: &str) -> Pos {
+        pos := self.clamp_pos(raw_pos, true)
+        if ins.len == 0 { return pos }
+        // Check if ins has newlines
+        mut has_nl := false
+        for b in ins.bytes() {
+            if b == b'\n' { has_nl = true; break }
+        }
+        line_str := self.lines[pos.line].as_str()
+        prefix := &line_str[0..pos.col]
+        suffix := &line_str[pos.col..line_str.len]
+
+        if !has_nl {
+            self.lines[pos.line] = f"{prefix}{ins}{suffix}"
+            self.mark_edited(pos.line)
+            return Pos { line: pos.line, col: pos.col + ins.len }
+        }
+
+        ins_lines := split_lines_preserve_trailing(ins)
+        mut new_rows: []string = []
+        new_rows.reserve(self.lines.len + ins_lines.len)
+        for i in 0..pos.line { new_rows.push(self.lines[i].clone()) }
+        new_rows.push(f"{prefix}{ins_lines[0]}")
+        mut k := 1
+        while k < ins_lines.len - 1 {
+            new_rows.push(ins_lines[k].clone())
+            k += 1
+        }
+        last_part := ins_lines[ins_lines.len - 1].clone()
+        end_col := last_part.len
+        end_line := pos.line + ins_lines.len - 1
+        new_rows.push(f"{last_part}{suffix}")
+        for i in (pos.line + 1)..self.lines.len {
+            new_rows.push(self.lines[i].clone())
+        }
+        self.lines = move new_rows
+        self.mark_edited(pos.line)
+        Pos { line: end_line, col: end_col }
+    }
+
+    pub fn delete_range(&mut self, raw_start: Pos, raw_end: Pos) -> string {
+        s := self.clamp_pos(raw_start, true)
+        e := self.clamp_pos(raw_end, true)
+        if !pos_lt(s, e) { return "" }
+        deleted := self.text_in_range(s, e)
+        if s.line == e.line {
+            l := self.lines[s.line].as_str()
+            self.lines[s.line] = f"{&l[0..s.col]}{&l[e.col..l.len]}"
+            self.mark_edited(s.line)
+            return deleted
+        }
+        head_part := self.lines[s.line][0..s.col]
+        tail_part := self.lines[e.line][e.col..self.lines[e.line].len]
+        mut new_rows: []string = []
+        new_rows.reserve(self.lines.len - (e.line - s.line))
+        for i in 0..s.line { new_rows.push(self.lines[i].clone()) }
+        new_rows.push(move head_part + move tail_part)
+        for i in (e.line + 1)..self.lines.len { new_rows.push(self.lines[i].clone()) }
+        if new_rows.len == 0 { new_rows.push("") }
+        self.lines = move new_rows
+        self.mark_edited(s.line)
+        deleted
+    }
+
+    pub fn replace_range(&mut self, start: Pos, end: Pos, ins: &str) -> Pos {
+        s := self.clamp_pos(start, true)
+        _ := self.delete_range(s, end)
+        self.insert_text_at(s, ins)
+    }
+
+    pub fn apply_text_edits(&mut self, edits: &[]TextEdit) {
+        if edits.len == 0 { return }
+        self.snapshot_undo()
+        mut sorted := edits.clone()
+        // Sort descending by (start_line, start_col)
+        mut i := 1
+        while i < sorted.len {
+            key := TextEdit {
+                start_line: sorted[i].start_line,
+                start_col: sorted[i].start_col,
+                end_line: sorted[i].end_line,
+                end_col: sorted[i].end_col,
+                new_text: sorted[i].new_text.clone(),
+            }
+            mut j := i - 1
+            while j >= 0 {
+                cur := &sorted[j]
+                later := key.start_line > cur.start_line || (key.start_line == cur.start_line && key.start_col > cur.start_col)
+                if later {
+                    sorted[j + 1] = TextEdit {
+                        start_line: cur.start_line,
+                        start_col: cur.start_col,
+                        end_line: cur.end_line,
+                        end_col: cur.end_col,
+                        new_text: cur.new_text.clone(),
+                    }
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            sorted[j + 1] = move key
+            i += 1
+        }
+        for e in &sorted {
+            s := Pos { line: e.start_line, col: e.start_col }
+            en := Pos { line: e.end_line, col: e.end_col }
+            _ := self.replace_range(s, en, e.new_text.as_str())
+        }
+        self.clamp_selections(true)
+    }
+
+    pub fn insert_str_all(&mut self, s: &str) {
+        if s.len == 0 { return }
+        if !self.insert_grouping { self.snapshot_undo() }
+        self.dedup_sort_selections()
+        mut idx := self.selections.len - 1
+        while idx >= 0 {
+            sel := self.selections[idx]
+            (start, end) := sel.ordered()
+            new_pos := if start == end {
+                self.insert_text_at(start, s)
+            } else {
+                self.replace_range(start, end, s)
+            }
+            self.selections[idx] = Selection::point(new_pos)
+            // Shift selections after idx if lines changed? Reverse order handles earlier lines cleanly!
+            // If multiple selections are on the same line, reverse order means later cols were already edited;
+            // we only adjust selections strictly after idx on the same line? No: since we iterate reverse,
+            // selections > idx already have their edited positions on that line unless lines were inserted!
+            // Actually if multiple selections are on the SAME line, editing idx shifts selections > idx on the same line by delta_col!
+            delta_lines := count_newlines(s) - (end.line - start.line)
+            mut k := idx + 1
+            while k < self.selections.len {
+                if delta_lines != 0 {
+                    self.selections[k].anchor.line += delta_lines
+                    self.selections[k].head.line += delta_lines
+                } else if self.selections[k].anchor.line == end.line {
+                    delta_col := new_pos.col - end.col
+                    self.selections[k].anchor.col += delta_col
+                    self.selections[k].head.col += delta_col
+                }
+                k += 1
+            }
+            idx -= 1
+        }
+        self.clamp_selections(true)
+    }
+
+    pub fn insert_char_all(&mut self, ch: rune) {
+        s := ch.str()
+        self.insert_str_all(s.as_str())
+    }
+
+    pub fn insert_newline_all(&mut self, auto_indent: bool) {
+        if !self.insert_grouping { self.snapshot_undo() }
+        self.dedup_sort_selections()
+        mut idx := self.selections.len - 1
+        while idx >= 0 {
+            sel := self.selections[idx]
+            (start, end) := sel.ordered()
+            mut indent := ""
+            if auto_indent {
+                line_s := self.line_at(start.line)
+                mut ws_end := 0
+                while ws_end < line_s.len && ws_end < start.col && (line_s[ws_end] == b' ' || line_s[ws_end] == b'\t') {
+                    ws_end += 1
+                }
+                indent = (&line_s[0..ws_end]).str()
+                if start.col > 0 && start.col <= line_s.len {
+                    prev_ch := line_s[start.col - 1]
+                    if prev_ch == b'{' || prev_ch == b'(' || prev_ch == b'[' || prev_ch == b':' {
+                        indent += "    "
+                    }
+                }
+            }
+            ins := "\n" + indent
+            new_pos := self.replace_range(start, end, ins.as_str())
+            self.selections[idx] = Selection::point(new_pos)
+            delta_lines := 1 - (end.line - start.line)
+            mut k := idx + 1
+            while k < self.selections.len {
+                if self.selections[k].anchor.line == end.line {
+                    self.selections[k].anchor.line += delta_lines
+                    self.selections[k].head.line += delta_lines
+                    self.selections[k].anchor.col = self.selections[k].anchor.col - end.col + new_pos.col
+                    self.selections[k].head.col = self.selections[k].head.col - end.col + new_pos.col
+                } else {
+                    self.selections[k].anchor.line += delta_lines
+                    self.selections[k].head.line += delta_lines
+                }
+                k += 1
+            }
+            idx -= 1
+        }
+        self.clamp_selections(true)
+    }
+
+    pub fn backspace_all(&mut self) {
+        if !self.insert_grouping { self.snapshot_undo() }
+        self.dedup_sort_selections()
+        mut idx := self.selections.len - 1
+        while idx >= 0 {
+            sel := self.selections[idx]
+            (start, end) := sel.ordered()
+            mut del_start := start
+            mut del_end := end
+            if start == end {
+                if start.col > 0 {
+                    del_start = Pos { line: start.line, col: prev_char_col(self.line_at(start.line), start.col) }
+                } else if start.line > 0 {
+                    prev_len := self.lines[start.line - 1].len
+                    del_start = Pos { line: start.line - 1, col: prev_len }
+                } else {
+                    idx -= 1
+                    continue
+                }
+            }
+            line_diff := del_end.line - del_start.line
+            col_diff := if line_diff == 0 { del_end.col - del_start.col } else { 0 }
+            _ := self.delete_range(del_start, del_end)
+            self.selections[idx] = Selection::point(del_start)
+            mut k := idx + 1
+            while k < self.selections.len {
+                if line_diff > 0 {
+                    if self.selections[k].anchor.line == del_end.line {
+                        self.selections[k].anchor.col = self.selections[k].anchor.col - del_end.col + del_start.col
+                        self.selections[k].head.col = self.selections[k].head.col - del_end.col + del_start.col
+                    }
+                    self.selections[k].anchor.line -= line_diff
+                    self.selections[k].head.line -= line_diff
+                } else if self.selections[k].anchor.line == del_start.line {
+                    self.selections[k].anchor.col -= col_diff
+                    self.selections[k].head.col -= col_diff
+                }
+                k += 1
+            }
+            idx -= 1
+        }
+        self.clamp_selections(true)
+    }
+
+    pub fn delete_forward_all(&mut self) {
+        if !self.insert_grouping { self.snapshot_undo() }
+        self.dedup_sort_selections()
+        mut idx := self.selections.len - 1
+        while idx >= 0 {
+            sel := self.selections[idx]
+            (start, end) := sel.ordered()
+            mut del_start := start
+            mut del_end := end
+            if start == end {
+                line_s := self.line_at(start.line)
+                if start.col < line_s.len {
+                    del_end = Pos { line: start.line, col: next_char_col(line_s, start.col) }
+                } else if start.line + 1 < self.lines.len {
+                    del_end = Pos { line: start.line + 1, col: 0 }
+                } else {
+                    idx -= 1
+                    continue
+                }
+            }
+            line_diff := del_end.line - del_start.line
+            col_diff := if line_diff == 0 { del_end.col - del_start.col } else { 0 }
+            _ := self.delete_range(del_start, del_end)
+            self.selections[idx] = Selection::point(del_start)
+            mut k := idx + 1
+            while k < self.selections.len {
+                if line_diff > 0 {
+                    if self.selections[k].anchor.line == del_end.line {
+                        self.selections[k].anchor.col = self.selections[k].anchor.col - del_end.col + del_start.col
+                        self.selections[k].head.col = self.selections[k].head.col - del_end.col + del_start.col
+                    }
+                    self.selections[k].anchor.line -= line_diff
+                    self.selections[k].head.line -= line_diff
+                } else if self.selections[k].anchor.line == del_start.line {
+                    self.selections[k].anchor.col -= col_diff
+                    self.selections[k].head.col -= col_diff
+                }
+                k += 1
+            }
+            idx -= 1
+        }
+        self.clamp_selections(true)
+    }
+
+    pub fn indent_lines(&mut self, raw_start: i32, raw_end: i32, tab_width: i32) {
+        s := if raw_start < 0 { 0 } else { raw_start }
+        e := if raw_end >= self.lines.len { self.lines.len - 1 } else { raw_end }
+        if e < s { return }
+        self.snapshot_undo()
+        tw := if tab_width > 0 { tab_width } else { 4 }
+        mut pad := ""
+        for _ in 0..tw { pad += " " }
+        for r in s..(e + 1) {
+            if self.lines[r].len > 0 {
+                self.lines[r] = pad.clone() + self.lines[r].clone()
+            }
+        }
+        self.mark_edited(s)
+    }
+
+    pub fn dedent_lines(&mut self, raw_start: i32, raw_end: i32, tab_width: i32) {
+        s := if raw_start < 0 { 0 } else { raw_start }
+        e := if raw_end >= self.lines.len { self.lines.len - 1 } else { raw_end }
+        if e < s { return }
+        self.snapshot_undo()
+        tw := if tab_width > 0 { tab_width } else { 4 }
+        for r in s..(e + 1) {
+            l := self.lines[r].as_str()
+            if l.len == 0 { continue }
+            if l[0] == b'\t' {
+                self.lines[r] = (&l[1..l.len]).str()
+            } else {
+                mut rem := 0
+                while rem < tw && rem < l.len && l[rem] == b' ' { rem += 1 }
+                if rem > 0 { self.lines[r] = (&l[rem..l.len]).str() }
+            }
+        }
+        self.mark_edited(s)
+    }
+
+    pub fn join_lines(&mut self, start_line: i32, end_line: i32) {
+        s := if start_line < 0 { 0 } else { start_line }
+        mut e := if end_line >= self.lines.len { self.lines.len - 1 } else { end_line }
+        if e <= s {
+            if s + 1 >= self.lines.len { return }
+            e = s + 1
+        }
+        self.snapshot_undo()
+        mut joined := self.lines[s].clone()
+        mut join_col := joined.len
+        mut r := s + 1
+        while r <= e {
+            nxt := self.lines[r].as_str()
+            mut ws := 0
+            while ws < nxt.len && is_space_byte(nxt[ws]) { ws += 1 }
+            trimmed := &nxt[ws..nxt.len]
+            if joined.len > 0 && trimmed.len > 0 && joined[joined.len - 1] != b' ' {
+                joined += " "
+                join_col = joined.len - 1
+            } else {
+                join_col = joined.len
+            }
+            joined += trimmed.clone()
+            r += 1
+        }
+        mut new_rows: []string = []
+        new_rows.reserve(self.lines.len - (e - s))
+        for i in 0..s { new_rows.push(self.lines[i].clone()) }
+        new_rows.push(move joined)
+        for i in (e + 1)..self.lines.len { new_rows.push(self.lines[i].clone()) }
+        self.lines = move new_rows
+        self.set_primary_cursor(Pos { line: s, col: join_col })
+        self.mark_edited(s)
+    }
+
+    // --- Motions ---
+    pub fn first_non_blank(&self, row: i32) -> i32 {
+        line := self.line_at(row)
+        mut i := 0
+        while i < line.len && is_space_byte(line[i]) { i += 1 }
+        if i >= line.len && line.len > 0 { return prev_char_col(line, line.len) }
+        i
+    }
+
+    pub fn move_word_forward(&self, start: Pos, big_word: bool) -> Pos {
+        mut r := start.line
+        mut c := start.col
+        if r < 0 || r >= self.lines.len { return start }
+        line := self.lines[r].as_str()
+        if c >= line.len {
+            if r + 1 < self.lines.len {
+                return Pos { line: r + 1, col: self.first_non_blank(r + 1) }
+            }
+            return Pos { line: r, col: line.len }
+        }
+        if big_word {
+            while c < line.len && !is_space_byte(line[c]) { c = next_char_col(line, c) }
+        } else {
+            cls := char_class(line, c)
+            if cls != .Space {
+                while c < line.len && char_class(line, c) == cls { c = next_char_col(line, c) }
+            }
+        }
+        while c < line.len && is_space_byte(line[c]) { c += 1 }
+        if c < line.len { return Pos { line: r, col: c } }
+        r += 1
+        while r < self.lines.len {
+            l2 := self.lines[r].as_str()
+            mut i := 0
+            while i < l2.len && is_space_byte(l2[i]) { i += 1 }
+            if i < l2.len || l2.len == 0 {
+                return Pos { line: r, col: i }
+            }
+            r += 1
+        }
+        last_r := self.lines.len - 1
+        Pos { line: last_r, col: clamp_col(self.lines[last_r].as_str(), self.lines[last_r].len, false) }
+    }
+
+    pub fn move_word_backward(&self, start: Pos, big_word: bool) -> Pos {
+        mut r := start.line
+        mut c := start.col
+        if r <= 0 && c <= 0 { return Pos { line: 0, col: 0 } }
+        if c <= 0 {
+            r -= 1
+            while r > 0 && self.lines[r].len == 0 { r -= 1 }
+            c = self.lines[r].len
+        }
+        line := self.lines[r].as_str()
+        c = prev_char_col(line, c)
+        while c > 0 && is_space_byte(line[c]) {
+            c = prev_char_col(line, c)
+        }
+        if c == 0 && is_space_byte(line[0]) {
+            if r > 0 {
+                r -= 1
+                lprev := self.lines[r].as_str()
+                if lprev.len == 0 { return Pos { line: r, col: 0 } }
+                c = prev_char_col(lprev, lprev.len)
+                return self.scan_word_start(r, c, big_word)
+            }
+            return Pos { line: 0, col: 0 }
+        }
+        self.scan_word_start(r, c, big_word)
+    }
+
+    fn scan_word_start(&self, row: i32, col: i32, big_word: bool) -> Pos {
+        line := self.lines[row].as_str()
+        if line.len == 0 { return Pos { line: row, col: 0 } }
+        mut c := col
+        if big_word {
+            while c > 0 {
+                p := prev_char_col(line, c)
+                if is_space_byte(line[p]) { break }
+                c = p
+            }
+        } else {
+            cls := char_class(line, c)
+            while c > 0 {
+                p := prev_char_col(line, c)
+                if char_class(line, p) != cls { break }
+                c = p
+            }
+        }
+        Pos { line: row, col: c }
+    }
+
+    pub fn move_word_end(&self, start: Pos, big_word: bool) -> Pos {
+        mut r := start.line
+        mut c := start.col
+        if r >= self.lines.len { return start }
+        mut line := self.lines[r].as_str()
+        if c + 1 < line.len {
+            c = next_char_col(line, c)
+        } else if r + 1 < self.lines.len {
+            r += 1
+            line = self.lines[r].as_str()
+            c = 0
+        } else {
+            return Pos { line: r, col: clamp_col(line, line.len, false) }
+        }
+        while r < self.lines.len {
+            line = self.lines[r].as_str()
+            while c < line.len && is_space_byte(line[c]) { c += 1 }
+            if c < line.len { break }
+            if r + 1 >= self.lines.len {
+                return Pos { line: r, col: clamp_col(line, line.len, false) }
+            }
+            r += 1
+            c = 0
+        }
+        if big_word {
+            while c < line.len {
+                nxt := next_char_col(line, c)
+                if nxt >= line.len || is_space_byte(line[nxt]) { break }
+                c = nxt
+            }
+        } else {
+            cls := char_class(line, c)
+            while c < line.len {
+                nxt := next_char_col(line, c)
+                if nxt >= line.len || char_class(line, nxt) != cls { break }
+                c = nxt
+            }
+        }
+        Pos { line: r, col: c }
+    }
+
+    pub fn word_at(&self, pos: Pos) -> string {
+        line := self.line_at(pos.line)
+        if line.len == 0 || pos.col >= line.len { return "" }
+        if !is_word_byte(line[pos.col]) { return "" }
+        mut s := pos.col
+        while s > 0 {
+            p := prev_char_col(line, s)
+            if !is_word_byte(line[p]) { break }
+            s = p
+        }
+        mut e := next_char_col(line, pos.col)
+        while e < line.len && is_word_byte(line[e]) {
+            e = next_char_col(line, e)
+        }
+        (&line[s..e]).str()
+    }
+
+    pub fn find_char_on_line(&self, pos: Pos, ch: rune, forward: bool, till: bool, count: i32) -> Option<Pos> {
+        line := self.line_at(pos.line)
+        target := ch.str()
+        if target.len == 0 || line.len == 0 { return .None }
+        n := if count > 0 { count } else { 1 }
+        mut found := 0
+        if forward {
+            mut c := next_char_col(line, pos.col)
+            while c < line.len {
+                nxt := next_char_col(line, c)
+                if &line[c..nxt] == target.as_str() {
+                    found += 1
+                    if found == n {
+                        res_col := if till { prev_char_col(line, c) } else { c }
+                        return .Some(Pos { line: pos.line, col: res_col })
+                    }
+                }
+                c = nxt
+            }
+        } else {
+            mut c := pos.col
+            while c > 0 {
+                p := prev_char_col(line, c)
+                if &line[p..c] == target.as_str() {
+                    found += 1
+                    if found == n {
+                        res_col := if till { next_char_col(line, p) } else { p }
+                        return .Some(Pos { line: pos.line, col: res_col })
+                    }
+                }
+                c = p
+            }
+        }
+        .None
+    }
+
+    pub fn find_matching_bracket(&self, pos: Pos) -> Option<Pos> {
+        line := self.line_at(pos.line)
+        if pos.col < 0 || pos.col >= line.len { return .None }
+        mut c := pos.col
+        mut ch := line[c]
+        // If not on a bracket, scan forward on current line like Vim `%`
+        if !is_bracket_byte(ch) {
+            mut scan := c
+            while scan < line.len && !is_bracket_byte(line[scan]) { scan += 1 }
+            if scan >= line.len { return .None }
+            c = scan
+            ch = line[c]
+        }
+        (match_ch, dir) := match ch {
+            b'(' => (b')', 1),
+            b')' => (b'(', -1),
+            b'[' => (b']', 1),
+            b']' => (b'[', -1),
+            b'{' => (b'}', 1),
+            b'}' => (b'{', -1),
+            _ => { return .None },
+        }
+        mut depth := 0
+        if dir > 0 {
+            mut r := pos.line
+            mut col := c
+            while r < self.lines.len {
+                l := self.lines[r].as_str()
+                while col < l.len {
+                    b := l[col]
+                    if b == ch { depth += 1 }
+                    else if b == match_ch {
+                        depth -= 1
+                        if depth == 0 { return .Some(Pos { line: r, col: col }) }
+                    }
+                    col += 1
+                }
+                r += 1
+                col = 0
+            }
+        } else {
+            mut r := pos.line
+            mut col := c
+            while r >= 0 {
+                l := self.lines[r].as_str()
+                while col >= 0 {
+                    if col < l.len {
+                        b := l[col]
+                        if b == ch { depth += 1 }
+                        else if b == match_ch {
+                            depth -= 1
+                            if depth == 0 { return .Some(Pos { line: r, col: col }) }
+                        }
+                    }
+                    col -= 1
+                }
+                r -= 1
+                if r >= 0 { col = self.lines[r].len - 1 }
+            }
+        }
+        .None
+    }
+
+    pub fn find_text_object(&self, pos: Pos, obj: rune, around: bool) -> Option<(Pos, Pos)> {
+        if obj == `w` || obj == `W` {
+            big := obj == `W`
+            line := self.line_at(pos.line)
+            if line.len == 0 || pos.col >= line.len { return .None }
+            mut s := pos.col
+            mut e := next_char_col(line, pos.col)
+            if big {
+                if is_space_byte(line[pos.col]) {
+                    while s > 0 && is_space_byte(line[s - 1]) { s -= 1 }
+                    while e < line.len && is_space_byte(line[e]) { e += 1 }
+                } else {
+                    while s > 0 && !is_space_byte(line[s - 1]) { s = prev_char_col(line, s) }
+                    while e < line.len && !is_space_byte(line[e]) { e = next_char_col(line, e) }
+                }
+            } else {
+                cls := char_class(line, pos.col)
+                while s > 0 {
+                    p := prev_char_col(line, s)
+                    if char_class(line, p) != cls { break }
+                    s = p
+                }
+                while e < line.len && char_class(line, e) == cls {
+                    e = next_char_col(line, e)
+                }
+            }
+            if around && !is_space_byte(line[pos.col]) {
+                mut trailing := e
+                while trailing < line.len && is_space_byte(line[trailing]) { trailing += 1 }
+                if trailing > e { e = trailing }
+                else {
+                    while s > 0 && is_space_byte(line[s - 1]) { s -= 1 }
+                }
+            }
+            return .Some((Pos { line: pos.line, col: s }, Pos { line: pos.line, col: e }))
+        }
+
+        if obj == `"` || obj == `'` || obj == rune(96) {
+            q := u8(i32(obj))
+            line := self.line_at(pos.line)
+            if line.len == 0 { return .None }
+            // Find quote pairs on current line
+            mut quotes: []i32 = []
+            mut i := 0
+            while i < line.len {
+                if line[i] == b'\\' && i + 1 < line.len {
+                    i += 2
+                    continue
+                }
+                if line[i] == q { quotes.push(i) }
+                i += 1
+            }
+            mut k := 0
+            while k + 1 < quotes.len {
+                qs := quotes[k]
+                qe := quotes[k + 1]
+                if pos.col >= qs && pos.col <= qe {
+                    if around {
+                        return .Some((Pos { line: pos.line, col: qs }, Pos { line: pos.line, col: qe + 1 }))
+                    }
+                    return .Some((Pos { line: pos.line, col: qs + 1 }, Pos { line: pos.line, col: qe }))
+                }
+                if qs > pos.col {
+                    if around {
+                        return .Some((Pos { line: pos.line, col: qs }, Pos { line: pos.line, col: qe + 1 }))
+                    }
+                    return .Some((Pos { line: pos.line, col: qs + 1 }, Pos { line: pos.line, col: qe }))
+                }
+                k += 2
+            }
+            return .None
+        }
+
+        (open_b, close_b) := match obj {
+            `(` | `)` | `b` => (b'(', b')'),
+            `{` | `}` | `B` => (b'{', b'}'),
+            `[` | `]` => (b'[', b']'),
+            `<` | `>` => (b'<', b'>'),
+            _ => { return .None },
+        }
+
+        // Find enclosing open_b backwards, then matching close_b forwards
+        mut depth := 0
+        mut r := pos.line
+        mut c := pos.col
+        mut open_pos: Option<Pos> = .None
+        while r >= 0 {
+            l := self.lines[r].as_str()
+            if c >= l.len { c = l.len - 1 }
+            while c >= 0 {
+                b := l[c]
+                if b == close_b && !(r == pos.line && c == pos.col) {
+                    depth += 1
+                } else if b == open_b {
+                    if depth == 0 {
+                        open_pos = .Some(Pos { line: r, col: c })
+                        break
+                    }
+                    depth -= 1
+                }
+                c -= 1
+            }
+            if open_pos.is_some() { break }
+            r -= 1
+            if r >= 0 { c = self.lines[r].len - 1 }
+        }
+        match open_pos {
+            .None => .None,
+            .Some(op) => {
+                match self.find_matching_bracket(op) {
+                    .None => .None,
+                    .Some(cp) => {
+                        if around {
+                            .Some((op, Pos { line: cp.line, col: cp.col + 1 }))
+                        } else {
+                            .Some((Pos { line: op.line, col: op.col + 1 }, cp))
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    pub fn find_search_matches(&self, query: &str) -> []SearchMatch {
+        mut out: []SearchMatch = []
+        if query.len == 0 { return out }
+        for r in 0..self.lines.len {
+            line := self.lines[r].as_str()
+            if line.len < query.len { continue }
+            mut i := 0
+            while i <= line.len - query.len {
+                mut matched := true
+                for k in 0..query.len {
+                    if line[i + k] != query[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    out.push(SearchMatch { line: r, start: i, end: i + query.len })
+                    i += query.len
+                } else {
+                    i = next_char_col(line, i)
+                }
+            }
+        }
+        out
+    }
+
+    pub fn ensure_hl_states(&mut self, up_to_line: i32) {
+        if self.lines.len == 0 { return }
+        while self.hl_states.len < self.lines.len {
+            self.hl_states.push(.Normal)
+        }
+        target := if up_to_line >= self.lines.len { self.lines.len - 1 } else { up_to_line }
+        mut r := if self.hl_dirty_from < 0 { 0 } else { self.hl_dirty_from }
+        if r > target { return }
+        while r <= target {
+            cur_state := self.hl_states[r]
+            (_, next_state) := hl.tokenize_line(self.lang, self.lines[r].as_str(), cur_state)
+            if r + 1 < self.lines.len {
+                old_next := self.hl_states[r + 1]
+                self.hl_states[r + 1] = next_state
+                if r >= self.hl_dirty_from && old_next == next_state && r + 1 > self.hl_dirty_from {
+                    self.hl_dirty_from = target + 1
+                    return
+                }
+            }
+            r += 1
+        }
+        self.hl_dirty_from = target + 1
+    }
+}
+
+fn is_bracket_byte(b: u8) -> bool {
+    b == b'(' || b == b')' || b == b'[' || b == b']' || b == b'{' || b == b'}'
+}
+
+fn split_lines_preserve_trailing(content: &str) -> []string {
+    mut lines: []string = []
+    mut start := 0
+    mut i := 0
+    while i < content.len {
+        if content[i] == b'\n' {
+            mut end := i
+            if end > start && content[end - 1] == b'\r' { end -= 1 }
+            lines.push((&content[start..end]).str())
+            start = i + 1
+        }
+        i += 1
+    }
+    mut tail_end := content.len
+    if tail_end > start && content[tail_end - 1] == b'\r' { tail_end -= 1 }
+    lines.push((&content[start..tail_end]).str())
+    lines
+}
+
+fn count_newlines(s: &str) -> i32 {
+    mut n := 0
+    for b in s.bytes() {
+        if b == b'\n' { n += 1 }
+    }
+    n
+}

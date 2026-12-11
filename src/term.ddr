@@ -1,0 +1,596 @@
+capability stdio, unsafe
+
+import std.bytes as bytes
+import std.signal as sig
+import std.terminal as sterm
+import std.time as time
+import sys
+
+@derive(Eq)
+pub enum Key {
+    Char(rune),
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Delete,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    F(u8),
+}
+
+@derive(Eq)
+pub struct KeyEvent {
+    key: Key,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+@derive(Eq)
+pub enum MouseKind {
+    LeftDown,
+    LeftDrag,
+    LeftUp,
+    ScrollUp,
+    ScrollDown,
+}
+
+@derive(Eq)
+pub struct MouseEvent {
+    kind: MouseKind,
+    col: i32,
+    row: i32,
+}
+
+@derive(Eq)
+pub enum InputEvent {
+    None,
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Eof,
+}
+
+@derive(Eq)
+pub struct TermSize {
+    cols: i32,
+    rows: i32,
+}
+
+@derive(Eq)
+pub enum CursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+pub struct Terminal {
+    raw: Option<sterm.RawMode>,
+    in_buf: []u8,
+    in_head: i32,
+    esc_since_ms: i64,
+    kitty_graphics: bool,
+    active: bool,
+}
+
+pub fn key_char(ch: rune) -> KeyEvent {
+    KeyEvent { key: .Char(ch), ctrl: false, alt: false, shift: false }
+}
+
+pub fn key_ctrl(ch: rune) -> KeyEvent {
+    KeyEvent { key: .Char(ch), ctrl: true, alt: false, shift: false }
+}
+
+pub fn key_alt(ch: rune) -> KeyEvent {
+    KeyEvent { key: .Char(ch), ctrl: false, alt: true, shift: false }
+}
+
+pub fn key_plain(k: Key) -> KeyEvent {
+    KeyEvent { key: k, ctrl: false, alt: false, shift: false }
+}
+
+pub fn write_stdout(data: &[]u8) -> bool {
+    mut sent: i64 = 0
+    total := i64(data.len)
+    while sent < total {
+        unsafe {
+            n := sys.fd_write(1, &data, sent, total - sent)
+            if n == -4 { continue }
+            if n <= 0 { return false }
+            sent += n
+        }
+    }
+    true
+}
+
+pub fn write_stdout_str(text: &str) -> bool {
+    write_stdout(&text.as_bytes())
+}
+
+fn bytes_contains_str(hay: &[]u8, pat: &str) -> bool {
+    if pat.len == 0 { return true }
+    if hay.len < pat.len { return false }
+    mut i := 0
+    while i <= hay.len - pat.len {
+        mut ok := true
+        for k in 0..pat.len {
+            if hay[i + k] != pat[k] { ok = false; break }
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+fn find_da1_end(buf: &[]u8) -> i32 {
+    mut i := 0
+    while i + 3 < buf.len {
+        if buf[i] == 27 && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
+            mut j := i + 3
+            while j < buf.len && ((buf[j] >= b'0' && buf[j] <= b'9') || buf[j] == b';') {
+                j += 1
+            }
+            if j < buf.len && buf[j] == b'c' {
+                return j
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn probe_kitty_graphics() -> (bool, []u8) {
+    _ := write_stdout_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+    mut reply: []u8 = []
+    deadline := time.monotonic_ms() + 80
+    while true {
+        rem := deadline - time.monotonic_ms()
+        if rem <= 0 { break }
+        mut fds: []u8 = []
+        append_pollfd(&mut fds, 0, 1)
+        mut rc: i64 = 0
+        unsafe { rc = sys.fd_poll(&mut fds, 1, rem) }
+        if rc <= 0 { break }
+        rev := read_u16_le(&fds, 6)
+        if rev.bit_and(1 + 16 + 8) == 0 { break }
+        unsafe {
+            reply.reserve(reply.len + 256)
+            n := sys.fd_read(0, &mut reply, 256)
+            if n <= 0 { break }
+        }
+        if find_da1_end(&reply) >= 0 { break }
+    }
+    supported := bytes_contains_str(&reply, "_Gi=31;OK")
+    da_end := find_da1_end(&reply)
+    mut leftover: []u8 = []
+    if da_end >= 0 {
+        for i in (da_end + 1)..reply.len { leftover.push(reply[i]) }
+    } else if !bytes_contains_str(&reply, "_Gi=31") {
+        // Non-terminal input (e.g. scripted PTY) before reply: keep all bytes!
+        leftover = move reply
+    }
+    (supported, move leftover)
+}
+
+impl Terminal {
+    pub fn enter() -> Result<Terminal, sys.IoError> {
+        _ := sig.ignore_sigpipe()
+        raw := sterm.RawMode::enter()?
+        _ := write_stdout_str("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J")
+        (has_kitty, leftover) := probe_kitty_graphics()
+        .Ok(Terminal {
+            raw: .Some(move raw),
+            in_buf: move leftover,
+            in_head: 0,
+            esc_since_ms: 0,
+            kitty_graphics: has_kitty,
+            active: true,
+        })
+    }
+
+    pub fn leave(&mut self) {
+        if !self.active { return }
+        self.active = false
+        _ := write_stdout_str("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1006l\x1b[?1000l\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l")
+        self.raw = .None
+    }
+
+    pub fn size() -> TermSize {
+        match sterm.size() {
+            .Ok(s) => {
+                c := if s.columns > 0 { s.columns } else { 80 }
+                r := if s.rows > 0 { s.rows } else { 24 }
+                TermSize { cols: c, rows: r }
+            },
+            .Err(_) => TermSize { cols: 80, rows: 24 },
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.in_head > 0 {
+            bytes.consume_prefix(&mut self.in_buf, self.in_head)
+            self.in_head = 0
+        }
+    }
+
+    fn pop_buffered(&mut self, expired: bool) -> InputEvent {
+        if self.in_head >= self.in_buf.len { return .None }
+        slice := &self.in_buf[self.in_head..self.in_buf.len]
+        (consumed, ev) := decode_input(&slice, expired)
+        if consumed > 0 {
+            self.in_head += consumed
+            self.esc_since_ms = 0
+            if self.in_head >= self.in_buf.len {
+                self.in_buf.clear()
+                self.in_head = 0
+            }
+            return ev
+        }
+        .None
+    }
+
+    pub fn poll_stdin_and_lsp(&mut self, lsp_fd: i32, timeout_ms: i32) -> (InputEvent, bool) {
+        buffered := self.pop_buffered(false)
+        if buffered != .None {
+            mut lsp_ready := false
+            if lsp_fd >= 0 {
+                mut fds: []u8 = []
+                append_pollfd(&mut fds, lsp_fd, 1)
+                unsafe {
+                    r := sys.fd_poll(&mut fds, 1, 0)
+                    if r > 0 {
+                        rev := read_u16_le(&fds, 6)
+                        if rev.bit_and(1 + 16 + 8) != 0 { lsp_ready = true }
+                    }
+                }
+            }
+            return (buffered, lsp_ready)
+        }
+
+        self.compact()
+        now0 := time.monotonic_ms()
+        if self.in_buf.len > 0 {
+            if self.esc_since_ms == 0 {
+                self.esc_since_ms = now0
+            } else if now0 - self.esc_since_ms >= 25 {
+                mut lsp_rdy := false
+                if lsp_fd >= 0 {
+                    mut lf: []u8 = []
+                    append_pollfd(&mut lf, lsp_fd, 1)
+                    unsafe {
+                        lr := sys.fd_poll(&mut lf, 1, 0)
+                        if lr > 0 {
+                            rev := read_u16_le(&lf, 6)
+                            if rev.bit_and(1 + 16 + 8) != 0 { lsp_rdy = true }
+                        }
+                    }
+                }
+                ev_exp := self.pop_buffered(true)
+                if ev_exp != .None {
+                    return (ev_exp, lsp_rdy)
+                }
+            }
+        }
+        has_esc_pending := self.in_buf.len > 0 && self.in_buf[0] == 27
+        eff_timeout := if has_esc_pending && timeout_ms > 25 { 25 }
+        else if self.in_buf.len > 0 && timeout_ms > 50 { 50 }
+        else { timeout_ms }
+
+        mut fds: []u8 = []
+        append_pollfd(&mut fds, 0, 1)
+        mut nfds: i64 = 1
+        if lsp_fd >= 0 {
+            append_pollfd(&mut fds, lsp_fd, 1)
+            nfds = 2
+        }
+
+        mut rc: i64 = 0
+        unsafe { rc = sys.fd_poll(&mut fds, nfds, i64(eff_timeout)) }
+        if rc == -4 {
+            return (.None, false)
+        }
+        if rc < 0 {
+            return (.None, false)
+        }
+        if rc == 0 {
+            if self.in_buf.len > 0 {
+                return (self.pop_buffered(true), false)
+            }
+            return (.None, false)
+        }
+
+        mut lsp_ready := false
+        if nfds == 2 {
+            rev_lsp := read_u16_le(&fds, 14)
+            if rev_lsp.bit_and(1 + 16 + 8) != 0 { lsp_ready = true }
+        }
+
+        rev_in := read_u16_le(&fds, 6)
+        mut ev: InputEvent = .None
+        if rev_in.bit_and(1 + 16 + 8) != 0 {
+            unsafe {
+                self.in_buf.reserve(self.in_buf.len + 256)
+                n := sys.fd_read(0, &mut self.in_buf, 256)
+                if n == 0 && self.in_buf.len == 0 {
+                    return (.Eof, lsp_ready)
+                }
+            }
+            ev = self.pop_buffered(false)
+            if ev == .None && self.in_buf.len > 0 && self.esc_since_ms == 0 {
+                self.esc_since_ms = time.monotonic_ms()
+            }
+        } else if self.in_buf.len > 0 && self.esc_since_ms > 0 && time.monotonic_ms() - self.esc_since_ms >= 25 {
+            ev = self.pop_buffered(true)
+        }
+        (ev, lsp_ready)
+    }
+}
+
+fn append_pollfd(out: &mut []u8, fd: i32, events: i32) {
+    bytes.append_le(&mut out, i64(fd), 4)
+    bytes.append_le(&mut out, i64(events), 2)
+    bytes.append_le(&mut out, 0, 2)
+}
+
+fn read_u16_le(buf: &[]u8, offset: i32) -> i32 {
+    i32(buf[offset]) + i32(buf[offset + 1]).shl(8)
+}
+
+fn is_ascii_upper(b: u8) -> bool { b >= b'A' && b <= b'Z' }
+
+fn csi_modifiers(code: i32) -> (bool, bool, bool) {
+    if code <= 1 { return (false, false, false) }
+    m := code - 1
+    shift := m.bit_and(1) != 0
+    alt := m.bit_and(2) != 0
+    ctrl := m.bit_and(4) != 0
+    (shift, alt, ctrl)
+}
+
+fn decode_csi_final(final_byte: u8, p1: i32, p2: i32) -> InputEvent {
+    (shift, alt, ctrl) := csi_modifiers(p2)
+    if final_byte == b'Z' {
+        return .Key(KeyEvent { key: .BackTab, ctrl: ctrl, alt: alt, shift: true })
+    }
+    if final_byte == b'A' { return .Key(KeyEvent { key: .Up, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'B' { return .Key(KeyEvent { key: .Down, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'C' { return .Key(KeyEvent { key: .Right, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'D' { return .Key(KeyEvent { key: .Left, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'H' { return .Key(KeyEvent { key: .Home, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'F' { return .Key(KeyEvent { key: .End, ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'P' { return .Key(KeyEvent { key: .F(1), ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'Q' { return .Key(KeyEvent { key: .F(2), ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'R' { return .Key(KeyEvent { key: .F(3), ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'S' { return .Key(KeyEvent { key: .F(4), ctrl: ctrl, alt: alt, shift: shift }) }
+    if final_byte == b'~' {
+        if p1 == 1 || p1 == 7 { return .Key(KeyEvent { key: .Home, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 2 { return .Key(KeyEvent { key: .Insert, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 3 { return .Key(KeyEvent { key: .Delete, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 4 || p1 == 8 { return .Key(KeyEvent { key: .End, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 5 { return .Key(KeyEvent { key: .PageUp, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 6 { return .Key(KeyEvent { key: .PageDown, ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 15 { return .Key(KeyEvent { key: .F(5), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 17 { return .Key(KeyEvent { key: .F(6), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 18 { return .Key(KeyEvent { key: .F(7), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 19 { return .Key(KeyEvent { key: .F(8), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 20 { return .Key(KeyEvent { key: .F(9), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 21 { return .Key(KeyEvent { key: .F(10), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 23 { return .Key(KeyEvent { key: .F(11), ctrl: ctrl, alt: alt, shift: shift }) }
+        if p1 == 24 { return .Key(KeyEvent { key: .F(12), ctrl: ctrl, alt: alt, shift: shift }) }
+    }
+    .None
+}
+
+fn parse_sgr_mouse(params: &[]u8, final_byte: u8) -> InputEvent {
+    // params starts after '<': btn;col;row
+    mut nums: [i32; 3] = [0; 3]
+    mut idx := 0
+    mut i := 1
+    while i < params.len && idx < 3 {
+        b := params[i]
+        if b >= b'0' && b <= b'9' {
+            nums[idx] = nums[idx] * 10 + i32(b - b'0')
+        } else if b == b';' {
+            idx += 1
+        }
+        i += 1
+    }
+    if idx < 2 { return .None }
+    btn := nums[0]
+    col := if nums[1] > 0 { nums[1] - 1 } else { 0 }
+    row := if nums[2] > 0 { nums[2] - 1 } else { 0 }
+    if btn == 64 {
+        return .Mouse(MouseEvent { kind: .ScrollUp, col: col, row: row })
+    }
+    if btn == 65 {
+        return .Mouse(MouseEvent { kind: .ScrollDown, col: col, row: row })
+    }
+    base_btn := btn.bit_and(3)
+    if base_btn == 0 {
+        if final_byte == b'm' {
+            return .Mouse(MouseEvent { kind: .LeftUp, col: col, row: row })
+        }
+        if btn.bit_and(32) != 0 {
+            return .Mouse(MouseEvent { kind: .LeftDrag, col: col, row: row })
+        }
+        return .Mouse(MouseEvent { kind: .LeftDown, col: col, row: row })
+    }
+    if final_byte == b'm' && base_btn == 3 {
+        return .Mouse(MouseEvent { kind: .LeftUp, col: col, row: row })
+    }
+    .None
+}
+
+fn decode_utf8_len(first: u8) -> i32 {
+    if first < 128 { return 1 }
+    if first >= 194 && first <= 223 { return 2 }
+    if first >= 224 && first <= 239 { return 3 }
+    if first >= 240 && first <= 244 { return 4 }
+    1
+}
+
+fn decode_single_byte(b: u8) -> InputEvent {
+    if b == 0 {
+        return .Key(KeyEvent { key: .Char(` `), ctrl: true, alt: false, shift: false })
+    }
+    if b == 8 || b == 127 {
+        return .Key(key_plain(.Backspace))
+    }
+    if b == 9 {
+        return .Key(key_plain(.Tab))
+    }
+    if b == 10 || b == 13 {
+        return .Key(key_plain(.Enter))
+    }
+    if b >= 1 && b <= 26 {
+        return .Key(key_ctrl(rune(96 + i32(b))))
+    }
+    if b == 28 {
+        return .Key(key_ctrl(`\\`))
+    }
+    if b >= 32 && b <= 126 {
+        return .Key(KeyEvent {
+            key: .Char(rune(i32(b))),
+            ctrl: false,
+            alt: false,
+            shift: is_ascii_upper(b),
+        })
+    }
+    .None
+}
+
+pub fn decode_input(data: &[]u8, expired: bool) -> (i32, InputEvent) {
+    if data.len == 0 { return (0, .None) }
+    b0 := data[0]
+    if b0 == 27 {
+        if data.len == 1 {
+            if !expired { return (0, .None) }
+            return (1, .Key(key_plain(.Escape)))
+        }
+        b1 := data[1]
+        if b1 == b'[' {
+            // CSI sequence
+            mut i := 2
+            while i < data.len && i < 64 {
+                v := data[i]
+                if v >= 64 && v <= 126 {
+                    // Complete CSI
+                    if i > 2 && data[2] == b'<' {
+                        ev := parse_sgr_mouse(&data[2..i], v)
+                        return (i + 1, ev)
+                    }
+                    // Parse up to 2 numeric parameters
+                    mut p1 := 0
+                    mut p2 := 0
+                    mut have_semi := false
+                    mut k := 2
+                    while k < i {
+                        ch := data[k]
+                        if ch >= b'0' && ch <= b'9' {
+                            if !have_semi { p1 = p1 * 10 + i32(ch - b'0') }
+                            else { p2 = p2 * 10 + i32(ch - b'0') }
+                        } else if ch == b';' {
+                            have_semi = true
+                        }
+                        k += 1
+                    }
+                    return (i + 1, decode_csi_final(v, p1, p2))
+                }
+                if v < 32 || v > 63 {
+                    return (i, .None)
+                }
+                i += 1
+            }
+            if expired || data.len >= 64 { return (data.len, .None) }
+            return (0, .None)
+        }
+        if b1 == b'O' {
+            if data.len < 3 {
+                if expired { return (data.len, .Key(key_plain(.Escape))) }
+                return (0, .None)
+            }
+            b2 := data[2]
+            if b2 == b'A' { return (3, .Key(key_plain(.Up))) }
+            if b2 == b'B' { return (3, .Key(key_plain(.Down))) }
+            if b2 == b'C' { return (3, .Key(key_plain(.Right))) }
+            if b2 == b'D' { return (3, .Key(key_plain(.Left))) }
+            if b2 == b'H' { return (3, .Key(key_plain(.Home))) }
+            if b2 == b'F' { return (3, .Key(key_plain(.End))) }
+            if b2 == b'P' { return (3, .Key(key_plain(.F(1)))) }
+            if b2 == b'Q' { return (3, .Key(key_plain(.F(2)))) }
+            if b2 == b'R' { return (3, .Key(key_plain(.F(3)))) }
+            if b2 == b'S' { return (3, .Key(key_plain(.F(4)))) }
+            return (3, .None)
+        }
+        // Alt+char or Alt+UTF-8
+        if b1 < 128 {
+            if b1 == 8 || b1 == 127 {
+                return (2, .Key(KeyEvent { key: .Backspace, ctrl: false, alt: true, shift: false }))
+            }
+            if b1 == 10 || b1 == 13 {
+                return (2, .Key(KeyEvent { key: .Enter, ctrl: false, alt: true, shift: false }))
+            }
+            if b1 >= 1 && b1 <= 26 {
+                return (2, .Key(KeyEvent { key: .Char(rune(96 + i32(b1))), ctrl: true, alt: true, shift: false }))
+            }
+            if b1 >= 32 && b1 <= 126 {
+                return (2, .Key(KeyEvent {
+                    key: .Char(rune(i32(b1))),
+                    ctrl: false,
+                    alt: true,
+                    shift: is_ascii_upper(b1),
+                }))
+            }
+            return (2, .None)
+        }
+        // Alt + multi-byte UTF-8
+        n := decode_utf8_len(b1)
+        if 1 + n > data.len {
+            if expired { return (data.len, .None) }
+            return (0, .None)
+        }
+        match bytes.decode_range(&data, 1, 1 + n) {
+            .Ok(s) => {
+                if s.len > 0 {
+                    r := s.runes()[0]
+                    return (1 + n, .Key(KeyEvent { key: .Char(r), ctrl: false, alt: true, shift: false }))
+                }
+            },
+            .Err(_) => {},
+        }
+        return (1 + n, .None)
+    }
+
+    if b0 < 128 {
+        return (1, decode_single_byte(b0))
+    }
+
+    n := decode_utf8_len(b0)
+    if n == 1 { return (1, .None) }
+    for i in 1..n {
+        if i >= data.len {
+            if expired { return (i, .None) }
+            return (0, .None)
+        }
+        if data[i] < 128 || data[i] > 191 {
+            return (i, .None)
+        }
+    }
+    match bytes.decode_range(&data, 0, n) {
+        .Ok(s) => {
+            if s.len > 0 {
+                return (n, .Key(key_char(s.runes()[0])))
+            }
+        },
+        .Err(_) => {},
+    }
+    (n, .None)
+}

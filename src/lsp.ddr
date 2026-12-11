@@ -1,0 +1,929 @@
+capability process, filesystem, unsafe
+
+import .buffer as buf
+import .highlight as hl
+import std.bytes as bytes
+import std.io as io
+import std.json as json
+import std.parse as parse
+import std.process as proc
+import std.text as text
+import sys
+
+@derive(Eq)
+pub enum DiagSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+@derive(Eq)
+pub struct Diagnostic {
+    start_line: i32,
+    start_col: i32,
+    end_line: i32,
+    end_col: i32,
+    severity: DiagSeverity,
+    message: string,
+    code: string,
+}
+
+@derive(Eq)
+pub struct CompletionItem {
+    label: string,
+    detail: string,
+    documentation: string,
+    insert_text: string,
+    kind: i32,
+    has_edit: bool,
+    edit: buf.TextEdit,
+}
+
+@derive(Eq)
+pub struct Location {
+    path: string,
+    line: i32,
+    col: i32,
+}
+
+@derive(Eq)
+pub struct DocumentSymbol {
+    name: string,
+    kind: i32,
+    line: i32,
+    col: i32,
+}
+
+pub enum LspEvent {
+    Initialized(bool),
+    Diagnostics(string, []Diagnostic),
+    Hover(string),
+    Definition([]Location),
+    References([]Location),
+    Completion([]CompletionItem),
+    Symbols([]DocumentSymbol),
+    Formatting([]buf.TextEdit),
+    Status(string),
+    Exited(string),
+}
+
+enum PendingReq {
+    Initialize,
+    Hover,
+    Definition,
+    References,
+    Completion,
+    Symbols,
+    Formatting,
+    Shutdown,
+}
+
+struct LspProcess {
+    child: proc.Child,
+    stdin: proc.ChildStdin,
+    stdout: proc.ChildStdout,
+}
+
+pub struct LspClient {
+    proc: Option<LspProcess>,
+    server_name: string,
+    root_dir: string,
+    initialized: bool,
+    use_utf8: bool,
+    next_id: i64,
+    latest_completion_id: i64,
+    active_lang: hl.Lang,
+    pending: Map<i64, PendingReq>,
+    read_buf: []u8,
+    opened_uris: Set<string>,
+    last_error: string,
+}
+
+pub fn path_to_uri(abs_path: &str) -> string {
+    buf.path_to_uri(abs_path)
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' && b <= b'f' { return 10 + i32(b - b'a') }
+    if b >= b'A' && b <= b'F' { return 10 + i32(b - b'A') }
+    -1
+}
+
+pub fn uri_to_path(uri: &str) -> string {
+    if !text.starts_with(uri, "file://") { return uri.str() }
+    raw := &uri[7..uri.len]
+    mut out: []u8 = []
+    out.reserve(raw.len)
+    mut i := 0
+    while i < raw.len {
+        if raw[i] == b'%' && i + 2 < raw.len {
+            h1 := hex_val(raw[i + 1])
+            h2 := hex_val(raw[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                out.push(u8(h1 * 16 + h2))
+                i += 3
+                continue
+            }
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or(raw.str())
+}
+
+pub fn encode_frame(body: &str) -> []u8 {
+    header := f"Content-Length: {body.len}\r\n\r\n"
+    mut out: []u8 = []
+    out.reserve(header.len + body.len)
+    bytes.append_str(&mut out, header.as_str())
+    bytes.append_str(&mut out, body)
+    out
+}
+
+pub fn extract_frame(buf_bytes: &mut []u8) -> Option<string> {
+    if buf_bytes.len < 4 { return .None }
+    mut header_end := -1
+    mut sep_len := 4
+    mut i := 0
+    while i + 3 < buf_bytes.len {
+        if buf_bytes[i] == b'\r' && buf_bytes[i + 1] == b'\n' && buf_bytes[i + 2] == b'\r' && buf_bytes[i + 3] == b'\n' {
+            header_end = i
+            sep_len = 4
+            break
+        }
+        if buf_bytes[i] == b'\n' && buf_bytes[i + 1] == b'\n' {
+            header_end = i
+            sep_len = 2
+            break
+        }
+        i += 1
+    }
+    if header_end < 0 { return .None }
+
+    header_str := bytes.decode_range(&buf_bytes, 0, header_end).unwrap_or_default()
+    mut content_len := -1
+    mut line_start := 0
+    mut k := 0
+    while k <= header_str.len {
+        at_end := k == header_str.len || header_str[k] == b'\n'
+        if at_end {
+            mut line_end := k
+            if line_end > line_start && header_str[line_end - 1] == b'\r' {
+                line_end -= 1
+            }
+            line := &header_str[line_start..line_end]
+            if text.starts_with_ignore_ascii_case(line, "content-length:") {
+                val_raw := (&line[15..line.len]).str()
+                // trim spaces
+                mut s := 0
+                while s < val_raw.len && (val_raw[s] == b' ' || val_raw[s] == b'\t') { s += 1 }
+                mut e := val_raw.len
+                while e > s && (val_raw[e - 1] == b' ' || val_raw[e - 1] == b'\t') { e -= 1 }
+                if e > s {
+                    parsed := parse.integer(val_raw[s..e])
+                    if parsed.ok && parsed.value >= 0 {
+                        content_len = i32(parsed.value)
+                    }
+                }
+            }
+            line_start = k + 1
+        }
+        k += 1
+    }
+
+    body_start := header_end + sep_len
+    if content_len < 0 {
+        // Malformed header, drop it so we don't wedge
+        bytes.consume_prefix(&mut buf_bytes, body_start)
+        return .None
+    }
+    if body_start + content_len > buf_bytes.len {
+        return .None
+    }
+    body := bytes.decode_range(&buf_bytes, body_start, body_start + content_len).unwrap_or_default()
+    bytes.consume_prefix(&mut buf_bytes, body_start + content_len)
+    .Some(body)
+}
+
+pub fn server_command_for_lang(lang: hl.Lang, override_cmd: &str) -> Option<(string, []string)> {
+    if override_cmd.len > 0 {
+        mut parts: []string = []
+        mut s := 0
+        mut i := 0
+        while i <= override_cmd.len {
+            if i == override_cmd.len || override_cmd[i] == b' ' {
+                if i > s { parts.push((&override_cmd[s..i]).str()) }
+                s = i + 1
+            }
+            i += 1
+        }
+        if parts.len > 0 {
+            prog := parts[0].clone()
+            mut args: []string = []
+            for p_idx in 1..parts.len { args.push(parts[p_idx].clone()) }
+            return .Some((prog, move args))
+        }
+    }
+    match lang {
+        .Dunder => .Some(("dunder", ["lsp"])),
+        .Rust => .Some(("rust-analyzer", [])),
+        .C => .Some(("clangd", [])),
+        .TypeScript => .Some(("typescript-language-server", ["--stdio"])),
+        .Python => .Some(("pyright-langserver", ["--stdio"])),
+        .Go => .Some(("gopls", [])),
+        _ => .None,
+    }
+}
+
+impl LspClient {
+    pub fn new() -> LspClient {
+        LspClient {
+            proc: .None,
+            server_name: "",
+            root_dir: "",
+            initialized: false,
+            use_utf8: false,
+            next_id: 1,
+            latest_completion_id: 0,
+            active_lang: hl.Lang.Plain,
+            pending: Map<i64, PendingReq>::new(),
+            read_buf: [],
+            opened_uris: Set<string>::new(),
+            last_error: "",
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.proc.is_some()
+    }
+
+    pub fn stdout_fd(&self) -> i32 {
+        match &self.proc {
+            .Some(p) => p.stdout.fd(),
+            .None => -1,
+        }
+    }
+
+    pub fn char_col_to_lsp(&self, line: &str, byte_col: i32) -> i32 {
+        if self.use_utf8 { return buf.snap_utf8_col(line, byte_col) }
+        buf.utf16_col_from_byte(line, byte_col)
+    }
+
+    pub fn lsp_col_to_byte(&self, line: &str, lsp_col: i32) -> i32 {
+        if self.use_utf8 { return buf.snap_utf8_col(line, lsp_col) }
+        buf.byte_col_from_utf16(line, lsp_col)
+    }
+
+    pub fn start(&mut self, prog: string, move args: []string, root_dir: string) -> Result<(), string> {
+        self.stop()
+        mut cmd := proc.Command::new(prog.clone(), move args)
+        if root_dir.len > 0 {
+            cmd.set_cwd(root_dir.clone())
+        }
+        cmd.set_stdio(.Pipe, .Pipe, .Null)
+        mut child := cmd.spawn().map_err(fn(move e: sys.IoError) -> string { f"{e}" })?
+        mut stdin := child.take_stdin().map_err(fn(move e: sys.IoError) -> string { f"{e}" })?
+        mut stdout := child.take_stdout().map_err(fn(move e: sys.IoError) -> string { f"{e}" })?
+        stdout.set_nonblocking(true).map_err(fn(move e: sys.IoError) -> string { f"{e}" })?
+
+        self.proc = .Some(LspProcess {
+            child: move child,
+            stdin: move stdin,
+            stdout: move stdout,
+        })
+        self.server_name = prog.clone()
+        self.root_dir = root_dir.clone()
+        self.initialized = false
+        self.use_utf8 = false
+        self.next_id = 1
+        self.latest_completion_id = 0
+        self.pending.clear()
+        self.read_buf.clear()
+        self.opened_uris.clear()
+        self.last_error = ""
+
+        self.send_initialize()
+        .Ok
+    }
+
+    pub fn stop(&mut self) {
+        if self.proc.is_some() {
+            // Send shutdown + exit
+            id := self.alloc_id()
+            mut w := json.Writer::new()
+            w.object()
+            w.key("jsonrpc"); w.string("2.0")
+            w.key("id"); w.integer(id)
+            w.key("method"); w.string("shutdown")
+            w.key("params"); w.null()
+            w.end()
+            _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+
+            mut w2 := json.Writer::new()
+            w2.object()
+            w2.key("jsonrpc"); w2.string("2.0")
+            w2.key("method"); w2.string("exit")
+            w2.end()
+            _ := self.send_raw(w2.finish().unwrap_or_default().as_str())
+
+            match &mut self.proc {
+                .Some(p) => {
+                    _ := p.child.terminate()
+                    _ := p.child.wait(100)
+                },
+                .None => {},
+            }
+        }
+        self.proc = .None
+        self.initialized = false
+        self.latest_completion_id = 0
+        self.active_lang = hl.Lang.Plain
+        self.pending.clear()
+        self.opened_uris.clear()
+        self.read_buf.clear()
+    }
+
+    fn alloc_id(&mut self) -> i64 {
+        id := self.next_id
+        self.next_id += 1
+        id
+    }
+
+    fn send_raw(&mut self, body: &str) -> bool {
+        if body.len == 0 { return false }
+        frame := encode_frame(body)
+        match &mut self.proc {
+            .Some(p) => {
+                match io.write_all(&mut p.stdin, &frame) {
+                    .Ok => true,
+                    .Err(e) => {
+                        self.last_error = f"LSP write error: {e}"
+                        false
+                    },
+                }
+            },
+            .None => false,
+        }
+    }
+
+    fn send_initialize(&mut self) {
+        id := self.alloc_id()
+        self.pending.put(id, .Initialize)
+        root_uri := path_to_uri(self.root_dir.as_str())
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id"); w.integer(id)
+        w.key("method"); w.string("initialize")
+        w.key("params"); w.object()
+        w.key("processId"); w.null()
+        if root_uri.len > 0 {
+            w.key("rootUri"); w.string(root_uri.as_str())
+        } else {
+            w.key("rootUri"); w.null()
+        }
+        w.key("capabilities"); w.object()
+        w.key("general"); w.object()
+        w.key("positionEncodings"); w.array()
+        w.string("utf-8")
+        w.string("utf-16")
+        w.end() // positionEncodings
+        w.end() // general
+        w.key("textDocument"); w.object()
+        w.key("synchronization"); w.object()
+        w.key("didSave"); w.boolean(true)
+        w.end() // synchronization
+        w.key("hover"); w.object()
+        w.key("contentFormat"); w.array(); w.string("markdown"); w.string("plaintext"); w.end()
+        w.end() // hover
+        w.key("completion"); w.object()
+        w.key("completionItem"); w.object(); w.key("snippetSupport"); w.boolean(false); w.end()
+        w.end() // completion
+        w.key("publishDiagnostics"); w.object()
+        w.key("versionSupport"); w.boolean(true)
+        w.end() // publishDiagnostics
+        w.end() // textDocument
+        w.end() // capabilities
+        w.end() // params
+        w.end() // root
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    fn send_initialized(&mut self) {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("method"); w.string("initialized")
+        w.key("params"); w.object(); w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn did_open(&mut self, uri: &str, lang_id: &str, version: i64, text_body: &str) {
+        if !self.is_running() || uri.len == 0 { return }
+        if self.opened_uris.contains(uri.str()) { return }
+        _ := self.opened_uris.insert(uri.str())
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("method"); w.string("textDocument/didOpen")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object()
+        w.key("uri"); w.string(uri)
+        w.key("languageId"); w.string(lang_id)
+        w.key("version"); w.integer(version)
+        w.key("text"); w.string(text_body)
+        w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn did_change(&mut self, uri: &str, version: i64, text_body: &str) {
+        if !self.is_running() || uri.len == 0 { return }
+        if !self.opened_uris.contains(uri.str()) { return }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("method"); w.string("textDocument/didChange")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object()
+        w.key("uri"); w.string(uri)
+        w.key("version"); w.integer(version)
+        w.end()
+        w.key("contentChanges"); w.array()
+        w.object(); w.key("text"); w.string(text_body); w.end()
+        w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn did_save(&mut self, uri: &str) {
+        if !self.is_running() || uri.len == 0 { return }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("method"); w.string("textDocument/didSave")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn did_close(&mut self, uri: &str) {
+        if !self.is_running() || uri.len == 0 { return }
+        _ := self.opened_uris.remove(uri.str())
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("method"); w.string("textDocument/didClose")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    fn send_pos_request(&mut self, req_kind: PendingReq, method: &str, uri: &str, line: i32, col: i32) -> i64 {
+        if !self.is_running() || uri.len == 0 { return 0 }
+        id := self.alloc_id()
+        self.pending.put(id, req_kind)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id"); w.integer(id)
+        w.key("method"); w.string(method)
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.key("position"); w.object()
+        w.key("line"); w.i32(line)
+        w.key("character"); w.i32(col)
+        w.end()
+        if method == "textDocument/references" {
+            w.key("context"); w.object(); w.key("includeDeclaration"); w.boolean(true); w.end()
+        }
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+        id
+    }
+
+    pub fn hover(&mut self, uri: &str, line: i32, lsp_col: i32) {
+        _ := self.send_pos_request(.Hover, "textDocument/hover", uri, line, lsp_col)
+    }
+
+    pub fn definition(&mut self, uri: &str, line: i32, lsp_col: i32) {
+        _ := self.send_pos_request(.Definition, "textDocument/definition", uri, line, lsp_col)
+    }
+
+    pub fn references(&mut self, uri: &str, line: i32, lsp_col: i32) {
+        _ := self.send_pos_request(.References, "textDocument/references", uri, line, lsp_col)
+    }
+
+    pub fn completion(&mut self, uri: &str, line: i32, lsp_col: i32) {
+        self.latest_completion_id = self.send_pos_request(.Completion, "textDocument/completion", uri, line, lsp_col)
+    }
+
+    pub fn document_symbols(&mut self, uri: &str) {
+        if !self.is_running() || uri.len == 0 { return }
+        id := self.alloc_id()
+        self.pending.put(id, .Symbols)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id"); w.integer(id)
+        w.key("method"); w.string("textDocument/documentSymbol")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn formatting(&mut self, uri: &str, tab_size: i32) {
+        if !self.is_running() || uri.len == 0 { return }
+        id := self.alloc_id()
+        self.pending.put(id, .Formatting)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id"); w.integer(id)
+        w.key("method"); w.string("textDocument/formatting")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.key("options"); w.object()
+        w.key("tabSize"); w.i32(tab_size)
+        w.key("insertSpaces"); w.boolean(true)
+        w.end()
+        w.end()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    pub fn poll_events(&mut self) -> []LspEvent {
+        mut events: []LspEvent = []
+        if !self.is_running() { return events }
+        mut eof := false
+        mut err_msg := ""
+        while true {
+            mut chunk: []u8 = []
+            mut read_res: Result<i32, sys.IoError> = .Ok(0)
+            match &mut self.proc {
+                .Some(p) => {
+                    read_res = p.stdout.read(&mut chunk, 8192)
+                },
+                .None => { break },
+            }
+            match read_res {
+                .Ok(n) => {
+                    if n <= 0 {
+                        eof = true
+                        break
+                    }
+                    bytes.extend(&mut self.read_buf, &chunk)
+                },
+                .Err(e) => {
+                    if e == .WouldBlock { break }
+                    if e == .Interrupted { continue }
+                    err_msg = f"{e}"
+                    eof = true
+                    break
+                },
+            }
+        }
+
+        while true {
+            match extract_frame(&mut self.read_buf) {
+                .Some(body) => {
+                    self.handle_message(body.as_str(), &mut events)
+                },
+                .None => { break },
+            }
+        }
+
+        if eof {
+            name := self.server_name.clone()
+            self.proc = .None
+            self.initialized = false
+            msg := if err_msg.len > 0 { f"{name} closed ({err_msg})" } else { f"{name} exited" }
+            events.push(.Exited(msg))
+        }
+        events
+    }
+
+    fn reply_null(&mut self, doc: &json.Doc, id_node: i32) {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id")
+        match doc.kind(id_node) {
+            .Number => { w.integer(doc.as_i64(id_node).unwrap_or(0)) },
+            .String => { w.string(doc.as_str(id_node).unwrap_or_default().as_str()) },
+            _ => { w.null() },
+        }
+        w.key("result"); w.null()
+        w.end()
+        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
+    fn handle_message(&mut self, body: &str, events: &mut []LspEvent) {
+        doc := match json.Doc::parse(body) {
+            .Ok(d) => d,
+            .Err(_) => { return },
+        }
+        root := doc.root
+        if doc.kind(root) != .Object { return }
+        method_opt := doc.get_str(root, "method")
+        id_node := doc.field(root, "id")
+        has_id := id_node >= 0 && doc.kind(id_node) != .Null
+
+        match method_opt {
+            .Some(method) => {
+                if has_id {
+                    // Server-to-client request: reply null so server does not stall
+                    self.reply_null(&doc, id_node)
+                    return
+                }
+                params := doc.field(root, "params")
+                if method == "textDocument/publishDiagnostics" {
+                    uri := doc.get_str(params, "uri").unwrap_or_default()
+                    file_path := uri_to_path(uri.as_str())
+                    diags_arr := doc.field(params, "diagnostics")
+                    mut diags: []Diagnostic = []
+                    for i in 0..doc.count(diags_arr) {
+                        dn := doc.at(diags_arr, i)
+                        range := doc.field(dn, "range")
+                        start_n := doc.field(range, "start")
+                        end_n := doc.field(range, "end")
+                        sev_num := doc.get_i32(dn, "severity").unwrap_or(1)
+                        sev := match sev_num {
+                            1 => DiagSeverity.Error,
+                            2 => DiagSeverity.Warning,
+                            3 => DiagSeverity.Info,
+                            _ => DiagSeverity.Hint,
+                        }
+                        msg := doc.get_str(dn, "message").unwrap_or_default()
+                        code_node := doc.field(dn, "code")
+                        code_str := match doc.kind(code_node) {
+                            .String => doc.as_str(code_node).unwrap_or_default(),
+                            .Number => doc.raw_span(code_node),
+                            _ => "",
+                        }
+                        diags.push(Diagnostic {
+                            start_line: doc.get_i32(start_n, "line").unwrap_or(0),
+                            start_col: doc.get_i32(start_n, "character").unwrap_or(0),
+                            end_line: doc.get_i32(end_n, "line").unwrap_or(0),
+                            end_col: doc.get_i32(end_n, "character").unwrap_or(0),
+                            severity: sev,
+                            message: msg,
+                            code: code_str,
+                        })
+                    }
+                    events.push(.Diagnostics(file_path, move diags))
+                } else if method == "window/showMessage" || method == "window/logMessage" {
+                    msg := doc.get_str(params, "message").unwrap_or_default()
+                    if msg.len > 0 { events.push(.Status(msg)) }
+                }
+            },
+            .None => {
+                if !has_id { return }
+                id_val := doc.as_i64(id_node).unwrap_or(-1)
+                req := match self.pending.take(id_val) {
+                    .Some(r) => r,
+                    .None => { return },
+                }
+                err_node := doc.field(root, "error")
+                if err_node >= 0 && doc.kind(err_node) == .Object {
+                    emsg := doc.get_str(err_node, "message").unwrap_or("LSP error")
+                    events.push(.Status(emsg))
+                    return
+                }
+                res := doc.field(root, "result")
+                match req {
+                    .Initialize => {
+                        caps := doc.field(res, "capabilities")
+                        enc := doc.get_str(caps, "positionEncoding").unwrap_or("utf-16")
+                        self.use_utf8 = enc == "utf-8"
+                        self.initialized = true
+                        self.send_initialized()
+                        events.push(.Initialized(self.use_utf8))
+                    },
+                    .Hover => {
+                        hover_text := parse_hover_result(&doc, res)
+                        if hover_text.len > 0 {
+                            events.push(.Hover(hover_text))
+                        } else {
+                            events.push(.Status("No hover information"))
+                        }
+                    },
+                    .Definition => {
+                        locs := parse_locations(&doc, res)
+                        events.push(.Definition(move locs))
+                    },
+                    .References => {
+                        locs := parse_locations(&doc, res)
+                        events.push(.References(move locs))
+                    },
+                    .Completion => {
+                        if self.latest_completion_id == 0 || id_val == self.latest_completion_id {
+                            items := parse_completions(&doc, res)
+                            events.push(.Completion(move items))
+                        }
+                    },
+                    .Symbols => {
+                        syms := parse_symbols(&doc, res)
+                        events.push(.Symbols(move syms))
+                    },
+                    .Formatting => {
+                        edits := parse_text_edits(&doc, res)
+                        events.push(.Formatting(move edits))
+                    },
+                    .Shutdown => {},
+                }
+            },
+        }
+    }
+}
+
+fn parse_hover_result(doc: &json.Doc, res: i32) -> string {
+    if doc.kind(res) != .Object { return "" }
+    contents := doc.field(res, "contents")
+    match doc.kind(contents) {
+        .String => doc.as_str(contents).unwrap_or_default(),
+        .Object => doc.get_str(contents, "value").unwrap_or_default(),
+        .Array => {
+            mut out := ""
+            for i in 0..doc.count(contents) {
+                el := doc.at(contents, i)
+                part := if doc.kind(el) == .String {
+                    doc.as_str(el).unwrap_or_default()
+                } else {
+                    doc.get_str(el, "value").unwrap_or_default()
+                }
+                if part.len > 0 {
+                    if out.len > 0 { out += "\n" }
+                    out += part
+                }
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+fn parse_one_location(doc: &json.Doc, node: i32) -> Option<Location> {
+    if doc.kind(node) != .Object { return .None }
+    uri_opt := doc.get_str(node, "uri")
+    if uri_opt.is_some() {
+        range := doc.field(node, "range")
+        start_n := doc.field(range, "start")
+        return .Some(Location {
+            path: uri_to_path(uri_opt.unwrap().as_str()),
+            line: doc.get_i32(start_n, "line").unwrap_or(0),
+            col: doc.get_i32(start_n, "character").unwrap_or(0),
+        })
+    }
+    target_opt := doc.get_str(node, "targetUri")
+    if target_opt.is_some() {
+        range := doc.field(node, "targetSelectionRange")
+        start_n := doc.field(range, "start")
+        return .Some(Location {
+            path: uri_to_path(target_opt.unwrap().as_str()),
+            line: doc.get_i32(start_n, "line").unwrap_or(0),
+            col: doc.get_i32(start_n, "character").unwrap_or(0),
+        })
+    }
+    .None
+}
+
+fn parse_locations(doc: &json.Doc, res: i32) -> []Location {
+    mut locs: []Location = []
+    match doc.kind(res) {
+        .Object => {
+            if .Some(l) := parse_one_location(doc, res) { locs.push(l.clone()) }
+        },
+        .Array => {
+            for i in 0..doc.count(res) {
+                if .Some(l) := parse_one_location(doc, doc.at(res, i)) { locs.push(l.clone()) }
+            }
+        },
+        _ => {},
+    }
+    locs
+}
+
+fn parse_text_edit(doc: &json.Doc, node: i32) -> Option<buf.TextEdit> {
+    if doc.kind(node) != .Object { return .None }
+    range := doc.field(node, "range")
+    if doc.kind(range) != .Object { return .None }
+    start_n := doc.field(range, "start")
+    end_n := doc.field(range, "end")
+    new_text := doc.get_str(node, "newText").unwrap_or_default()
+    .Some(buf.TextEdit {
+        start_line: doc.get_i32(start_n, "line").unwrap_or(0),
+        start_col: doc.get_i32(start_n, "character").unwrap_or(0),
+        end_line: doc.get_i32(end_n, "line").unwrap_or(0),
+        end_col: doc.get_i32(end_n, "character").unwrap_or(0),
+        new_text: new_text,
+    })
+}
+
+fn parse_text_edits(doc: &json.Doc, res: i32) -> []buf.TextEdit {
+    mut edits: []buf.TextEdit = []
+    if doc.kind(res) != .Array { return edits }
+    for i in 0..doc.count(res) {
+        if .Some(te) := parse_text_edit(doc, doc.at(res, i)) {
+            edits.push(move te)
+        }
+    }
+    edits
+}
+
+fn parse_completions(doc: &json.Doc, res: i32) -> []CompletionItem {
+    mut items: []CompletionItem = []
+    arr := match doc.kind(res) {
+        .Array => res,
+        .Object => doc.field(res, "items"),
+        _ => { return items },
+    }
+    if doc.kind(arr) != .Array { return items }
+    limit := if doc.count(arr) > 200 { 200 } else { doc.count(arr) }
+    for i in 0..limit {
+        n := doc.at(arr, i)
+        if doc.kind(n) != .Object { continue }
+        label := doc.get_str(n, "label").unwrap_or_default()
+        if label.len == 0 { continue }
+        detail := doc.get_str(n, "detail").unwrap_or_default()
+        doc_node := doc.field(n, "documentation")
+        mut documentation := ""
+        match doc.kind(doc_node) {
+            .String => { documentation = doc.as_str(doc_node).unwrap_or_default() },
+            .Object => { documentation = doc.get_str(doc_node, "value").unwrap_or_default() },
+            _ => {},
+        }
+        ins := doc.get_str(n, "insertText").unwrap_or(label.clone())
+        kind := doc.get_i32(n, "kind").unwrap_or(1)
+        te_node := doc.field(n, "textEdit")
+        mut has_edit := false
+        mut edit := buf.TextEdit { start_line: 0, start_col: 0, end_line: 0, end_col: 0, new_text: "" }
+        if .Some(te) := parse_text_edit(doc, te_node) {
+            has_edit = true
+            edit = move te
+        }
+        items.push(CompletionItem {
+            label: label,
+            detail: detail,
+            documentation: documentation,
+            insert_text: ins,
+            kind: kind,
+            has_edit: has_edit,
+            edit: move edit,
+        })
+    }
+    items
+}
+
+fn collect_symbol_node(doc: &json.Doc, node: i32, prefix: &str, out: &mut []DocumentSymbol) {
+    if doc.kind(node) != .Object { return }
+    name := doc.get_str(node, "name").unwrap_or_default()
+    if name.len == 0 { return }
+    full_name := if prefix.len > 0 { f"{prefix}::{name}" } else { name.clone() }
+    kind := doc.get_i32(node, "kind").unwrap_or(1)
+
+    // DocumentSymbol has selectionRange/range; SymbolInformation has location.range
+    mut line := 0
+    mut col := 0
+    sel_r := doc.field(node, "selectionRange")
+    if doc.kind(sel_r) == .Object {
+        st := doc.field(sel_r, "start")
+        line = doc.get_i32(st, "line").unwrap_or(0)
+        col = doc.get_i32(st, "character").unwrap_or(0)
+    } else {
+        loc := doc.field(node, "location")
+        r := doc.field(loc, "range")
+        st := doc.field(r, "start")
+        line = doc.get_i32(st, "line").unwrap_or(0)
+        col = doc.get_i32(st, "character").unwrap_or(0)
+    }
+    out.push(DocumentSymbol { name: full_name.clone(), kind: kind, line: line, col: col })
+
+    children := doc.field(node, "children")
+    if doc.kind(children) == .Array {
+        for i in 0..doc.count(children) {
+            collect_symbol_node(doc, doc.at(children, i), full_name.as_str(), out)
+        }
+    }
+}
+
+fn parse_symbols(doc: &json.Doc, res: i32) -> []DocumentSymbol {
+    mut out: []DocumentSymbol = []
+    if doc.kind(res) != .Array { return out }
+    for i in 0..doc.count(res) {
+        collect_symbol_node(doc, doc.at(res, i), "", &mut out)
+    }
+    out
+}

@@ -1,0 +1,3211 @@
+capability filesystem, process, unsafe
+
+import .buffer as buf
+import .config as cfg
+import .git as git
+import .highlight as hl
+import .image as img
+import .layout as layout
+import .lsp as lsp
+import .term as term
+import .theme as theme
+import std.fs as fs
+import std.parse as parse
+import std.path as path
+import std.process as proc
+import std.text as text
+import std.time as time
+import sys
+
+@derive(Eq)
+pub enum KeymapMode {
+    Vim,
+    Helix,
+}
+
+@derive(Eq)
+pub enum EditorMode {
+    Normal,
+    Insert,
+    Visual,
+    VisualLine,
+    Select,
+    Command,
+    SearchForward,
+    SearchBackward,
+    SelectMatches,
+    SplitSelection,
+    Picker,
+    Tree,
+}
+
+@derive(Eq)
+pub enum PendingOp {
+    None,
+    Delete,
+    Change,
+    Yank,
+    Indent,
+    Dedent,
+    Goto,
+    Leader,
+    Match,
+    MatchInside,
+    MatchAround,
+    FindChar(bool, bool),
+    ReplaceChar,
+    BracketPrev,
+    BracketNext,
+    TextObj(bool),
+    OpTextObj(i32, bool),
+    OpFindChar(i32, bool, bool),
+    OpGoto(i32),
+    CommentLine,
+    ViewZ,
+}
+
+@derive(Eq)
+pub enum PickerKind {
+    Files,
+    Buffers,
+    Diagnostics,
+    Symbols,
+    References,
+    Themes,
+    Commands,
+    Grep,
+    Layouts,
+}
+
+pub struct PickerEntry {
+    label: string,
+    detail: string,
+    path: string,
+    line: i32,
+    col: i32,
+    buf_idx: i32,
+}
+
+pub struct PickerState {
+    kind: PickerKind,
+    title: string,
+    query: string,
+    items: []PickerEntry,
+    filtered: []i32,
+    selected: i32,
+}
+
+pub struct CompletionState {
+    active: bool,
+    items: []lsp.CompletionItem,
+    filtered: []i32,
+    selected: i32,
+    trigger_col: i32,
+    prefix: string,
+}
+
+pub struct HoverState {
+    active: bool,
+    text: string,
+    anchor_line: i32,
+    anchor_col: i32,
+}
+
+pub struct TreeNode {
+    name: string,
+    path: string,
+    depth: i32,
+    is_dir: bool,
+    expanded: bool,
+}
+
+pub struct TreeState {
+    open: bool,
+    width: i32,
+    nodes: []TreeNode,
+    expanded_dirs: Set<string>,
+    selected: i32,
+    scroll_y: i32,
+}
+
+pub struct PreviewState {
+    path: string,
+    lang: hl.Lang,
+    start_line: i32,
+    focus_line: i32,
+    lines: []string,
+}
+
+pub struct Editor {
+    keymap: KeymapMode,
+    mode: EditorMode,
+    pending: PendingOp,
+    count: i32,
+    buffers: []buf.Buffer,
+    active_buf: i32,
+    next_buf_id: i32,
+    cwd: string,
+    tab_width: i32,
+    show_line_numbers: bool,
+    relative_numbers: bool,
+    ligatures: cfg.LigatureMode,
+    cursor_mode: cfg.CursorMode,
+    keyboard_layout: layout.KeyboardLayout,
+    locale_info: layout.LocaleInfo,
+    image_protocol: img.ImageProtocol,
+    images: Map<string, img.ImageData>,
+    had_kitty_image: bool,
+    kitty_supported: bool,
+    kitty_uploaded_path: string,
+    kitty_img_id: i32,
+    indent_guides: bool,
+    auto_pairs: bool,
+    yank_text: string,
+    yank_multi: []string,
+    yank_linewise: bool,
+    theme_id: theme.ThemeId,
+    prev_theme_id: theme.ThemeId,
+    last_find: Option<(rune, bool, bool)>,
+    search_query: string,
+    search_forward: bool,
+    cmd_input: string,
+    cmd_cursor: i32,
+    status_msg: string,
+    status_is_err: bool,
+    status_time_ms: i64,
+    jump_list: []lsp.Location,
+    jump_idx: i32,
+    lsp_enabled: bool,
+    lsp_override: string,
+    lsp_client: lsp.LspClient,
+    diagnostics: Map<string, []lsp.Diagnostic>,
+    git_branch: string,
+    git_diffs: Map<string, []git.DiffKind>,
+    tree: TreeState,
+    preview: PreviewState,
+    show_welcome: bool,
+    completion: CompletionState,
+    hover: HoverState,
+    picker: Option<PickerState>,
+    should_quit: bool,
+    term_cols: i32,
+    term_rows: i32,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+pub fn fuzzy_score(pattern: &str, candidate: &str) -> Option<i32> {
+    if pattern.len == 0 { return .Some(0) }
+    if candidate.len == 0 { return .None }
+    mut pi := 0
+    mut ci := 0
+    mut score := 0
+    mut consecutive := 0
+    while pi < pattern.len && ci < candidate.len {
+        pb := ascii_lower_byte(pattern[pi])
+        cb := ascii_lower_byte(candidate[ci])
+        if pb == cb {
+            score += 10 + consecutive * 5
+            if ci == 0 || candidate[ci - 1] == b'/' || candidate[ci - 1] == b'_' || candidate[ci - 1] == b'.' || candidate[ci - 1] == b'-' {
+                score += 8
+            }
+            if pattern[pi] == candidate[ci] { score += 2 }
+            consecutive += 1
+            pi += 1
+        } else {
+            consecutive = 0
+        }
+        ci += 1
+    }
+    if pi < pattern.len { return .None }
+    .Some(score - candidate.len)
+}
+
+fn selection_exists(b: &buf.Buffer, line: i32, start: i32, end: i32) -> bool {
+    s := buf.Pos { line: line, col: start }
+    e := buf.Pos { line: line, col: end }
+    for sel in &b.selections {
+        (ss, se) := sel.ordered()
+        if ss == s && se == e { return true }
+    }
+    false
+}
+
+fn is_empty_pair(left: u8, right: u8) -> bool {
+    (left == b'(' && right == b')') ||
+        (left == b'[' && right == b']') ||
+        (left == b'{' && right == b'}') ||
+        (left == b'"' && right == b'"')
+}
+
+fn try_auto_pair(b: &mut buf.Buffer, ch: rune) -> bool {
+    if ch == `)` || ch == `]` || ch == `}` || ch == `"` {
+        target := u8(i32(ch))
+        mut all_match := b.selections.len > 0
+        for i in 0..b.selections.len {
+            s := b.selections[i]
+            if !s.is_collapsed() { all_match = false; break }
+            ls := b.line_at(s.head.line)
+            if s.head.col >= ls.len || ls[s.head.col] != target {
+                all_match = false
+                break
+            }
+        }
+        if all_match {
+            for i in 0..b.selections.len {
+                b.selections[i].anchor.col += 1
+                b.selections[i].head.col += 1
+            }
+            return true
+        }
+        if ch != `"` { return false }
+    }
+    mut close_str := ""
+    if ch == `(` { close_str = ")" }
+    else if ch == `[` { close_str = "]" }
+    else if ch == `{` { close_str = "}" }
+    else if ch == `"` {
+        if b.selections.len == 1 && b.selections[0].is_collapsed() {
+            p := b.selections[0].head
+            if p.col > 0 {
+                ls := b.line_at(p.line)
+                prev := ls[p.col - 1]
+                is_word := (prev >= b'a' && prev <= b'z') || (prev >= b'A' && prev <= b'Z') || (prev >= b'0' && prev <= b'9') || prev == b'_'
+                if is_word || prev == b'"' || prev == b'\\' {
+                    return false
+                }
+            }
+        }
+        close_str = "\""
+    } else {
+        return false
+    }
+    pair := f"{ch}{close_str}"
+    b.insert_str_all(pair.as_str())
+    for i in 0..b.selections.len {
+        if b.selections[i].head.col > 0 {
+            b.selections[i].head.col -= 1
+            b.selections[i].anchor.col = b.selections[i].head.col
+        }
+    }
+    true
+}
+
+fn trim_str(s: &str) -> string {
+    mut start := 0
+    while start < s.len && (s[start] == b' ' || s[start] == b'\t') { start += 1 }
+    mut end := s.len
+    while end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t') { end -= 1 }
+    (&s[start..end]).str()
+}
+
+fn skip_dir_name(name: &str) -> bool {
+    name == ".git" || name == "build" || name == "target" || name == "node_modules" ||
+        name == ".worktrees" || name == ".ugla-worktrees" || name == ".DS_Store"
+}
+
+fn sort_strings(xs: &mut []string) {
+    mut i := 1
+    while i < xs.len {
+        key := xs[i].clone()
+        mut j := i - 1
+        while j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j].clone()
+            j -= 1
+        }
+        xs[j + 1] = move key
+        i += 1
+    }
+}
+
+fn collect_tree_nodes(dir: &str, depth: i32, expanded_dirs: &Set<string>, out: &mut []TreeNode, limit: i32) {
+    if out.len >= limit || depth > 8 { return }
+    entries := match fs.list_dir(dir.str()) {
+        .Ok(list) => list,
+        .Err(_) => { return },
+    }
+    mut dirs: []string = []
+    mut files: []string = []
+    for name in &entries {
+        if skip_dir_name(name.as_str()) { continue }
+        full := path.join(dir.str(), name.clone())
+        if fs.is_dir(full.as_str()) {
+            dirs.push(name.clone())
+        } else {
+            files.push(name.clone())
+        }
+    }
+    sort_strings(&mut dirs)
+    sort_strings(&mut files)
+    for d in &dirs {
+        if out.len >= limit { break }
+        full := path.join(dir.str(), d.clone())
+        is_exp := expanded_dirs.contains(full.clone())
+        out.push(TreeNode {
+            name: d.clone(),
+            path: full.clone(),
+            depth: depth,
+            is_dir: true,
+            expanded: is_exp,
+        })
+        if is_exp {
+            collect_tree_nodes(full.as_str(), depth + 1, expanded_dirs, &mut out, limit)
+        }
+    }
+    for f in &files {
+        if out.len >= limit { break }
+        full := path.join(dir.str(), f.clone())
+        out.push(TreeNode {
+            name: f.clone(),
+            path: full,
+            depth: depth,
+            is_dir: false,
+            expanded: false,
+        })
+    }
+}
+
+fn collect_files_rec(root: &str, rel_prefix: &str, out: &mut []PickerEntry, limit: i32) {
+    if out.len >= limit { return }
+    entries := match fs.list_dir(root.str()) {
+        .Ok(list) => list,
+        .Err(_) => { return },
+    }
+    mut dirs: []string = []
+    for name in &entries {
+        if out.len >= limit { break }
+        if skip_dir_name(name.as_str()) { continue }
+        full := path.join(root.str(), name.clone())
+        rel := if rel_prefix.len > 0 { f"{rel_prefix}/{name}" } else { name.clone() }
+        if fs.is_dir(full.as_str()) {
+            dirs.push(name.clone())
+        } else {
+            out.push(PickerEntry {
+                label: rel,
+                detail: "",
+                path: full,
+                line: 0,
+                col: 0,
+                buf_idx: -1,
+            })
+        }
+    }
+    for d in &dirs {
+        if out.len >= limit { break }
+        full := path.join(root.str(), d.clone())
+        rel := if rel_prefix.len > 0 { f"{rel_prefix}/{d}" } else { d.clone() }
+        collect_files_rec(full.as_str(), rel.as_str(), &mut out, limit)
+    }
+}
+
+impl Editor {
+    pub fn new(keymap: KeymapMode, lsp_enabled: bool, lsp_override: string, files: &[]string) -> Editor {
+        cwd_res := fs.cwd()
+        cwd := if cwd_res.ok { cwd_res.value } else { "." }
+        locale := layout.detect_system_locale()
+        mut ed := Editor {
+            keymap: keymap,
+            mode: .Normal,
+            pending: .None,
+            count: 0,
+            buffers: [],
+            active_buf: 0,
+            next_buf_id: 1,
+            cwd: cwd,
+            tab_width: 4,
+            show_line_numbers: true,
+            relative_numbers: false,
+            ligatures: .Font,
+            cursor_mode: .Block,
+            keyboard_layout: .Auto,
+            locale_info: move locale,
+            image_protocol: .Auto,
+            images: Map<string, img.ImageData>::new(),
+            had_kitty_image: false,
+            kitty_supported: img.detect_kitty_graphics(),
+            kitty_uploaded_path: "",
+            kitty_img_id: 0,
+            indent_guides: true,
+            auto_pairs: true,
+            yank_text: "",
+            yank_multi: [],
+            yank_linewise: false,
+            theme_id: .CatppuccinMocha,
+            prev_theme_id: .CatppuccinMocha,
+            last_find: .None,
+            search_query: "",
+            search_forward: true,
+            cmd_input: "",
+            cmd_cursor: 0,
+            status_msg: "",
+            status_is_err: false,
+            status_time_ms: 0,
+            jump_list: [],
+            jump_idx: -1,
+            lsp_enabled: lsp_enabled,
+            lsp_override: lsp_override.clone(),
+            lsp_client: lsp.LspClient::new(),
+            diagnostics: Map<string, []lsp.Diagnostic>::new(),
+            git_branch: "",
+            git_diffs: Map<string, []git.DiffKind>::new(),
+            tree: TreeState {
+                open: false,
+                width: 28,
+                nodes: [],
+                expanded_dirs: Set<string>::new(),
+                selected: 0,
+                scroll_y: 0,
+            },
+            preview: PreviewState {
+                path: "",
+                lang: .Plain,
+                start_line: 0,
+                focus_line: 0,
+                lines: [],
+            },
+            show_welcome: false,
+            completion: CompletionState {
+                active: false,
+                items: [],
+                filtered: [],
+                selected: 0,
+                trigger_col: 0,
+                prefix: "",
+            },
+            hover: HoverState {
+                active: false,
+                text: "",
+                anchor_line: 0,
+                anchor_col: 0,
+            },
+            picker: .None,
+            should_quit: false,
+            term_cols: 80,
+            term_rows: 24,
+        }
+        ed.git_branch = git.detect_branch(ed.cwd.as_str())
+        if files.len == 0 {
+            ed.buffers.push(buf.Buffer::empty(1))
+            ed.next_buf_id = 2
+            ed.show_welcome = true
+        } else {
+            for f in files {
+                ed.open_file(f.as_str(), false)
+            }
+            if ed.buffers.len == 0 {
+                ed.buffers.push(buf.Buffer::empty(1))
+                ed.next_buf_id = 2
+                ed.show_welcome = true
+            }
+            ed.active_buf = 0
+            ed.refresh_git_diff_active()
+        }
+        ed.ensure_lsp_for_active()
+        ed
+    }
+
+    pub fn apply_config(&mut self, c: &cfg.Config) {
+        if c.keymap == "helix" || c.keymap == "hx" {
+            self.keymap = .Helix
+        } else if c.keymap == "vim" {
+            self.keymap = .Vim
+        }
+        if .Some(tid) := theme.find_theme(c.theme.as_str()) {
+            self.theme_id = tid
+            self.prev_theme_id = tid
+        }
+        if c.tab_width >= 1 && c.tab_width <= 16 {
+            self.tab_width = c.tab_width
+        }
+        self.show_line_numbers = c.line_numbers
+        self.relative_numbers = c.relative_numbers
+        self.ligatures = c.ligatures
+        self.cursor_mode = c.cursor
+        self.keyboard_layout = c.keyboard_layout
+        self.image_protocol = c.images
+        self.indent_guides = c.indent_guides
+        self.auto_pairs = c.auto_pairs
+        self.lsp_enabled = c.lsp
+    }
+
+    pub fn effective_layout(&self) -> layout.KeyboardLayout {
+        layout.resolve_layout(self.keyboard_layout, &self.locale_info)
+    }
+
+    pub fn is_active_image(&self) -> bool {
+        b := &self.buffers[self.active_buf]
+        if b.abs_path.len > 0 && self.images.get_ref(b.abs_path).is_some() { return true }
+        b.path.len > 0 && self.images.get_ref(b.path).is_some()
+    }
+
+    pub fn export_config(&self) -> cfg.Config {
+        cfg.Config {
+            keymap: if self.keymap == .Helix { "helix" } else { "vim" },
+            theme: theme.theme_name(self.theme_id),
+            tab_width: self.tab_width,
+            line_numbers: self.show_line_numbers,
+            relative_numbers: self.relative_numbers,
+            ligatures: self.ligatures,
+            cursor: self.cursor_mode,
+            keyboard_layout: self.keyboard_layout,
+            images: self.image_protocol,
+            indent_guides: self.indent_guides,
+            auto_pairs: self.auto_pairs,
+            lsp: self.lsp_enabled,
+        }
+    }
+
+    pub fn save_config(&mut self) {
+        c := self.export_config()
+        match cfg.save_user_config(&c) {
+            .Ok(p) => { self.set_status(f"Saved config to {p}", false) },
+            .Err(e) => { self.set_status(e, true) },
+        }
+    }
+
+    pub fn active_buffer(&self) -> &buf.Buffer from self.buffers {
+        &self.buffers[self.active_buf]
+    }
+
+    pub fn active_buffer_mut(&mut self) -> &mut buf.Buffer from self.buffers {
+        &mut self.buffers[self.active_buf]
+    }
+
+    pub fn viewport_height(&self) -> i32 {
+        h := self.term_rows - 3
+        if h < 1 { 1 } else { h }
+    }
+
+    pub fn gutter_width(&self) -> i32 {
+        if !self.show_line_numbers { return 2 }
+        n := self.buffers[self.active_buf].line_count()
+        mut digits := 1
+        mut v := n
+        while v >= 10 {
+            digits += 1
+            v /= 10
+        }
+        if digits < 3 { digits = 3 }
+        digits + 3 // sign + space + digits + separator
+    }
+
+    pub fn sidebar_width(&self) -> i32 {
+        if self.tree.open && self.term_cols >= 60 { self.tree.width } else { 0 }
+    }
+
+    pub fn code_cols(&self) -> i32 {
+        c := self.term_cols - self.sidebar_width() - self.gutter_width()
+        if c < 10 { 10 } else { c }
+    }
+
+    pub fn set_status(&mut self, msg: string, is_err: bool) {
+        self.status_msg = msg.clone()
+        self.status_is_err = is_err
+        self.status_time_ms = time.monotonic_ms()
+    }
+
+    pub fn dismiss_popups(&mut self) {
+        self.completion.active = false
+        self.hover.active = false
+    }
+
+    pub fn toggle_keymap(&mut self) {
+        self.pending = .None
+        self.count = 0
+        self.dismiss_popups()
+        match self.keymap {
+            .Vim => {
+                self.keymap = .Helix
+                if self.mode == .Visual || self.mode == .VisualLine {
+                    self.mode = .Select
+                }
+                self.set_status("Keymap: Helix", false)
+            },
+            .Helix => {
+                self.keymap = .Vim
+                if self.mode == .Select {
+                    self.mode = .Visual
+                }
+                self.buffers[self.active_buf].collapse_to_primary()
+                self.buffers[self.active_buf].clamp_selections(self.mode == .Insert)
+                self.set_status("Keymap: Vim", false)
+            },
+        }
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        vh := self.viewport_height()
+        cc := self.code_cols()
+        tw := self.tab_width
+        b := &mut self.buffers[self.active_buf]
+        cur := b.cursor()
+        scrolloff := if vh > 8 { 3 } else { 0 }
+
+        if cur.line < b.scroll_y + scrolloff {
+            b.scroll_y = cur.line - scrolloff
+        } else if cur.line >= b.scroll_y + vh - scrolloff {
+            b.scroll_y = cur.line - vh + 1 + scrolloff
+        }
+        if b.scroll_y < 0 { b.scroll_y = 0 }
+        max_sy := if b.line_count() > 1 { b.line_count() - 1 } else { 0 }
+        if b.scroll_y > max_sy { b.scroll_y = max_sy }
+
+        vis_x := buf.visual_col(b.line_at(cur.line), cur.col, tw)
+        hmargin := if cc > 10 { 4 } else { 0 }
+        if vis_x < b.scroll_x + hmargin {
+            b.scroll_x = vis_x - hmargin
+        } else if vis_x >= b.scroll_x + cc - hmargin {
+            b.scroll_x = vis_x - cc + 1 + hmargin
+        }
+        if b.scroll_x < 0 { b.scroll_x = 0 }
+    }
+
+    pub fn push_jump(&mut self, loc: lsp.Location) {
+        if loc.path.len == 0 { return }
+        if self.jump_idx >= 0 && self.jump_idx + 1 < self.jump_list.len {
+            mut trimmed: []lsp.Location = []
+            for i in 0..(self.jump_idx + 1) {
+                trimmed.push(self.jump_list[i].clone())
+            }
+            self.jump_list = move trimmed
+        }
+        self.jump_list.push(loc.clone())
+        if self.jump_list.len > 100 {
+            mut shifted: []lsp.Location = []
+            for i in 1..self.jump_list.len {
+                shifted.push(self.jump_list[i].clone())
+            }
+            self.jump_list = move shifted
+        }
+        self.jump_idx = self.jump_list.len - 1
+    }
+
+    fn current_location(&self) -> lsp.Location {
+        b := &self.buffers[self.active_buf]
+        c := b.cursor()
+        p := if b.abs_path.len > 0 { b.abs_path.clone() } else { b.path.clone() }
+        lsp.Location { path: p, line: c.line, col: c.col }
+    }
+
+    pub fn jump_back(&mut self) {
+        if self.jump_list.len == 0 {
+            self.set_status("Jump list empty", false)
+            return
+        }
+        if self.jump_idx < 0 {
+            self.jump_idx = self.jump_list.len - 1
+        } else if self.jump_idx > 0 {
+            self.jump_idx -= 1
+        }
+        loc := self.jump_list[self.jump_idx].clone()
+        self.goto_location(&loc, false)
+    }
+
+    pub fn jump_forward(&mut self) {
+        if self.jump_list.len == 0 || self.jump_idx + 1 >= self.jump_list.len {
+            self.set_status("At newest jump", false)
+            return
+        }
+        self.jump_idx += 1
+        loc := self.jump_list[self.jump_idx].clone()
+        self.goto_location(&loc, false)
+    }
+
+    pub fn goto_location(&mut self, loc: &lsp.Location, push_current: bool) {
+        if push_current {
+            cur_loc := self.current_location()
+            self.push_jump(cur_loc)
+        }
+        if loc.path.len > 0 {
+            cur_abs := self.buffers[self.active_buf].abs_path.as_str()
+            cur_p := self.buffers[self.active_buf].path.as_str()
+            if loc.path != cur_abs && loc.path != cur_p {
+                self.open_file(loc.path.as_str(), false)
+            }
+        }
+        use_utf8 := self.lsp_client.use_utf8
+        b := &mut self.buffers[self.active_buf]
+        max_l := if b.line_count() > 0 { b.line_count() - 1 } else { 0 }
+        clamped_l := if loc.line < 0 { 0 } else if loc.line > max_l { max_l } else { loc.line }
+        byte_c := if use_utf8 {
+            buf.snap_utf8_col(b.line_at(clamped_l), loc.col)
+        } else {
+            buf.byte_col_from_utf16(b.line_at(clamped_l), loc.col)
+        }
+        pos := b.clamp_pos(buf.Pos { line: clamped_l, col: byte_c }, self.mode == .Insert || self.keymap == .Helix)
+        b.set_primary_cursor(pos)
+        b.preferred_vis_col = buf.visual_col(b.line_at(pos.line), pos.col, self.tab_width)
+        self.ensure_cursor_visible()
+    }
+
+    pub fn open_file(&mut self, file_path: &str, push_current_jump: bool) {
+        if push_current_jump && self.buffers.len > 0 {
+            self.push_jump(self.current_location())
+        }
+        abs := buf.resolve_abs_path(file_path)
+        for i in 0..self.buffers.len {
+            if (abs.len > 0 && self.buffers[i].abs_path == abs) || self.buffers[i].path == file_path {
+                self.active_buf = i
+                self.mode = .Normal
+                self.pending = .None
+                self.ensure_lsp_for_active()
+                self.ensure_cursor_visible()
+                return
+            }
+        }
+        if img.is_image_path(file_path) && self.image_protocol != .Off {
+            img_key := if abs.len > 0 { abs.clone() } else { file_path.str() }
+            want_kitty := self.kitty_supported || self.image_protocol == .Kitty
+            match img.load_image(img_key.as_str(), 180, want_kitty) {
+                .Ok(idata) => {
+                    w_px := idata.width
+                    h_px := idata.height
+                    fmt_s := idata.format.clone()
+                    self.images.put(img_key.clone(), move idata)
+                    mut new_buf := buf.Buffer::from_text(self.next_buf_id, file_path.str(), f"[Image {fmt_s} {w_px}x{h_px}]".as_str())
+                    new_buf.abs_path = img_key
+                    new_buf.read_only = true
+                    new_buf.uri = ""
+                    self.next_buf_id += 1
+                    if self.buffers.len == 1 && !self.buffers[0].dirty && self.buffers[0].path == "[scratch]" && self.buffers[0].line_count() == 1 && self.buffers[0].line_at(0).len == 0 {
+                        self.buffers[0] = move new_buf
+                        self.active_buf = 0
+                    } else {
+                        self.buffers.push(move new_buf)
+                        self.active_buf = self.buffers.len - 1
+                    }
+                    self.mode = .Normal
+                    self.pending = .None
+                    self.show_welcome = false
+                    self.dismiss_popups()
+                    self.ensure_cursor_visible()
+                    name := self.buffers[self.active_buf].display_name()
+                    self.set_status(f"Image: {name} ({w_px}x{h_px} {fmt_s})", false)
+                    return
+                },
+                .Err(e) => {
+                    self.set_status(f"Image load error: {e}", true)
+                },
+            }
+        }
+        match buf.Buffer::open_file(self.next_buf_id, file_path) {
+            .Ok(new_buf) => {
+                self.next_buf_id += 1
+                // If only buffer is an unmodified empty scratch buffer, replace it
+                if self.buffers.len == 1 && !self.buffers[0].dirty && self.buffers[0].path == "[scratch]" && self.buffers[0].line_count() == 1 && self.buffers[0].line_at(0).len == 0 {
+                    self.buffers[0] = move new_buf
+                    self.active_buf = 0
+                } else {
+                    self.buffers.push(move new_buf)
+                    self.active_buf = self.buffers.len - 1
+                }
+                self.mode = .Normal
+                self.pending = .None
+                self.show_welcome = false
+                self.dismiss_popups()
+                self.refresh_git_diff_active()
+                self.ensure_lsp_for_active()
+                self.ensure_cursor_visible()
+                name := self.buffers[self.active_buf].display_name()
+                self.set_status(f"Opened {name}", false)
+            },
+            .Err(msg) => {
+                self.set_status(msg, true)
+            },
+        }
+    }
+
+    pub fn new_scratch(&mut self) {
+        b := buf.Buffer::empty(self.next_buf_id)
+        self.next_buf_id += 1
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.mode = .Normal
+        self.pending = .None
+        self.show_welcome = false
+        self.set_status("New buffer", false)
+    }
+
+    pub fn switch_buffer(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.buffers.len { return }
+        self.active_buf = idx
+        self.mode = .Normal
+        self.pending = .None
+        self.show_welcome = false
+        self.dismiss_popups()
+        self.refresh_git_diff_active()
+        self.ensure_lsp_for_active()
+        self.ensure_cursor_visible()
+    }
+
+    pub fn next_buffer(&mut self) {
+        if self.buffers.len <= 1 { return }
+        self.switch_buffer((self.active_buf + 1) % self.buffers.len)
+    }
+
+    pub fn prev_buffer(&mut self) {
+        if self.buffers.len <= 1 { return }
+        self.switch_buffer((self.active_buf + self.buffers.len - 1) % self.buffers.len)
+    }
+
+    pub fn close_buffer(&mut self, force: bool) {
+        if self.buffers[self.active_buf].dirty && !force {
+            self.set_status("Unsaved changes (use :bd! or :q!)", true)
+            return
+        }
+        uri := self.buffers[self.active_buf].uri.clone()
+        if uri.len > 0 {
+            self.lsp_client.did_close(uri.as_str())
+        }
+        if self.buffers.len == 1 {
+            self.should_quit = true
+            return
+        }
+        _ := self.buffers.remove(self.active_buf)
+        if self.active_buf >= self.buffers.len {
+            self.active_buf = self.buffers.len - 1
+        }
+        self.mode = .Normal
+        self.pending = .None
+        self.dismiss_popups()
+        self.ensure_cursor_visible()
+    }
+
+    pub fn save_active(&mut self, override_path: &str) -> bool {
+        res := self.buffers[self.active_buf].save(override_path)
+        match res {
+            .Ok => {
+                self.sync_active_to_lsp(true)
+                uri := self.buffers[self.active_buf].uri.clone()
+                if uri.len > 0 {
+                    self.lsp_client.did_save(uri.as_str())
+                }
+                name := self.buffers[self.active_buf].display_name()
+                lines := self.buffers[self.active_buf].line_count()
+                self.refresh_git_diff_active()
+                self.set_status(f"\"{name}\" {lines}L written", false)
+                true
+            },
+            .Err(msg) => {
+                self.set_status(msg, true)
+                false
+            },
+        }
+    }
+
+    pub fn open_help_buffer(&mut self) {
+        for i in 0..self.buffers.len {
+            if self.buffers[i].path == "[Help]" {
+                self.switch_buffer(i)
+                return
+            }
+        }
+        help_text := """# ded — Terminal-First Code Editor (Dunder 2.6.0)
+
+## Global Shortcuts
+  Ctrl+p / F1        Command Palette (run any action fast)
+  Ctrl+b             Toggle File Explorer sidebar
+  Ctrl+s             Save current buffer
+  Ctrl+o / Ctrl+i    Jump list backward / forward
+  Ctrl+Space         Trigger LSP completion (Insert mode)
+
+## Leader Commands (Space ...)
+  Space e            Toggle File Explorer sidebar
+  Space f            Fuzzy file picker (with live split preview)
+  Space g            Live workspace grep (with live split preview)
+  Space b            Open buffer picker
+  Space P / Space ?  Command Palette
+  Space d            Diagnostics picker
+  Space s            LSP document symbols picker
+  Space T            Theme picker (live preview across 10 themes!)
+  Space c / gcc      Toggle line comment(s) (language-aware)
+  Space y / Space p  Copy to / paste from system clipboard
+  Space k            LSP hover info
+  Space =            Format document (LSP)
+  Space /            Search forward
+  Space w            Save buffer
+
+## Multi-Cursor (Helix & Vim)
+  Ctrl+n             Select word / add next occurrence
+  C / Alt+C          Add cursor below / above (also Alt+Down / Alt+Up)
+  s / S / Alt+s      Select matches / split by delimiter / split on lines
+  ( / )              Cycle primary cursor backward / forward
+  , / Alt+,          Keep primary cursor / remove primary cursor
+  & / _              Align selections vertically / trim whitespace
+
+## Swedish Keyboard (Helix & Vim)
+  ö / Ö              Collapse selection(s) (;) / flip anchor & head (Alt+;)
+  å / ä              Prev / next prefix ([ / ], e.g. åd / äd / åb / äb)
+  macOS Option       ∂ (Alt+d), ç (Alt+c), Ç (Alt+C), ß (Alt+s), … (Alt+;), ≤ (Alt+,)
+
+## Vim Keymap Highlights
+  h/j/k/l, w/W/b/B/e/E, 0/^/$, gg/G, % (bracket), f/F/t/T + ;/,
+  d/c/y/>/< + motion or doubled (dd/cc/yy/>>/<<) or text obj (iw/aw/i"/a"/i(/a{/i[)
+  v (Visual), V (Visual-Line), u (Undo), Ctrl+r (Redo), / ? n N *, K (Hover)
+  gd (Goto Def), gr (References), [d / ]d (Prev/Next Diag), zz/zt/zb, :cmd
+
+## Helix Keymap Highlights (Selection-First & Multi-Cursor)
+  h/j/k/l, w/W/b/B/e/E select-as-you-move; v toggles Select (extend) mode
+  x / X              Select line / extend to full lines
+  ; / Alt+;          Collapse selection / flip anchor & head
+  d / Alt+d          Delete (+yank) / delete without yank
+  c / Alt+c          Change (+yank) / change without yank
+  y / p / P / R      Yank / paste after / paste before / replace with yank
+  g (goto): gg ge gh gl gs gd gr gn gp
+  m (match): mm mi<obj> ma<obj>   |   u / U (Undo / Redo)   |   [d / ]d
+
+## Ex Commands
+  :w [path]  :q  :q!  :wq  :x  :e <path>  :new  :bn  :bp  :bd
+  :tree  :grep [q]  :palette  :comment  :clip  :config save
+  :keymap vim|helix   :theme [name]   :fmt   :lsp [restart|stop|info]
+  :diag   :sym   :set ligatures=font|unicode|off|cursor=block|auto|bar|underline|[no]indentguides|[no]autopairs
+  :set [no]number|[no]relativenumber|tabwidth=N   :help
+"""
+        mut b := buf.Buffer::from_text(self.next_buf_id, "[Help]", help_text.as_str())
+        b.read_only = true
+        self.next_buf_id += 1
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.mode = .Normal
+        self.pending = .None
+        self.set_status("Help buffer opened (:bd to close)", false)
+    }
+
+    // --- Search ---
+    pub fn run_search(&mut self, query: &str, forward: bool, move_cursor: bool) {
+        self.search_query = query.str()
+        self.search_forward = forward
+        if self.search_query.len == 0 || !move_cursor { return }
+        self.search_next(forward)
+    }
+
+    pub fn search_next(&mut self, forward: bool) {
+        if self.search_query.len == 0 {
+            self.set_status("No search pattern", false)
+            return
+        }
+        b := &mut self.buffers[self.active_buf]
+        matches := b.find_search_matches(self.search_query.as_str())
+        if matches.len == 0 {
+            self.set_status(f"Pattern not found: {self.search_query}", true)
+            return
+        }
+        cur := b.cursor()
+        mut chosen := 0
+        if forward {
+            chosen = 0
+            for i in 0..matches.len {
+                m := matches[i]
+                if m.line > cur.line || (m.line == cur.line && m.start > cur.col) {
+                    chosen = i
+                    break
+                }
+            }
+        } else {
+            chosen = matches.len - 1
+            mut i := matches.len - 1
+            while i >= 0 {
+                m := matches[i]
+                if m.line < cur.line || (m.line == cur.line && m.start < cur.col) {
+                    chosen = i
+                    break
+                }
+                i -= 1
+            }
+        }
+        m := matches[chosen]
+        if self.keymap == .Helix {
+            b.selections = [buf.Selection {
+                anchor: buf.Pos { line: m.line, col: m.start },
+                head: buf.Pos { line: m.line, col: m.end },
+            }]
+            b.primary = 0
+        } else {
+            b.set_primary_cursor(buf.Pos { line: m.line, col: m.start })
+        }
+        self.ensure_cursor_visible()
+        self.set_status(f"Match {chosen + 1}/{matches.len}: {self.search_query}", false)
+    }
+
+    // --- LSP integration ---
+    pub fn ensure_lsp_for_active(&mut self) {
+        if !self.lsp_enabled || self.is_active_image() { return }
+        b := &self.buffers[self.active_buf]
+        if b.uri.len == 0 || b.read_only { return }
+        b_lang := b.lang
+        b_abs := b.abs_path.clone()
+        if self.lsp_client.is_running() && self.lsp_client.active_lang != b_lang {
+            if .Some((next_prog, _)) := lsp.server_command_for_lang(b_lang, self.lsp_override.as_str()) {
+                if next_prog != self.lsp_client.server_name {
+                    self.lsp_client.stop()
+                }
+            }
+        }
+        if !self.lsp_client.is_running() {
+            match lsp.server_command_for_lang(b_lang, self.lsp_override.as_str()) {
+                .Some((prog, args)) => {
+                    root_dir := self.detect_project_root(b_abs.as_str())
+                    match self.lsp_client.start(prog.clone(), move args, root_dir) {
+                        .Ok => {
+                            self.lsp_client.active_lang = b_lang
+                            self.set_status(f"Starting LSP ({prog})...", false)
+                        },
+                        .Err(err) => {
+                            self.set_status(f"LSP unavailable ({prog}): {err}", false)
+                        },
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            self.lsp_client.active_lang = b_lang
+        }
+        if self.lsp_client.is_running() && self.lsp_client.initialized {
+            self.sync_active_to_lsp(true)
+        }
+    }
+
+    fn detect_project_root(&self, file_abs: &str) -> string {
+        if file_abs.len == 0 { return self.cwd.clone() }
+        mut dir := path.dirname(file_abs.str())
+        for _ in 0..16 {
+            if dir.len == 0 { break }
+            if fs.exists(f"{dir}/dunder.toml") || fs.exists(f"{dir}/Cargo.toml") ||
+                fs.exists(f"{dir}/package.json") || fs.exists(f"{dir}/go.mod") ||
+                fs.exists(f"{dir}/pyproject.toml") || fs.exists(f"{dir}/.git") {
+                return dir
+            }
+            parent := path.dirname(dir.clone())
+            if parent == dir { break }
+            dir = parent
+        }
+        self.cwd.clone()
+    }
+
+    pub fn sync_active_to_lsp(&mut self, force: bool) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized { return }
+        b := &mut self.buffers[self.active_buf]
+        if b.uri.len == 0 || b.read_only { return }
+        uri := b.uri.clone()
+        if !self.lsp_client.opened_uris.contains(uri.clone()) {
+            lang_id := hl.lsp_language_id(b.lang)
+            body := b.full_text()
+            self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), b.version, body.as_str())
+            b.lsp_synced_version = b.version
+            return
+        }
+        if b.lsp_synced_version != b.version {
+            now := time.monotonic_ms()
+            if force || (now - b.last_edit_ms >= 150) {
+                body := b.full_text()
+                self.lsp_client.did_change(uri.as_str(), b.version, body.as_str())
+                b.lsp_synced_version = b.version
+            }
+        }
+    }
+
+    pub fn tick_lsp(&mut self) -> bool {
+        if !self.lsp_client.is_running() { return false }
+        self.sync_active_to_lsp(false)
+        events := self.lsp_client.poll_events()
+        if events.len == 0 { return false }
+        for ev in move events {
+            match move ev {
+                .Initialized(_) => {
+                    for i in 0..self.buffers.len {
+                        b := &mut self.buffers[i]
+                        if b.uri.len > 0 && !b.read_only {
+                            lang_id := hl.lsp_language_id(b.lang)
+                            body := b.full_text()
+                            self.lsp_client.did_open(b.uri.as_str(), lang_id.as_str(), b.version, body.as_str())
+                            b.lsp_synced_version = b.version
+                        }
+                    }
+                    srv := self.lsp_client.server_name.clone()
+                    self.set_status(f"LSP ready: {srv}", false)
+                },
+                .Diagnostics(fpath, diags) => {
+                    norm := buf.resolve_abs_path(fpath.as_str())
+                    key := if norm.len > 0 { norm } else { fpath }
+                    self.diagnostics.put(move key, move diags)
+                },
+                .Hover(txt) => {
+                    cur := self.buffers[self.active_buf].cursor()
+                    self.hover = HoverState {
+                        active: true,
+                        text: txt,
+                        anchor_line: cur.line,
+                        anchor_col: cur.col,
+                    }
+                },
+                .Definition(locs) => {
+                    if locs.len == 0 {
+                        self.set_status("No definition found", false)
+                    } else if locs.len == 1 {
+                        l := locs[0].clone()
+                        self.goto_location(&l, true)
+                    } else {
+                        self.open_locations_picker("Definitions", &locs)
+                    }
+                },
+                .References(locs) => {
+                    if locs.len == 0 {
+                        self.set_status("No references found", false)
+                    } else {
+                        self.open_locations_picker("References", &locs)
+                    }
+                },
+                .Completion(items) => {
+                    if items.len == 0 {
+                        self.completion.active = false
+                    } else if self.mode == .Insert {
+                        self.open_completion_popup(move items)
+                    }
+                },
+                .Symbols(syms) => {
+                    if syms.len == 0 {
+                        self.set_status("No symbols found", false)
+                    } else {
+                        self.open_symbols_picker_with(&syms)
+                    }
+                },
+                .Formatting(edits) => {
+                    if edits.len == 0 {
+                        self.set_status("Already formatted", false)
+                    } else {
+                        mut conv_edits := edits.clone()
+                        if !self.lsp_client.use_utf8 {
+                            b := &self.buffers[self.active_buf]
+                            for ei in 0..conv_edits.len {
+                                sl := if conv_edits[ei].start_line < 0 { 0 } else if conv_edits[ei].start_line >= b.line_count() { b.line_count() - 1 } else { conv_edits[ei].start_line }
+                                el := if conv_edits[ei].end_line < 0 { 0 } else if conv_edits[ei].end_line >= b.line_count() { b.line_count() - 1 } else { conv_edits[ei].end_line }
+                                conv_edits[ei].start_col = buf.byte_col_from_utf16(b.line_at(sl), conv_edits[ei].start_col)
+                                conv_edits[ei].end_col = buf.byte_col_from_utf16(b.line_at(el), conv_edits[ei].end_col)
+                            }
+                        }
+                        self.buffers[self.active_buf].apply_text_edits(&conv_edits)
+                        self.sync_active_to_lsp(true)
+                        self.ensure_cursor_visible()
+                        self.set_status(f"Formatted ({conv_edits.len} edits)", false)
+                    }
+                },
+                .Status(msg) => {
+                    self.set_status(msg, false)
+                },
+                .Exited(msg) => {
+                    self.set_status(msg, true)
+                },
+            }
+        }
+        true
+    }
+
+    pub fn active_diagnostics_count(&self) -> (i32, i32) {
+        key := self.buffers[self.active_buf].abs_path.clone()
+        if key.len == 0 { return (0, 0) }
+        match self.diagnostics.get_ref(key) {
+            .None => (0, 0),
+            .Some(list) => {
+                mut errs := 0
+                mut warns := 0
+                for d in list {
+                    if d.severity == .Error { errs += 1 }
+                    else if d.severity == .Warning { warns += 1 }
+                }
+                (errs, warns)
+            },
+        }
+    }
+
+    pub fn line_diagnostics(&self, line: i32) -> []lsp.Diagnostic {
+        mut out: []lsp.Diagnostic = []
+        key := self.buffers[self.active_buf].abs_path.clone()
+        if key.len == 0 { return out }
+        match self.diagnostics.get_ref(key) {
+            .None => out,
+            .Some(list) => {
+                for d in list {
+                    if line >= d.start_line && line <= d.end_line {
+                        out.push(lsp.Diagnostic {
+                            start_line: d.start_line,
+                            start_col: d.start_col,
+                            end_line: d.end_line,
+                            end_col: d.end_col,
+                            severity: d.severity,
+                            message: d.message.clone(),
+                            code: d.code.clone(),
+                        })
+                    }
+                }
+                out
+            },
+        }
+    }
+
+    fn lsp_cursor_pos(&mut self) -> (string, i32, i32) {
+        self.sync_active_to_lsp(true)
+        b := &self.buffers[self.active_buf]
+        c := b.cursor()
+        lsp_col := self.lsp_client.char_col_to_lsp(b.line_at(c.line), c.col)
+        (b.uri.clone(), c.line, lsp_col)
+    }
+
+    pub fn request_hover(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            self.set_status("LSP not running", false)
+            return
+        }
+        (uri, line, col) := self.lsp_cursor_pos()
+        self.lsp_client.hover(uri.as_str(), line, col)
+    }
+
+    pub fn request_definition(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            self.set_status("LSP not running", false)
+            return
+        }
+        (uri, line, col) := self.lsp_cursor_pos()
+        self.lsp_client.definition(uri.as_str(), line, col)
+    }
+
+    pub fn request_references(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            self.set_status("LSP not running", false)
+            return
+        }
+        (uri, line, col) := self.lsp_cursor_pos()
+        self.lsp_client.references(uri.as_str(), line, col)
+    }
+
+    pub fn request_completion(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            return
+        }
+        (uri, line, col) := self.lsp_cursor_pos()
+        self.lsp_client.completion(uri.as_str(), line, col)
+    }
+
+    pub fn request_symbols(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            self.set_status("LSP not running", false)
+            return
+        }
+        self.sync_active_to_lsp(true)
+        uri := self.buffers[self.active_buf].uri.clone()
+        self.lsp_client.document_symbols(uri.as_str())
+    }
+
+    pub fn request_formatting(&mut self) {
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+            self.set_status("LSP not running", false)
+            return
+        }
+        self.sync_active_to_lsp(true)
+        uri := self.buffers[self.active_buf].uri.clone()
+        self.lsp_client.formatting(uri.as_str(), self.tab_width)
+    }
+
+    pub fn jump_diagnostic(&mut self, forward: bool) {
+        key := self.buffers[self.active_buf].abs_path.clone()
+        if key.len == 0 {
+            self.set_status("No diagnostics", false)
+            return
+        }
+        mut target_line := -1
+        mut target_col := 0
+        mut target_msg := ""
+        cur := self.buffers[self.active_buf].cursor()
+        match self.diagnostics.get_ref(key) {
+            .None => {
+                self.set_status("No diagnostics", false)
+                return
+            },
+            .Some(list) => {
+                if list.len == 0 {
+                    self.set_status("No diagnostics", false)
+                    return
+                }
+                if forward {
+                    mut best_idx := -1
+                    mut first_idx := 0
+                    for i in 0..list.len {
+                        d := &list[i]
+                        if d.start_line < list[first_idx].start_line || (d.start_line == list[first_idx].start_line && d.start_col < list[first_idx].start_col) {
+                            first_idx = i
+                        }
+                        after := d.start_line > cur.line || (d.start_line == cur.line && d.start_col > cur.col)
+                        if after {
+                            if best_idx < 0 || d.start_line < list[best_idx].start_line || (d.start_line == list[best_idx].start_line && d.start_col < list[best_idx].start_col) {
+                                best_idx = i
+                            }
+                        }
+                    }
+                    chosen := if best_idx >= 0 { best_idx } else { first_idx }
+                    target_line = list[chosen].start_line
+                    target_col = list[chosen].start_col
+                    target_msg = list[chosen].message.clone()
+                } else {
+                    mut best_idx := -1
+                    mut last_idx := 0
+                    for i in 0..list.len {
+                        d := &list[i]
+                        if d.start_line > list[last_idx].start_line || (d.start_line == list[last_idx].start_line && d.start_col > list[last_idx].start_col) {
+                            last_idx = i
+                        }
+                        before := d.start_line < cur.line || (d.start_line == cur.line && d.start_col < cur.col)
+                        if before {
+                            if best_idx < 0 || d.start_line > list[best_idx].start_line || (d.start_line == list[best_idx].start_line && d.start_col > list[best_idx].start_col) {
+                                best_idx = i
+                            }
+                        }
+                    }
+                    chosen := if best_idx >= 0 { best_idx } else { last_idx }
+                    target_line = list[chosen].start_line
+                    target_col = list[chosen].start_col
+                    target_msg = list[chosen].message.clone()
+                }
+            },
+        }
+        if target_line >= 0 {
+            b := &mut self.buffers[self.active_buf]
+            byte_c := self.lsp_client.lsp_col_to_byte(b.line_at(target_line), target_col)
+            pos := b.clamp_pos(buf.Pos { line: target_line, col: byte_c }, true)
+            b.set_primary_cursor(pos)
+            self.ensure_cursor_visible()
+            self.set_status(target_msg, false)
+        }
+    }
+
+    // --- Completion Popup ---
+    fn word_prefix_at_cursor(&self) -> (i32, string) {
+        b := &self.buffers[self.active_buf]
+        c := b.cursor()
+        line := b.line_at(c.line)
+        mut s := c.col
+        while s > 0 {
+            ch := line[s - 1]
+            is_w := (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || (ch >= b'0' && ch <= b'9') || ch == b'_'
+            if !is_w { break }
+            s -= 1
+        }
+        (s, (&line[s..c.col]).str())
+    }
+
+    fn open_completion_popup(&mut self, move items: []lsp.CompletionItem) {
+        (trig_col, prefix) := self.word_prefix_at_cursor()
+        self.completion.active = true
+        self.completion.items = move items
+        self.completion.trigger_col = trig_col
+        self.completion.prefix = prefix
+        self.completion.selected = 0
+        self.filter_completion()
+    }
+
+    pub fn filter_completion(&mut self) {
+        if !self.completion.active { return }
+        (_, prefix) := self.word_prefix_at_cursor()
+        self.completion.prefix = prefix.clone()
+        self.completion.filtered.clear()
+        mut scores: []i32 = []
+        for i in 0..self.completion.items.len {
+            lbl := self.completion.items[i].label.as_str()
+            if prefix.len == 0 {
+                self.completion.filtered.push(i)
+                scores.push(0)
+            } else if .Some(base_s) := fuzzy_score(prefix.as_str(), lbl) {
+                mut bonus := 0
+                if text.starts_with(lbl, prefix.as_str()) {
+                    bonus = 50
+                } else if lbl.len >= prefix.len && text.contains_ignore_ascii_case(&lbl[0..prefix.len], prefix.as_str()) {
+                    bonus = 20
+                }
+                self.completion.filtered.push(i)
+                scores.push(base_s + bonus)
+            }
+        }
+        // Insertion sort by descending relevance score
+        for i in 1..self.completion.filtered.len {
+            idx_val := self.completion.filtered[i]
+            sc_val := scores[i]
+            mut j := i - 1
+            while j >= 0 && scores[j] < sc_val {
+                self.completion.filtered[j + 1] = self.completion.filtered[j]
+                scores[j + 1] = scores[j]
+                j -= 1
+            }
+            self.completion.filtered[j + 1] = idx_val
+            scores[j + 1] = sc_val
+        }
+        if self.completion.filtered.len == 0 {
+            self.completion.active = false
+            return
+        }
+        if self.completion.selected >= self.completion.filtered.len {
+            self.completion.selected = 0
+        }
+    }
+
+    pub fn accept_completion(&mut self) {
+        if !self.completion.active || self.completion.filtered.len == 0 { return }
+        item_idx := self.completion.filtered[self.completion.selected]
+        has_ed := self.completion.items[item_idx].has_edit
+        ed_sl := self.completion.items[item_idx].edit.start_line
+        ed_sc := self.completion.items[item_idx].edit.start_col
+        ed_el := self.completion.items[item_idx].edit.end_line
+        ed_ec := self.completion.items[item_idx].edit.end_col
+        ed_txt := self.completion.items[item_idx].edit.new_text.clone()
+        ins_txt := self.completion.items[item_idx].insert_text.clone()
+        use_utf8 := self.lsp_client.use_utf8
+        trig := self.completion.trigger_col
+
+        b := &mut self.buffers[self.active_buf]
+        cur := b.cursor()
+        b.snapshot_undo()
+        if has_ed {
+            max_l := if b.line_count() > 0 { b.line_count() - 1 } else { 0 }
+            sl := if ed_sl < 0 { 0 } else if ed_sl > max_l { max_l } else { ed_sl }
+            el := if ed_el < 0 { 0 } else if ed_el > max_l { max_l } else { ed_el }
+            mut sc := if use_utf8 { buf.snap_utf8_col(b.line_at(sl), ed_sc) } else { buf.byte_col_from_utf16(b.line_at(sl), ed_sc) }
+            mut ec := if use_utf8 { buf.snap_utf8_col(b.line_at(el), ed_ec) } else { buf.byte_col_from_utf16(b.line_at(el), ed_ec) }
+            if el == cur.line && cur.col > ec {
+                ec = cur.col
+            }
+            if sl == el && ec < sc { ec = sc }
+            start_p := b.clamp_pos(buf.Pos { line: sl, col: sc }, true)
+            end_p := b.clamp_pos(buf.Pos { line: el, col: ec }, true)
+            new_p := b.replace_range(start_p, end_p, ed_txt.as_str())
+            b.set_primary_cursor(new_p)
+        } else {
+            start_p := buf.Pos { line: cur.line, col: if trig <= cur.col { trig } else { cur.col } }
+            new_p := b.replace_range(start_p, cur, ins_txt.as_str())
+            b.set_primary_cursor(new_p)
+        }
+        self.completion.active = false
+        self.ensure_cursor_visible()
+        self.sync_active_to_lsp(true)
+    }
+
+    // --- Fuzzy Pickers ---
+    fn start_picker(&mut self, kind: PickerKind, title: string, move items: []PickerEntry) {
+        self.dismiss_popups()
+        self.pending = .None
+        mut ps := PickerState {
+            kind: kind,
+            title: title.clone(),
+            query: "",
+            items: move items,
+            filtered: [],
+            selected: 0,
+        }
+        self.picker = .Some(move ps)
+        self.update_picker_filter()
+        self.mode = .Picker
+    }
+
+    pub fn update_picker_filter(&mut self) {
+        mut is_grep := false
+        mut grep_query := ""
+        match &self.picker {
+            .Some(p) => {
+                if p.kind == .Grep {
+                    is_grep = true
+                    grep_query = p.query.clone()
+                }
+            },
+            .None => {},
+        }
+        if is_grep {
+            self.run_workspace_grep(grep_query.as_str())
+            self.update_picker_preview()
+            return
+        }
+        match &mut self.picker {
+            .None => {},
+            .Some(p) => {
+                p.filtered.clear()
+                mut scores: []i32 = []
+                for i in 0..p.items.len {
+                    match fuzzy_score(p.query.as_str(), p.items[i].label.as_str()) {
+                        .Some(sc) => {
+                            p.filtered.push(i)
+                            scores.push(sc)
+                        },
+                        .None => {},
+                    }
+                }
+                if p.query.len > 0 {
+                    mut i := 1
+                    while i < p.filtered.len {
+                        idx_val := p.filtered[i]
+                        sc_val := scores[i]
+                        mut j := i - 1
+                        while j >= 0 && scores[j] < sc_val {
+                            p.filtered[j + 1] = p.filtered[j]
+                            scores[j + 1] = scores[j]
+                            j -= 1
+                        }
+                        p.filtered[j + 1] = idx_val
+                        scores[j + 1] = sc_val
+                        i += 1
+                    }
+                }
+                if p.selected >= p.filtered.len {
+                    p.selected = if p.filtered.len > 0 { p.filtered.len - 1 } else { 0 }
+                }
+                if p.selected < 0 { p.selected = 0 }
+            },
+        }
+        self.apply_picker_live_preview()
+        self.update_picker_preview()
+    }
+
+    fn apply_picker_live_preview(&mut self) {
+        mut preview_id: Option<theme.ThemeId> = .None
+        match &self.picker {
+            .Some(p) => {
+                if p.kind == .Themes && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                    idx := p.items[p.filtered[p.selected]].buf_idx
+                    preview_id = .Some(theme.theme_from_index(idx))
+                }
+            },
+            .None => {},
+        }
+        if .Some(tid) := preview_id {
+            self.theme_id = tid
+        }
+    }
+
+    pub fn update_picker_preview(&mut self) {
+        mut target_path := ""
+        mut target_line := 0
+        mut want_preview := false
+        match &self.picker {
+            .Some(p) => {
+                if p.kind != .Themes && p.kind != .Commands && p.kind != .Layouts && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                    it := &p.items[p.filtered[p.selected]]
+                    if it.path.len > 0 && it.path[0] != b'[' {
+                        target_path = it.path.clone()
+                        target_line = it.line
+                        want_preview = true
+                    }
+                }
+            },
+            .None => {},
+        }
+        if !want_preview {
+            self.preview.path = ""
+            self.preview.lines.clear()
+            return
+        }
+
+        // Check if already loaded at same target
+        abs := buf.resolve_abs_path(target_path.as_str())
+        mut start_l := target_line - 12
+        if start_l < 0 { start_l = 0 }
+        max_lines := 40
+
+        // Check open buffers first
+        for i in 0..self.buffers.len {
+            b := &self.buffers[i]
+            if (abs.len > 0 && b.abs_path == abs) || b.path == target_path {
+                mut slice_lines: []string = []
+                mut r := start_l
+                while r < b.line_count() && slice_lines.len < max_lines {
+                    slice_lines.push(b.lines[r].clone())
+                    r += 1
+                }
+                self.preview = PreviewState {
+                    path: target_path,
+                    lang: b.lang,
+                    start_line: start_l,
+                    focus_line: target_line,
+                    lines: move slice_lines,
+                }
+                return
+            }
+        }
+
+        // Read from disk (cap 256 KB)
+        if !fs.exists(target_path.as_str()) || fs.is_dir(target_path.as_str()) {
+            self.preview.lines.clear()
+            return
+        }
+        match sys.read_limit(target_path.clone(), 262144) {
+            .Ok(content) => {
+                lang := hl.detect_lang(target_path.as_str())
+                mut all: []string = []
+                mut s := 0
+                mut idx := 0
+                mut cur_line := 0
+                while idx <= content.len && all.len < max_lines {
+                    if idx == content.len || content[idx] == b'\n' {
+                        mut end := idx
+                        if end > s && content[end - 1] == b'\r' { end -= 1 }
+                        if cur_line >= start_l {
+                            all.push(content[s..end])
+                        }
+                        cur_line += 1
+                        s = idx + 1
+                    }
+                    idx += 1
+                }
+                self.preview = PreviewState {
+                    path: target_path,
+                    lang: lang,
+                    start_line: start_l,
+                    focus_line: target_line,
+                    lines: move all,
+                }
+            },
+            .Err(_) => {
+                self.preview.lines.clear()
+            },
+        }
+    }
+
+    pub fn open_command_palette(&mut self) {
+        mut items: []PickerEntry = [
+            PickerEntry { label: "Theme: Switch Color Theme", detail: "Space T", path: "", line: 0, col: 0, buf_idx: 0 },
+            PickerEntry { label: "Keymap: Toggle Vim <-> Helix", detail: ":keymap vim|helix", path: "", line: 0, col: 0, buf_idx: 1 },
+            PickerEntry { label: "Explorer: Toggle File Sidebar", detail: "Space e / Ctrl+b", path: "", line: 0, col: 0, buf_idx: 2 },
+            PickerEntry { label: "Files: Find File in Workspace", detail: "Space f", path: "", line: 0, col: 0, buf_idx: 3 },
+            PickerEntry { label: "Grep: Search Text in Workspace", detail: "Space g", path: "", line: 0, col: 0, buf_idx: 4 },
+            PickerEntry { label: "Buffers: Switch Open Buffer", detail: "Space b", path: "", line: 0, col: 0, buf_idx: 5 },
+            PickerEntry { label: "LSP: Document Symbols", detail: "Space s", path: "", line: 0, col: 0, buf_idx: 6 },
+            PickerEntry { label: "LSP: Workspace Diagnostics", detail: "Space d", path: "", line: 0, col: 0, buf_idx: 7 },
+            PickerEntry { label: "LSP: Format Document", detail: "Space =", path: "", line: 0, col: 0, buf_idx: 8 },
+            PickerEntry { label: "Edit: Toggle Line Comment", detail: "Space c / gcc", path: "", line: 0, col: 0, buf_idx: 9 },
+            PickerEntry { label: "View: Cycle Ligatures (Font / Unicode / Off)", detail: ":set ligatures=...", path: "", line: 0, col: 0, buf_idx: 10 },
+            PickerEntry { label: "View: Cycle Cursor Style (Block / Auto / Bar / Underline)", detail: ":set cursor=...", path: "", line: 0, col: 0, buf_idx: 19 },
+            PickerEntry { label: "View: Toggle Indent Guides", detail: ":set indentguides", path: "", line: 0, col: 0, buf_idx: 11 },
+            PickerEntry { label: "View: Toggle Relative Line Numbers", detail: ":set rnu", path: "", line: 0, col: 0, buf_idx: 12 },
+            PickerEntry { label: "Edit: Toggle Auto-Pairs", detail: ":set autopairs", path: "", line: 0, col: 0, buf_idx: 13 },
+            PickerEntry { label: "Clipboard: Yank Selection to OS Clipboard", detail: "Space y", path: "", line: 0, col: 0, buf_idx: 14 },
+            PickerEntry { label: "Clipboard: Paste from OS Clipboard", detail: "Space p", path: "", line: 0, col: 0, buf_idx: 15 },
+            PickerEntry { label: "Config: Save Settings to ~/.config/ded/config.toml", detail: ":config save", path: "", line: 0, col: 0, buf_idx: 16 },
+            PickerEntry { label: "LSP: Restart Language Server", detail: ":lsp restart", path: "", line: 0, col: 0, buf_idx: 17 },
+            PickerEntry { label: "Keyboard: Layout & System Locale", detail: "Space L / :layout", path: "", line: 0, col: 0, buf_idx: 20 },
+            PickerEntry { label: "View: Cycle Image Mode (Auto / Kitty / Blocks / Off)", detail: ":set images=...", path: "", line: 0, col: 0, buf_idx: 21 },
+            PickerEntry { label: "Help: Open Keybinding Reference", detail: ":help", path: "", line: 0, col: 0, buf_idx: 18 },
+        ]
+        self.start_picker(.Commands, "Command Palette", move items)
+    }
+
+    fn run_palette_action(&mut self, action_id: i32) {
+        match action_id {
+            0 => { self.open_theme_picker() },
+            1 => { self.toggle_keymap() },
+            2 => { self.toggle_tree() },
+            3 => { self.open_file_picker() },
+            4 => { self.open_grep_picker("") },
+            5 => { self.open_buffer_picker() },
+            6 => { self.request_symbols() },
+            7 => { self.open_diag_picker() },
+            8 => { self.request_formatting() },
+            9 => { self.toggle_comment() },
+            10 => {
+                self.ligatures = match self.ligatures {
+                    .Font => .Unicode,
+                    .Unicode => .Off,
+                    .Off => .Font,
+                }
+                lname := cfg.ligature_mode_name(self.ligatures)
+                self.set_status(f"Ligatures: {lname}", false)
+            },
+            11 => {
+                self.indent_guides = !self.indent_guides
+                st := if self.indent_guides { "on" } else { "off" }
+                self.set_status(f"Indent guides: {st}", false)
+            },
+            12 => {
+                self.relative_numbers = !self.relative_numbers
+                st := if self.relative_numbers { "on" } else { "off" }
+                self.set_status(f"Relative numbers: {st}", false)
+            },
+            13 => {
+                self.auto_pairs = !self.auto_pairs
+                st := if self.auto_pairs { "on" } else { "off" }
+                self.set_status(f"Auto-pairs: {st}", false)
+            },
+            14 => { self.yank_to_clipboard() },
+            15 => { self.paste_from_clipboard() },
+            16 => { self.save_config() },
+            17 => {
+                self.lsp_client.stop()
+                self.lsp_enabled = true
+                self.ensure_lsp_for_active()
+            },
+            18 => { self.open_help_buffer() },
+            19 => {
+                self.cursor_mode = match self.cursor_mode {
+                    .Block => .Auto,
+                    .Auto => .Bar,
+                    .Bar => .Underline,
+                    .Underline => .Block,
+                }
+                cname := cfg.cursor_mode_name(self.cursor_mode)
+                self.set_status(f"Cursor: {cname}", false)
+            },
+            20 => { self.open_layout_picker() },
+            21 => {
+                self.image_protocol = match self.image_protocol {
+                    .Auto => .Kitty,
+                    .Kitty => .Blocks,
+                    .Blocks => .Off,
+                    .Off => .Auto,
+                }
+                iname := img.image_protocol_name(self.image_protocol)
+                self.set_status(f"Images: {iname}", false)
+            },
+            _ => {},
+        }
+    }
+
+    pub fn open_grep_picker(&mut self, initial_query: &str) {
+        self.start_picker(.Grep, "Live Grep", [])
+        if initial_query.len > 0 {
+            match &mut self.picker {
+                .Some(p) => { p.query = initial_query.str() },
+                .None => {},
+            }
+            self.update_picker_filter()
+        }
+    }
+
+    fn run_workspace_grep(&mut self, query: &str) {
+        mut results: []PickerEntry = []
+        if query.len > 0 {
+            mut files: []PickerEntry = []
+            collect_files_rec(self.cwd.as_str(), "", &mut files, 400)
+            for f in &files {
+                if results.len >= 250 { break }
+                match sys.read_limit(f.path.clone(), 262144) {
+                    .Ok(content) => {
+                        mut s := 0
+                        mut idx := 0
+                        mut line_no := 0
+                        while idx <= content.len && results.len < 250 {
+                            if idx == content.len || content[idx] == b'\n' {
+                                mut end := idx
+                                if end > s && content[end - 1] == b'\r' { end -= 1 }
+                                line_slice := &content[s..end]
+                                if text.contains_ignore_ascii_case(line_slice, query) {
+                                    snippet := trim_str(line_slice)
+                                    results.push(PickerEntry {
+                                        label: f"{f.label}:{line_no + 1}: {snippet}",
+                                        detail: "",
+                                        path: f.path.clone(),
+                                        line: line_no,
+                                        col: 0,
+                                        buf_idx: -1,
+                                    })
+                                }
+                                line_no += 1
+                                s = idx + 1
+                            }
+                            idx += 1
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        match &mut self.picker {
+            .Some(p) => {
+                p.items = move results
+                p.filtered.clear()
+                for i in 0..p.items.len { p.filtered.push(i) }
+                if p.selected >= p.filtered.len {
+                    p.selected = if p.filtered.len > 0 { p.filtered.len - 1 } else { 0 }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    pub fn set_theme(&mut self, id: theme.ThemeId) {
+        self.theme_id = id
+        self.prev_theme_id = id
+        tname := theme.theme_name(id)
+        self.set_status(f"Theme: {tname}", false)
+    }
+
+    pub fn open_layout_picker(&mut self) {
+        lays := layout.all_layouts()
+        det_s := layout.layout_short(self.locale_info.detected_layout)
+        mut items: []PickerEntry = []
+        for i in 0..lays.len {
+            lm := &lays[i]
+            detail := if lm.id == .Auto {
+                f"{self.locale_info.os_name} · Input={self.locale_info.input_source} · LANG={self.locale_info.lang} -> {det_s}"
+            } else {
+                lm.desc.clone()
+            }
+            items.push(PickerEntry {
+                label: f"{lm.name}  [{lm.code}]",
+                detail: detail,
+                path: "",
+                line: 0,
+                col: 0,
+                buf_idx: i,
+            })
+        }
+        self.start_picker(.Layouts, f"Keyboard Layout ({self.locale_info.os_name} · {self.locale_info.input_source})", move items)
+    }
+
+    pub fn open_theme_picker(&mut self) {
+        self.prev_theme_id = self.theme_id
+        themes := theme.all_themes()
+        mut items: []PickerEntry = []
+        for i in 0..themes.len {
+            m := &themes[i]
+            items.push(PickerEntry {
+                label: m.name.clone(),
+                detail: f"{m.kind} · {m.desc}",
+                path: "",
+                line: 0,
+                col: 0,
+                buf_idx: i,
+            })
+        }
+        self.start_picker(.Themes, "Themes", move items)
+        cur_idx := theme.theme_index(self.prev_theme_id)
+        match &mut self.picker {
+            .Some(p) => {
+                if cur_idx >= 0 && cur_idx < p.filtered.len {
+                    p.selected = cur_idx
+                }
+            },
+            .None => {},
+        }
+        self.apply_picker_live_preview()
+    }
+
+    pub fn open_file_picker(&mut self) {
+        mut items: []PickerEntry = []
+        collect_files_rec(self.cwd.as_str(), "", &mut items, 2000)
+        self.start_picker(.Files, "Files", move items)
+    }
+
+    pub fn open_buffer_picker(&mut self) {
+        mut items: []PickerEntry = []
+        for i in 0..self.buffers.len {
+            b := &self.buffers[i]
+            dirty_mark := if b.dirty { " [+]" } else { "" }
+            items.push(PickerEntry {
+                label: f"{b.display_name()}{dirty_mark}",
+                detail: f"{b.line_count()}L",
+                path: b.path.clone(),
+                line: b.cursor().line,
+                col: b.cursor().col,
+                buf_idx: i,
+            })
+        }
+        self.start_picker(.Buffers, "Buffers", move items)
+    }
+
+    pub fn open_diag_picker(&mut self) {
+        mut items: []PickerEntry = []
+        for (fpath, list) in &self.diagnostics {
+            fname := path.basename(fpath.clone())
+            for d in list {
+                tag := match d.severity {
+                    .Error => "ERR",
+                    .Warning => "WARN",
+                    .Info => "INFO",
+                    .Hint => "HINT",
+                }
+                items.push(PickerEntry {
+                    label: f"[{tag}] {fname}:{d.start_line + 1}: {d.message}",
+                    detail: d.code.clone(),
+                    path: fpath.clone(),
+                    line: d.start_line,
+                    col: d.start_col,
+                    buf_idx: -1,
+                })
+            }
+        }
+        if items.len == 0 {
+            self.set_status("No workspace diagnostics", false)
+            return
+        }
+        self.start_picker(.Diagnostics, "Diagnostics", move items)
+    }
+
+    pub fn open_locations_picker(&mut self, title: string, locs: &[]lsp.Location) {
+        mut items: []PickerEntry = []
+        for l in locs {
+            fname := path.basename(l.path.clone())
+            items.push(PickerEntry {
+                label: f"{fname}:{l.line + 1}:{l.col + 1}",
+                detail: l.path.clone(),
+                path: l.path.clone(),
+                line: l.line,
+                col: l.col,
+                buf_idx: -1,
+            })
+        }
+        self.start_picker(.References, title, move items)
+    }
+
+    pub fn open_symbols_picker_with(&mut self, syms: &[]lsp.DocumentSymbol) {
+        cur_p := self.buffers[self.active_buf].abs_path.clone()
+        mut items: []PickerEntry = []
+        for s in syms {
+            items.push(PickerEntry {
+                label: s.name.clone(),
+                detail: f"L{s.line + 1}",
+                path: cur_p.clone(),
+                line: s.line,
+                col: s.col,
+                buf_idx: self.active_buf,
+            })
+        }
+        self.start_picker(.Symbols, "Document Symbols", move items)
+    }
+
+    pub fn confirm_picker(&mut self) {
+        mut chosen_entry: Option<PickerEntry> = .None
+        mut kind := PickerKind.Files
+        match &self.picker {
+            .None => {},
+            .Some(p) => {
+                kind = p.kind
+                if p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                    it := &p.items[p.filtered[p.selected]]
+                    chosen_entry = .Some(PickerEntry {
+                        label: it.label.clone(),
+                        detail: it.detail.clone(),
+                        path: it.path.clone(),
+                        line: it.line,
+                        col: it.col,
+                        buf_idx: it.buf_idx,
+                    })
+                }
+            },
+        }
+        self.picker = .None
+        self.mode = .Normal
+        self.preview.lines.clear()
+        match chosen_entry {
+            .None => {},
+            .Some(e) => {
+                if kind == .Commands {
+                    self.run_palette_action(e.buf_idx)
+                } else if kind == .Themes {
+                    self.set_theme(theme.theme_from_index(e.buf_idx))
+                } else if kind == .Layouts {
+                    lays := layout.all_layouts()
+                    if e.buf_idx >= 0 && e.buf_idx < lays.len {
+                        self.keyboard_layout = lays[e.buf_idx].id
+                        eff := layout.layout_short(self.effective_layout())
+                        lname := layout.layout_name(self.keyboard_layout)
+                        self.set_status(f"Keyboard layout: {lname} (active: {eff})", false)
+                    }
+                } else if kind == .Buffers && e.buf_idx >= 0 {
+                    self.switch_buffer(e.buf_idx)
+                } else if kind == .Files {
+                    self.open_file(e.path.as_str(), true)
+                } else {
+                    loc := lsp.Location { path: e.path, line: e.line, col: e.col }
+                    self.goto_location(&loc, true)
+                }
+            },
+        }
+    }
+
+    // --- Ex Commands ---
+    pub fn execute_command(&mut self, raw: &str) {
+        trimmed := trim_str(raw)
+        if trimmed.len == 0 { return }
+
+        // Line jump :<digits>
+        parsed_line := parse.integer(trimmed)
+        if parsed_line.ok {
+            target := i32(parsed_line.value) - 1
+            b := &mut self.buffers[self.active_buf]
+            pos := b.clamp_pos(buf.Pos { line: target, col: 0 }, false)
+            b.set_primary_cursor(pos)
+            self.ensure_cursor_visible()
+            return
+        }
+
+        // Split first token & rest
+        mut sp := 0
+        while sp < trimmed.len && trimmed[sp] != b' ' && trimmed[sp] != b'\t' { sp += 1 }
+        cmd := &trimmed[0..sp]
+        arg := if sp < trimmed.len { trim_str(&trimmed[sp..trimmed.len]) } else { "" }
+
+        if cmd == "w" || cmd == "write" {
+            _ := self.save_active(arg.as_str())
+        } else if cmd == "q" || cmd == "quit" {
+            if self.any_dirty() {
+                self.set_status("Unsaved changes (use :q! to force quit)", true)
+            } else {
+                self.should_quit = true
+            }
+        } else if cmd == "q!" || cmd == "quit!" {
+            self.should_quit = true
+        } else if cmd == "wq" || cmd == "x" {
+            if self.save_active(arg.as_str()) {
+                if !self.any_other_dirty() {
+                    self.should_quit = true
+                } else {
+                    self.set_status("Other buffers have unsaved changes", true)
+                }
+            }
+        } else if cmd == "e" || cmd == "edit" {
+            if arg.len == 0 {
+                self.open_file_picker()
+            } else {
+                self.open_file(arg.as_str(), true)
+            }
+        } else if cmd == "new" || cmd == "enew" {
+            self.new_scratch()
+        } else if cmd == "bn" || cmd == "bnext" {
+            self.next_buffer()
+        } else if cmd == "bp" || cmd == "bprev" {
+            self.prev_buffer()
+        } else if cmd == "bd" || cmd == "bdelete" {
+            self.close_buffer(false)
+        } else if cmd == "bd!" {
+            self.close_buffer(true)
+        } else if cmd == "b" || cmd == "buffer" {
+            if arg.len == 0 {
+                self.open_buffer_picker()
+            } else {
+                n := parse.integer(arg)
+                if n.ok && n.value >= 1 && i32(n.value) <= self.buffers.len {
+                    self.switch_buffer(i32(n.value) - 1)
+                } else {
+                    self.set_status(f"No buffer {arg}", true)
+                }
+            }
+        } else if cmd == "keymap" {
+            if arg == "vim" {
+                self.keymap = .Vim
+                self.set_status("Keymap: Vim", false)
+            } else if arg == "helix" || arg == "hx" {
+                self.keymap = .Helix
+                self.set_status("Keymap: Helix", false)
+            } else if arg.len == 0 {
+                self.toggle_keymap()
+            } else {
+                self.set_status(f"Unknown keymap '{arg}' (use vim or helix)", true)
+            }
+        } else if cmd == "vim" {
+            self.keymap = .Vim
+            self.set_status("Keymap: Vim", false)
+        } else if cmd == "helix" || cmd == "hx" {
+            self.keymap = .Helix
+            self.set_status("Keymap: Helix", false)
+        } else if cmd == "theme" || cmd == "colorscheme" {
+            if arg.len == 0 {
+                self.open_theme_picker()
+            } else {
+                match theme.find_theme(arg.as_str()) {
+                    .Some(tid) => { self.set_theme(tid) },
+                    .None => { self.set_status(f"Unknown theme: {arg}", true) },
+                }
+            }
+        } else if cmd == "fmt" || cmd == "format" {
+            self.request_formatting()
+        } else if cmd == "diag" || cmd == "diagnostics" {
+            self.open_diag_picker()
+        } else if cmd == "sym" || cmd == "symbols" {
+            self.request_symbols()
+        } else if cmd == "tree" || cmd == "explorer" {
+            self.toggle_tree()
+        } else if cmd == "grep" {
+            self.open_grep_picker(arg.as_str())
+        } else if cmd == "palette" || cmd == "commands" {
+            self.open_command_palette()
+        } else if cmd == "comment" {
+            self.toggle_comment()
+        } else if cmd == "clip" || cmd == "pbcopy" {
+            self.yank_to_clipboard()
+        } else if cmd == "config" {
+            if arg == "save" {
+                self.save_config()
+            } else {
+                cp := cfg.config_path().unwrap_or("~/.config/ded/config.toml")
+                self.set_status(f"Config: {cp} (use ':config save')", false)
+            }
+        } else if cmd == "layout" {
+            if arg.len == 0 {
+                self.open_layout_picker()
+            } else {
+                match layout.parse_layout(arg.as_str()) {
+                    .Some(lm) => {
+                        self.keyboard_layout = lm
+                        eff := layout.layout_short(self.effective_layout())
+                        self.set_status(f"Keyboard layout: {arg} (active: {eff})", false)
+                    },
+                    .None => { self.set_status(f"Unknown layout: {arg}", true) },
+                }
+            }
+        } else if cmd == "locale" {
+            det := layout.layout_short(self.locale_info.detected_layout)
+            eff := layout.layout_short(self.effective_layout())
+            self.set_status(f"{self.locale_info.os_name} | LANG={self.locale_info.lang} | Input={self.locale_info.input_source} | Detected={det} | Active={eff}", false)
+        } else if cmd == "help" || cmd == "h" {
+            self.open_help_buffer()
+        } else if cmd == "lsp" {
+            if arg == "stop" {
+                self.lsp_client.stop()
+                self.set_status("LSP stopped", false)
+            } else if arg == "restart" {
+                self.lsp_client.stop()
+                self.lsp_enabled = true
+                self.ensure_lsp_for_active()
+            } else {
+                if self.lsp_client.is_running() {
+                    srv := self.lsp_client.server_name.clone()
+                    state := if self.lsp_client.initialized { "ready" } else { "starting" }
+                    self.set_status(f"LSP {srv} ({state})", false)
+                } else {
+                    self.set_status("LSP inactive", false)
+                }
+            }
+        } else if cmd == "set" {
+            if arg == "number" || arg == "nu" {
+                self.show_line_numbers = true
+            } else if arg == "nonumber" || arg == "nonu" {
+                self.show_line_numbers = false
+            } else if arg == "relativenumber" || arg == "rnu" {
+                self.relative_numbers = true
+            } else if arg == "norelativenumber" || arg == "nornu" {
+                self.relative_numbers = false
+            } else if text.starts_with(arg.as_str(), "tabwidth=") {
+                tw := parse.integer(arg[9..arg.len])
+                if tw.ok && tw.value >= 1 && tw.value <= 16 {
+                    self.tab_width = i32(tw.value)
+                }
+            } else if text.starts_with(arg.as_str(), "ligatures=") {
+                val := &arg[10..arg.len]
+                match cfg.parse_ligature_mode(val) {
+                    .Some(lm) => {
+                        self.ligatures = lm
+                        self.set_status(f"Ligatures: {val}", false)
+                    },
+                    .None => { self.set_status("Use font, unicode, or off", true) },
+                }
+            } else if text.starts_with(arg.as_str(), "cursor=") {
+                val := &arg[7..arg.len]
+                match cfg.parse_cursor_mode(val) {
+                    .Some(cm) => {
+                        self.cursor_mode = cm
+                        self.set_status(f"Cursor: {val}", false)
+                    },
+                    .None => { self.set_status("Use block, auto, bar, or underline", true) },
+                }
+            } else if text.starts_with(arg.as_str(), "layout=") {
+                val := &arg[7..arg.len]
+                match layout.parse_layout(val) {
+                    .Some(lm) => {
+                        self.keyboard_layout = lm
+                        eff := layout.layout_short(self.effective_layout())
+                        self.set_status(f"Keyboard layout: {val} (active: {eff})", false)
+                    },
+                    .None => { self.set_status("Unknown layout (try auto, us, se, no, de, fr, es, uk)", true) },
+                }
+            } else if text.starts_with(arg.as_str(), "images=") {
+                val := &arg[7..arg.len]
+                match img.parse_image_protocol(val) {
+                    .Some(ip) => {
+                        self.image_protocol = ip
+                        self.set_status(f"Images: {val}", false)
+                    },
+                    .None => { self.set_status("Use auto, kitty, blocks, or off", true) },
+                }
+            } else if arg == "indentguides" {
+                self.indent_guides = true
+            } else if arg == "noindentguides" {
+                self.indent_guides = false
+            } else if arg == "autopairs" {
+                self.auto_pairs = true
+            } else if arg == "noautopairs" {
+                self.auto_pairs = false
+            } else {
+                self.set_status(f"Unknown option: {arg}", true)
+            }
+        } else {
+            self.set_status(f"Unknown command: {cmd}", true)
+        }
+    }
+
+    fn any_dirty(&self) -> bool {
+        for b in &self.buffers {
+            if b.dirty { return true }
+        }
+        false
+    }
+
+    fn any_other_dirty(&self) -> bool {
+        for i in 0..self.buffers.len {
+            if i != self.active_buf && self.buffers[i].dirty { return true }
+        }
+        false
+    }
+
+    // --- Multi-Cursor Operations ---
+    pub fn add_cursor_vertical(&mut self, delta: i32) {
+        tw := self.tab_width
+        b := &mut self.buffers[self.active_buf]
+        mut ref_sel := b.primary_sel()
+        for s in &b.selections {
+            if delta > 0 && s.head.line > ref_sel.head.line { ref_sel = s }
+            if delta < 0 && s.head.line < ref_sel.head.line { ref_sel = s }
+        }
+        nr := ref_sel.head.line + delta
+        if nr < 0 || nr >= b.line_count() { return }
+        vis := buf.visual_col(b.line_at(ref_sel.head.line), ref_sel.head.col, tw)
+        nc := buf.byte_col_from_visual(b.line_at(nr), vis, tw)
+        new_pos := b.clamp_pos(buf.Pos { line: nr, col: nc }, true)
+        b.selections.push(buf.Selection::point(new_pos))
+        b.primary = b.selections.len - 1
+        b.dedup_sort_selections()
+        n := b.selections.len
+        self.set_status(f"{n} cursors", false)
+    }
+
+    pub fn select_next_occurrence(&mut self) {
+        b := &mut self.buffers[self.active_buf]
+        if b.selections.len == 1 && b.selections[0].is_collapsed() {
+            cur := b.cursor()
+            if .Some((s, e)) := b.find_text_object(cur, `w`, false) {
+                b.selections = [buf.Selection { anchor: s, head: e }]
+                b.primary = 0
+                if self.keymap == .Vim { self.mode = .Visual }
+                return
+            }
+            return
+        }
+        prim := b.primary_sel()
+        (ps, pe) := prim.ordered()
+        needle := b.text_in_range(ps, pe)
+        if needle.len == 0 { return }
+
+        matches := b.find_search_matches(needle.as_str())
+        if matches.len == 0 { return }
+
+        last_end := b.selections[b.selections.len - 1].ordered().1
+        mut chosen_idx := -1
+        for i in 0..matches.len {
+            m := matches[i]
+            mp := buf.Pos { line: m.line, col: m.start }
+            if !buf.pos_lt(mp, last_end) && !selection_exists(b, m.line, m.start, m.end) {
+                chosen_idx = i
+                break
+            }
+        }
+        if chosen_idx < 0 {
+            for i in 0..matches.len {
+                m := matches[i]
+                if !selection_exists(b, m.line, m.start, m.end) {
+                    chosen_idx = i
+                    break
+                }
+            }
+        }
+        if chosen_idx < 0 {
+            self.set_status("All occurrences selected", false)
+            return
+        }
+        cm := matches[chosen_idx]
+        new_sel := buf.Selection {
+            anchor: buf.Pos { line: cm.line, col: cm.start },
+            head: buf.Pos { line: cm.line, col: cm.end },
+        }
+        b.selections.push(new_sel)
+        b.primary = b.selections.len - 1
+        b.dedup_sort_selections()
+        for idx in 0..b.selections.len {
+            if b.selections[idx] == new_sel {
+                b.primary = idx
+                break
+            }
+        }
+        n := b.selections.len
+        self.set_status(f"{n} cursors", false)
+    }
+
+    pub fn select_matches_in_selections(&mut self, pattern: &str) {
+        if pattern.len == 0 { return }
+        b := &mut self.buffers[self.active_buf]
+        all_matches := b.find_search_matches(pattern)
+        mut all_collapsed := true
+        for s in &b.selections {
+            if !s.is_collapsed() { all_collapsed = false; break }
+        }
+        mut out: []buf.Selection = []
+        if all_collapsed {
+            for m in &all_matches {
+                out.push(buf.Selection {
+                    anchor: buf.Pos { line: m.line, col: m.start },
+                    head: buf.Pos { line: m.line, col: m.end },
+                })
+            }
+        } else {
+            for m in &all_matches {
+                ms := buf.Pos { line: m.line, col: m.start }
+                me := buf.Pos { line: m.line, col: m.end }
+                for sel in &b.selections {
+                    (ss, se) := sel.ordered()
+                    if buf.pos_le(ss, ms) && buf.pos_le(me, se) {
+                        out.push(buf.Selection { anchor: ms, head: me })
+                        break
+                    }
+                }
+            }
+        }
+        if out.len == 0 {
+            self.set_status(f"No matches for '{pattern}'", true)
+            return
+        }
+        b.selections = move out
+        b.primary = 0
+        b.dedup_sort_selections()
+        n := b.selections.len
+        self.set_status(f"{n} selections", false)
+    }
+
+    pub fn split_selections_by(&mut self, delim: &str) {
+        if delim.len == 0 { return }
+        b := &mut self.buffers[self.active_buf]
+        mut out: []buf.Selection = []
+        for sel in &b.selections {
+            (ss, se) := sel.ordered()
+            if ss == se {
+                out.push(sel)
+                continue
+            }
+            // Split line-by-line within [ss, se]
+            mut r := ss.line
+            while r <= se.line {
+                line_s := b.line_at(r)
+                c_start := if r == ss.line { ss.col } else { 0 }
+                c_end := if r == se.line { se.col } else { line_s.len }
+                if c_end > c_start {
+                    mut pos := c_start
+                    mut seg_start := c_start
+                    while pos + delim.len <= c_end {
+                        if &line_s[pos..(pos + delim.len)] == delim {
+                            if pos > seg_start {
+                                out.push(buf.Selection {
+                                    anchor: buf.Pos { line: r, col: seg_start },
+                                    head: buf.Pos { line: r, col: pos },
+                                })
+                            }
+                            pos += delim.len
+                            seg_start = pos
+                        } else {
+                            pos += 1
+                        }
+                    }
+                    if c_end > seg_start {
+                        out.push(buf.Selection {
+                            anchor: buf.Pos { line: r, col: seg_start },
+                            head: buf.Pos { line: r, col: c_end },
+                        })
+                    }
+                }
+                r += 1
+            }
+        }
+        if out.len == 0 { return }
+        b.selections = move out
+        b.primary = 0
+        b.dedup_sort_selections()
+        n := b.selections.len
+        self.set_status(f"{n} selections", false)
+    }
+
+    pub fn split_selections_on_newlines(&mut self) {
+        b := &mut self.buffers[self.active_buf]
+        mut out: []buf.Selection = []
+        for sel in &b.selections {
+            (ss, se) := sel.ordered()
+            if ss.line == se.line {
+                out.push(sel)
+                continue
+            }
+            mut r := ss.line
+            while r <= se.line {
+                line_s := b.line_at(r)
+                c_start := if r == ss.line { ss.col } else { 0 }
+                c_end := if r == se.line { se.col } else { line_s.len }
+                if r == se.line && se.col == 0 {
+                    // Selection ended cleanly at start of line `se.line`; don't add empty trailing line
+                    break
+                }
+                out.push(buf.Selection {
+                    anchor: buf.Pos { line: r, col: c_start },
+                    head: buf.Pos { line: r, col: c_end },
+                })
+                r += 1
+            }
+        }
+        if out.len == 0 { return }
+        b.selections = move out
+        b.primary = 0
+        b.dedup_sort_selections()
+        n := b.selections.len
+        self.set_status(f"{n} cursors", false)
+    }
+
+    pub fn cycle_primary_selection(&mut self, delta: i32) {
+        b := &mut self.buffers[self.active_buf]
+        n := b.selections.len
+        if n <= 1 { return }
+        mut next := (b.primary + delta) % n
+        if next < 0 { next += n }
+        b.primary = next
+        self.set_status(f"Selection {next + 1}/{n}", false)
+    }
+
+    pub fn align_selections(&mut self) {
+        tw := self.tab_width
+        b := &mut self.buffers[self.active_buf]
+        if b.selections.len <= 1 { return }
+        if b.read_only { self.set_status("Buffer is read-only", true); return }
+        b.dedup_sort_selections()
+
+        // Find max visual start column
+        mut max_vis := 0
+        for sel in &b.selections {
+            (s, _) := sel.ordered()
+            v := buf.visual_col(b.line_at(s.line), s.col, tw)
+            if v > max_vis { max_vis = v }
+        }
+        b.snapshot_undo()
+        mut idx := b.selections.len - 1
+        while idx >= 0 {
+            (s, _) := b.selections[idx].ordered()
+            v := buf.visual_col(b.line_at(s.line), s.col, tw)
+            pad := max_vis - v
+            if pad > 0 {
+                mut spaces := ""
+                for _ in 0..pad { spaces += " " }
+                _ := b.insert_text_at(s, spaces.as_str())
+                b.selections[idx].anchor.col += pad
+                b.selections[idx].head.col += pad
+                mut k := idx + 1
+                while k < b.selections.len && b.selections[k].ordered().0.line == s.line {
+                    b.selections[k].anchor.col += pad
+                    b.selections[k].head.col += pad
+                    k += 1
+                }
+            }
+            idx -= 1
+        }
+        b.clamp_selections(true)
+    }
+
+    pub fn trim_selections(&mut self) {
+        b := &mut self.buffers[self.active_buf]
+        for i in 0..b.selections.len {
+            (mut s, mut e) := b.selections[i].ordered()
+            if s == e { continue }
+            while buf.pos_lt(s, e) {
+                ls := b.line_at(s.line)
+                if s.col < ls.len && (ls[s.col] == b' ' || ls[s.col] == b'\t') {
+                    s.col += 1
+                } else if s.col >= ls.len && s.line < e.line {
+                    s = buf.Pos { line: s.line + 1, col: 0 }
+                } else {
+                    break
+                }
+            }
+            while buf.pos_lt(s, e) {
+                if e.col > 0 {
+                    le := b.line_at(e.line)
+                    if le[e.col - 1] == b' ' || le[e.col - 1] == b'\t' {
+                        e.col -= 1
+                    } else {
+                        break
+                    }
+                } else if e.line > s.line {
+                    e = buf.Pos { line: e.line - 1, col: b.line_at(e.line - 1).len }
+                } else {
+                    break
+                }
+            }
+            if buf.pos_le(b.selections[i].anchor, b.selections[i].head) {
+                b.selections[i] = buf.Selection { anchor: s, head: e }
+            } else {
+                b.selections[i] = buf.Selection { anchor: e, head: s }
+            }
+        }
+    }
+
+    // --- Git Diff, File Tree, Comments, Clipboard & Auto-Pairs ---
+    pub fn refresh_git_diff_active(&mut self) {
+        if self.git_branch.len == 0 { return }
+        b := &self.buffers[self.active_buf]
+        if b.abs_path.len == 0 || b.read_only { return }
+        marks := git.file_diff_marks(b.abs_path.as_str(), b.line_count())
+        self.git_diffs.put(b.abs_path.clone(), move marks)
+    }
+
+    pub fn refresh_tree(&mut self) {
+        mut nodes: []TreeNode = []
+        collect_tree_nodes(self.cwd.as_str(), 0, &self.tree.expanded_dirs, &mut nodes, 1500)
+        self.tree.nodes = move nodes
+        if self.tree.selected >= self.tree.nodes.len {
+            self.tree.selected = if self.tree.nodes.len > 0 { self.tree.nodes.len - 1 } else { 0 }
+        }
+        if self.tree.selected < 0 { self.tree.selected = 0 }
+    }
+
+    pub fn toggle_tree(&mut self) {
+        if !self.tree.open {
+            self.tree.open = true
+            self.refresh_tree()
+            self.mode = .Tree
+            self.dismiss_popups()
+        } else if self.mode == .Tree {
+            self.tree.open = false
+            self.mode = .Normal
+        } else {
+            self.mode = .Tree
+            self.refresh_tree()
+            self.dismiss_popups()
+        }
+    }
+
+    pub fn handle_tree_key(&mut self, ev: term.KeyEvent) {
+        if ev.key == .Escape {
+            self.mode = .Normal
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`b`) {
+            self.tree.open = false
+            self.mode = .Normal
+            return
+        }
+        if ev.key == .Down || ev.key == .Char(`j`) {
+            if self.tree.nodes.len > 0 && self.tree.selected + 1 < self.tree.nodes.len {
+                self.tree.selected += 1
+            }
+            self.ensure_tree_visible()
+            return
+        }
+        if ev.key == .Up || ev.key == .Char(`k`) {
+            if self.tree.selected > 0 {
+                self.tree.selected -= 1
+            }
+            self.ensure_tree_visible()
+            return
+        }
+        match ev.key {
+            .Char(`q`) => {
+                self.tree.open = false
+                self.mode = .Normal
+            },
+            .Char(`r`) => {
+                self.refresh_tree()
+                self.set_status("Explorer refreshed", false)
+            },
+            .Char(`h`) | .Left => {
+                if self.tree.nodes.len == 0 { return }
+                cur := &self.tree.nodes[self.tree.selected]
+                if cur.is_dir && cur.expanded {
+                    _ := self.tree.expanded_dirs.remove(cur.path.clone())
+                    self.refresh_tree()
+                } else if cur.depth > 0 {
+                    // Jump up to parent dir
+                    target_depth := cur.depth - 1
+                    mut idx := self.tree.selected - 1
+                    while idx >= 0 {
+                        if self.tree.nodes[idx].is_dir && self.tree.nodes[idx].depth == target_depth {
+                            self.tree.selected = idx
+                            break
+                        }
+                        idx -= 1
+                    }
+                }
+                self.ensure_tree_visible()
+            },
+            .Enter | .Right | .Char(`l`) | .Char(`o`) | .Char(` `) => {
+                self.activate_tree_selected()
+            },
+            _ => {},
+        }
+    }
+
+    fn ensure_tree_visible(&mut self) {
+        vh := self.viewport_height()
+        if self.tree.selected < self.tree.scroll_y {
+            self.tree.scroll_y = self.tree.selected
+        } else if self.tree.selected >= self.tree.scroll_y + vh {
+            self.tree.scroll_y = self.tree.selected - vh + 1
+        }
+        if self.tree.scroll_y < 0 { self.tree.scroll_y = 0 }
+    }
+
+    fn activate_tree_selected(&mut self) {
+        if self.tree.nodes.len == 0 || self.tree.selected < 0 || self.tree.selected >= self.tree.nodes.len { return }
+        node_is_dir := self.tree.nodes[self.tree.selected].is_dir
+        node_path := self.tree.nodes[self.tree.selected].path.clone()
+        node_exp := self.tree.nodes[self.tree.selected].expanded
+        if node_is_dir {
+            if node_exp {
+                _ := self.tree.expanded_dirs.remove(node_path)
+            } else {
+                _ := self.tree.expanded_dirs.insert(node_path)
+            }
+            self.refresh_tree()
+            self.ensure_tree_visible()
+        } else {
+            self.open_file(node_path.as_str(), true)
+        }
+    }
+
+    pub fn toggle_comment(&mut self) {
+        b := &mut self.buffers[self.active_buf]
+        if b.read_only {
+            self.set_status("Buffer is read-only", true)
+            return
+        }
+        prefix := match b.lang {
+            .Python | .Toml | .Shell => "#",
+            _ => "//",
+        }
+
+        // Collect unique sorted lines covered by selections
+        b.dedup_sort_selections()
+        mut rows: []i32 = []
+        for sel in &b.selections {
+            (s, e) := sel.ordered()
+            end_r := if e.line > s.line && e.col == 0 { e.line - 1 } else { e.line }
+            mut r := s.line
+            while r <= end_r {
+                if rows.len == 0 || rows[rows.len - 1] != r {
+                    rows.push(r)
+                }
+                r += 1
+            }
+        }
+        if rows.len == 0 { return }
+
+        // Check whether all non-blank lines already start with prefix
+        mut all_commented := true
+        mut any_nonblank := false
+        mut min_indent := 1000000
+        for r in &rows {
+            ls := b.line_at(r)
+            mut ws := 0
+            while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
+            if ws == ls.len { continue }
+            any_nonblank = true
+            if ws < min_indent { min_indent = ws }
+            if !text.starts_with(&ls[ws..ls.len], prefix) {
+                all_commented = false
+            }
+        }
+        if !any_nonblank { return }
+
+        b.snapshot_undo()
+        if all_commented {
+            for r in &rows {
+                ls := b.line_at(r)
+                mut ws := 0
+                while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
+                if ws == ls.len { continue }
+                if text.starts_with(&ls[ws..ls.len], prefix) {
+                    mut del_end := ws + prefix.len
+                    if del_end < ls.len && ls[del_end] == b' ' {
+                        del_end += 1
+                    }
+                    _ := b.delete_range(buf.Pos { line: r, col: ws }, buf.Pos { line: r, col: del_end })
+                }
+            }
+        } else {
+            ins := f"{prefix} "
+            for r in &rows {
+                ls := b.line_at(r)
+                mut ws := 0
+                while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
+                if ws == ls.len { continue }
+                col := if min_indent <= ls.len { min_indent } else { ws }
+                _ := b.insert_text_at(buf.Pos { line: r, col: col }, ins.as_str())
+            }
+        }
+        b.clamp_selections(true)
+    }
+
+    pub fn yank_to_clipboard(&mut self) {
+        b := &self.buffers[self.active_buf]
+        mut txt := ""
+        for i in 0..b.selections.len {
+            if i > 0 { txt += "\n" }
+            (s, e) := b.selections[i].ordered()
+            if s == e {
+                txt += b.lines[s.line].clone()
+            } else {
+                txt += b.text_in_range(s, e)
+            }
+        }
+        if txt.len == 0 { return }
+        self.yank_text = txt.clone()
+        prog := if target_is("macos") { "pbcopy" } else { "xclip" }
+        mut args: []string = if target_is("macos") { [] } else { ["-selection", "clipboard"] }
+        mut cmd := proc.Command::new(prog, move args)
+        cmd.set_stdin_text(txt)
+        cmd.set_stdio(.Pipe, .Null, .Null)
+        cmd.set_timeout(500)
+        out := cmd.exec()
+        if out.succeeded() {
+            self.set_status("Copied to system clipboard", false)
+        } else {
+            self.set_status("Clipboard tool unavailable (yanked internally)", true)
+        }
+    }
+
+    pub fn paste_from_clipboard(&mut self) {
+        prog := if target_is("macos") { "pbpaste" } else { "xclip" }
+        mut args: []string = if target_is("macos") { [] } else { ["-selection", "clipboard", "-o"] }
+        mut cmd := proc.Command::new(prog, move args)
+        cmd.set_stdio(.Null, .Pipe, .Null)
+        cmd.set_timeout(500)
+        out := cmd.exec()
+        if !out.succeeded() {
+            self.set_status("Clipboard read failed", true)
+            return
+        }
+        txt := out.stdout_text()
+        if txt.len == 0 { return }
+        b := &mut self.buffers[self.active_buf]
+        if b.read_only { self.set_status("Buffer is read-only", true); return }
+        b.insert_str_all(txt.as_str())
+        self.set_status("Pasted from system clipboard", false)
+    }
+
+    // --- Shared Input Handlers (Insert, Command/Search, Picker, Mouse) ---
+    pub fn handle_insert_key(&mut self, ev: term.KeyEvent) {
+        if ev.ctrl && ev.key == .Char(`s`) {
+            _ := self.save_active("")
+            return
+        }
+        if ev.ctrl && ev.key == .Char(` `) {
+            self.request_completion()
+            return
+        }
+        if ev.ctrl && ev.key == .Char(`w`) {
+            if self.buffers[self.active_buf].read_only {
+                self.set_status("Buffer is read-only", true)
+                return
+            }
+            b := &mut self.buffers[self.active_buf]
+            if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+            b.dedup_sort_selections()
+            mut idx := b.selections.len - 1
+            while idx >= 0 {
+                p := b.selections[idx].head
+                if p.col > 0 {
+                    ls := b.line_at(p.line)
+                    mut c := p.col
+                    while c > 0 && (ls[c - 1] == b' ' || ls[c - 1] == b'\t') { c -= 1 }
+                    while c > 0 && ls[c - 1] != b' ' && ls[c - 1] != b'\t' {
+                        c = buf.prev_char_col(ls, c)
+                    }
+                    del_s := buf.Pos { line: p.line, col: c }
+                    diff := p.col - c
+                    _ := b.delete_range(del_s, p)
+                    b.selections[idx] = buf.Selection::point(del_s)
+                    mut k := idx + 1
+                    while k < b.selections.len && b.selections[k].head.line == p.line {
+                        b.selections[k].anchor.col -= diff
+                        b.selections[k].head.col -= diff
+                        k += 1
+                    }
+                }
+                idx -= 1
+            }
+            b.clamp_selections(true)
+            return
+        }
+
+        // Completion navigation while popup is open
+        if self.completion.active {
+            if ev.key == .Escape {
+                self.completion.active = false
+                return
+            }
+            if ev.key == .Down || (ev.ctrl && ev.key == .Char(`n`)) || ev.key == .Tab {
+                if self.completion.filtered.len > 0 {
+                    self.completion.selected = (self.completion.selected + 1) % self.completion.filtered.len
+                }
+                return
+            }
+            if ev.key == .Up || (ev.ctrl && ev.key == .Char(`p`)) || ev.key == .BackTab {
+                if self.completion.filtered.len > 0 {
+                    n := self.completion.filtered.len
+                    self.completion.selected = (self.completion.selected + n - 1) % n
+                }
+                return
+            }
+            if ev.key == .Enter || (ev.ctrl && ev.key == .Char(`y`)) {
+                self.accept_completion()
+                return
+            }
+        }
+
+        if ev.key == .Escape {
+            self.completion.active = false
+            self.mode = .Normal
+            b := &mut self.buffers[self.active_buf]
+            b.insert_grouping = false
+            if self.keymap == .Vim {
+                // Vim backs up one column on leaving insert mode
+                for i in 0..b.selections.len {
+                    h := b.selections[i].head
+                    if h.col > 0 {
+                        nc := buf.prev_char_col(b.line_at(h.line), h.col)
+                        b.selections[i] = buf.Selection::point(buf.Pos { line: h.line, col: nc })
+                    }
+                }
+                b.clamp_selections(false)
+            } else {
+                b.clamp_selections(true)
+            }
+            return
+        }
+
+        if self.buffers[self.active_buf].read_only {
+            self.set_status("Buffer is read-only", true)
+            return
+        }
+
+        b := &mut self.buffers[self.active_buf]
+        match ev.key {
+            .Backspace => {
+                if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+                if self.auto_pairs && b.selections.len == 1 && b.selections[0].is_collapsed() {
+                    p := b.selections[0].head
+                    ls := b.line_at(p.line)
+                    if p.col > 0 && p.col < ls.len && is_empty_pair(ls[p.col - 1], ls[p.col]) {
+                        _ := b.delete_range(buf.Pos { line: p.line, col: p.col - 1 }, buf.Pos { line: p.line, col: p.col + 1 })
+                        b.set_primary_cursor(buf.Pos { line: p.line, col: p.col - 1 })
+                        self.filter_completion()
+                        return
+                    }
+                }
+                b.backspace_all()
+                self.filter_completion()
+            },
+            .Delete => {
+                if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+                b.delete_forward_all()
+                self.filter_completion()
+            },
+            .Enter => {
+                if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+                if self.auto_pairs && b.selections.len == 1 && b.selections[0].is_collapsed() {
+                    p := b.selections[0].head
+                    ls := b.line_at(p.line)
+                    if p.col > 0 && p.col < ls.len && ls[p.col - 1] == b'{' && ls[p.col] == b'}' {
+                        mut ws := 0
+                        while ws < ls.len && ws < p.col && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
+                        outer := (&ls[0..ws]).str()
+                        mut inner := outer.clone()
+                        for _ in 0..self.tab_width { inner += " " }
+                        ins := f"\n{inner}\n{outer}"
+                        _ := b.insert_text_at(p, ins.as_str())
+                        b.set_primary_cursor(buf.Pos { line: p.line + 1, col: inner.len })
+                        self.completion.active = false
+                        return
+                    }
+                }
+                b.insert_newline_all(true)
+                self.completion.active = false
+            },
+            .Tab => {
+                if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+                mut spaces := ""
+                for _ in 0..self.tab_width { spaces += " " }
+                b.insert_str_all(spaces.as_str())
+                self.completion.active = false
+            },
+            .Left => {
+                for i in 0..b.selections.len {
+                    p := b.selections[i].head
+                    if p.col > 0 {
+                        np := buf.Pos { line: p.line, col: buf.prev_char_col(b.line_at(p.line), p.col) }
+                        b.selections[i] = buf.Selection::point(np)
+                    } else if p.line > 0 {
+                        np := buf.Pos { line: p.line - 1, col: b.line_at(p.line - 1).len }
+                        b.selections[i] = buf.Selection::point(np)
+                    }
+                }
+                self.completion.active = false
+            },
+            .Right => {
+                for i in 0..b.selections.len {
+                    p := b.selections[i].head
+                    line_s := b.line_at(p.line)
+                    if p.col < line_s.len {
+                        np := buf.Pos { line: p.line, col: buf.next_char_col(line_s, p.col) }
+                        b.selections[i] = buf.Selection::point(np)
+                    } else if p.line + 1 < b.line_count() {
+                        np := buf.Pos { line: p.line + 1, col: 0 }
+                        b.selections[i] = buf.Selection::point(np)
+                    }
+                }
+                self.completion.active = false
+            },
+            .Up => {
+                for i in 0..b.selections.len {
+                    p := b.selections[i].head
+                    if p.line > 0 {
+                        vis := buf.visual_col(b.line_at(p.line), p.col, self.tab_width)
+                        nc := buf.byte_col_from_visual(b.line_at(p.line - 1), vis, self.tab_width)
+                        b.selections[i] = buf.Selection::point(buf.Pos { line: p.line - 1, col: nc })
+                    }
+                }
+                self.completion.active = false
+            },
+            .Down => {
+                for i in 0..b.selections.len {
+                    p := b.selections[i].head
+                    if p.line + 1 < b.line_count() {
+                        vis := buf.visual_col(b.line_at(p.line), p.col, self.tab_width)
+                        nc := buf.byte_col_from_visual(b.line_at(p.line + 1), vis, self.tab_width)
+                        b.selections[i] = buf.Selection::point(buf.Pos { line: p.line + 1, col: nc })
+                    }
+                }
+                self.completion.active = false
+            },
+            .Home => {
+                for i in 0..b.selections.len {
+                    r := b.selections[i].head.line
+                    b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: 0 })
+                }
+                self.completion.active = false
+            },
+            .End => {
+                for i in 0..b.selections.len {
+                    r := b.selections[i].head.line
+                    b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: b.line_at(r).len })
+                }
+                self.completion.active = false
+            },
+            .Char(ch) => {
+                if !ev.ctrl && !ev.alt {
+                    if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
+                    if self.auto_pairs && try_auto_pair(b, ch) {
+                        if self.completion.active { self.filter_completion() }
+                    } else {
+                        b.insert_char_all(ch)
+                        is_id := (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_`
+                        if ch == `.` || ch == `:` {
+                            self.request_completion()
+                        } else if self.completion.active {
+                            self.filter_completion()
+                        } else if is_id && self.lsp_client.is_running() && self.lsp_client.initialized {
+                            (_, pref) := self.word_prefix_at_cursor()
+                            if pref.len >= 2 {
+                                self.request_completion()
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        cur := self.buffers[self.active_buf].cursor()
+        self.buffers[self.active_buf].preferred_vis_col = buf.visual_col(self.buffers[self.active_buf].line_at(cur.line), cur.col, self.tab_width)
+    }
+
+    pub fn handle_prompt_key(&mut self, ev: term.KeyEvent) {
+        if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
+            self.cmd_input = ""
+            self.cmd_cursor = 0
+            self.mode = .Normal
+            return
+        }
+        if ev.key == .Enter {
+            input := self.cmd_input.clone()
+            cur_mode := self.mode
+            self.cmd_input = ""
+            self.cmd_cursor = 0
+            self.mode = .Normal
+            match cur_mode {
+                .Command => { self.execute_command(input.as_str()) },
+                .SearchForward => { self.run_search(input.as_str(), true, true) },
+                .SearchBackward => { self.run_search(input.as_str(), false, true) },
+                .SelectMatches => { self.select_matches_in_selections(input.as_str()) },
+                .SplitSelection => { self.split_selections_by(input.as_str()) },
+                _ => {},
+            }
+            return
+        }
+        if ev.key == .Backspace {
+            if self.cmd_cursor > 0 {
+                prev_c := buf.prev_char_col(self.cmd_input.as_str(), self.cmd_cursor)
+                s := self.cmd_input.as_str()
+                self.cmd_input = f"{&s[0..prev_c]}{&s[self.cmd_cursor..s.len]}"
+                self.cmd_cursor = prev_c
+            } else if self.cmd_input.len == 0 {
+                self.mode = .Normal
+            }
+            return
+        }
+        if ev.key == .Left {
+            self.cmd_cursor = buf.prev_char_col(self.cmd_input.as_str(), self.cmd_cursor)
+            return
+        }
+        if ev.key == .Right {
+            self.cmd_cursor = buf.next_char_col(self.cmd_input.as_str(), self.cmd_cursor)
+            return
+        }
+        if ev.key == .Home { self.cmd_cursor = 0; return }
+        if ev.key == .End { self.cmd_cursor = self.cmd_input.len; return }
+        match ev.key {
+            .Char(ch) => {
+                if !ev.ctrl && !ev.alt {
+                    ins := ch.str()
+                    s := self.cmd_input.as_str()
+                    self.cmd_input = f"{&s[0..self.cmd_cursor]}{ins}{&s[self.cmd_cursor..s.len]}"
+                    self.cmd_cursor += ins.len
+                }
+            },
+            _ => {},
+        }
+    }
+
+    pub fn handle_picker_key(&mut self, ev: term.KeyEvent) {
+        if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
+            mut is_themes := false
+            match &self.picker {
+                .Some(p) => { is_themes = p.kind == .Themes },
+                .None => {},
+            }
+            self.picker = .None
+            self.mode = .Normal
+            self.preview.lines.clear()
+            if is_themes {
+                self.theme_id = self.prev_theme_id
+            }
+            return
+        }
+        if ev.key == .Enter {
+            self.confirm_picker()
+            return
+        }
+        if ev.key == .Down || (ev.ctrl && ev.key == .Char(`n`)) || (ev.ctrl && ev.key == .Char(`j`)) {
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.filtered.len > 0 {
+                        p.selected = (p.selected + 1) % p.filtered.len
+                    }
+                },
+                .None => {},
+            }
+            self.apply_picker_live_preview()
+            self.update_picker_preview()
+            return
+        }
+        if ev.key == .Up || (ev.ctrl && ev.key == .Char(`p`)) || (ev.ctrl && ev.key == .Char(`k`)) {
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.filtered.len > 0 {
+                        n := p.filtered.len
+                        p.selected = (p.selected + n - 1) % n
+                    }
+                },
+                .None => {},
+            }
+            self.apply_picker_live_preview()
+            self.update_picker_preview()
+            return
+        }
+        if ev.key == .Backspace {
+            mut changed := false
+            match &mut self.picker {
+                .Some(p) => {
+                    if p.query.len > 0 {
+                        prev_c := buf.prev_char_col(p.query.as_str(), p.query.len)
+                        p.query = p.query[0..prev_c]
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            if changed { self.update_picker_filter() }
+            return
+        }
+        match ev.key {
+            .Char(ch) => {
+                if !ev.ctrl && !ev.alt {
+                    mut changed := false
+                    match &mut self.picker {
+                        .Some(p) => {
+                            p.query += ch.str()
+                            p.selected = 0
+                            changed = true
+                        },
+                        .None => {},
+                    }
+                    if changed { self.update_picker_filter() }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    pub fn handle_mouse(&mut self, ev: term.MouseEvent) {
+        if self.mode == .Picker { return }
+        match ev.kind {
+            .ScrollUp => {
+                b := &mut self.buffers[self.active_buf]
+                b.scroll_y -= 3
+                if b.scroll_y < 0 { b.scroll_y = 0 }
+            },
+            .ScrollDown => {
+                b := &mut self.buffers[self.active_buf]
+                b.scroll_y += 3
+                max_sy := if b.line_count() > 1 { b.line_count() - 1 } else { 0 }
+                if b.scroll_y > max_sy { b.scroll_y = max_sy }
+            },
+            .LeftDown => {
+                if ev.row == 0 {
+                    // Clicking tab bar cycles buffers when multiple open
+                    if self.buffers.len > 1 { self.next_buffer() }
+                    return
+                }
+                vh := self.viewport_height()
+                if ev.row >= 1 && ev.row <= vh {
+                    sw := self.sidebar_width()
+                    if sw > 0 && ev.col < sw {
+                        idx := self.tree.scroll_y + (ev.row - 1)
+                        if idx >= 0 && idx < self.tree.nodes.len {
+                            self.tree.selected = idx
+                            self.mode = .Tree
+                            self.activate_tree_selected()
+                        }
+                        return
+                    }
+                    gw := self.gutter_width()
+                    tw := self.tab_width
+                    b := &mut self.buffers[self.active_buf]
+                    line_idx := b.scroll_y + (ev.row - 1)
+                    if line_idx >= 0 && line_idx < b.line_count() {
+                        local_col := ev.col - sw
+                        vis_x := b.scroll_x + (if local_col > gw { local_col - gw } else { 0 })
+                        col_idx := buf.byte_col_from_visual(b.line_at(line_idx), vis_x, tw)
+                        pos := b.clamp_pos(buf.Pos { line: line_idx, col: col_idx }, self.mode == .Insert || self.keymap == .Helix)
+                        b.set_primary_cursor(pos)
+                        b.preferred_vis_col = vis_x
+                        self.mode = .Normal
+                        self.dismiss_popups()
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}

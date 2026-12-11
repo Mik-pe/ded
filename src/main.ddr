@@ -1,0 +1,368 @@
+capability filesystem, process, stdio, unsafe
+
+import .config as cfg
+import .dispatch as dispatch
+import .editor as ed_mod
+import .image as img
+import .layout as layout
+import .render as render
+import .term as term
+import .theme as theme
+import std.text as text
+import std.time as time
+import sys
+
+const DED_VERSION: string = "ded 0.1.0 (written in Dunder 2.6.0)"
+
+const HELP_TEXT: string = """
+ded — Terminal-first modal code editor written in Dunder
+
+Usage:
+  ded [OPTIONS] [FILE ...]
+
+Options:
+  -k, --keymap <vim|helix>        Initial keymap mode (default: vim or config.toml)
+      --vim                       Start in Vim keymap
+      --helix                     Start in Helix keymap
+      --theme <name>              Initial color theme (e.g. mocha, tokyo, gruvbox, nord, latte)
+      --ligatures <font|unicode|off>
+                                  Ligature rendering mode (default: font)
+      --cursor <block|auto|bar|underline>
+                                  Cursor shape (default: block)
+      --layout <auto|us|se|no|de|fr|es|uk|colemak|dvorak>
+                                  Keyboard layout (default: auto OS/locale)
+      --images <auto|kitty|blocks|off>
+                                  Image viewer protocol (default: auto)
+      --lsp <command>             Override LSP server command
+      --no-lsp                    Disable Language Server integration
+  -V, --version                   Print version and exit
+  -h, --help                      Print help and exit
+
+Runtime Shortcuts & Config (~/.config/ded/config.toml):
+  Ctrl+p / F1 / Space P     Open Command Palette
+  Ctrl+b / Space e          Toggle File Explorer sidebar
+  Space f / Space g         Fuzzy Files / Live Workspace Grep (with split preview)
+  Space T / :theme          Open live-preview Theme Picker
+  Space L / :layout         Keyboard layout & OS locale picker
+  Space c / gcc             Toggle language-aware line comments
+  Ctrl+n / C / Alt+C        Multi-cursor: next occurrence / cursor below / above
+  :set ligatures=unicode|font|off   :set cursor=block|auto   :set images=auto|kitty|blocks
+  :locale   :config save   :help   :q
+"""
+
+fn parse_keymap_name(s: &str) -> Option<ed_mod.KeymapMode> {
+    if s == "vim" { return .Some(.Vim) }
+    if s == "helix" || s == "hx" { return .Some(.Helix) }
+    .None
+}
+
+fn main() -> i32 {
+    user_cfg := cfg.load_user_config()
+    mut keymap := match parse_keymap_name(user_cfg.keymap.as_str()) {
+        .Some(km) => km,
+        .None => ed_mod.KeymapMode.Vim,
+    }
+    mut theme_id := match theme.find_theme(user_cfg.theme.as_str()) {
+        .Some(tid) => tid,
+        .None => theme.ThemeId.CatppuccinMocha,
+    }
+    mut ligatures := user_cfg.ligatures
+    mut cursor_mode := user_cfg.cursor
+    mut kbd_layout := user_cfg.keyboard_layout
+    mut img_proto := user_cfg.images
+    mut lsp_enabled := true
+    mut lsp_override := ""
+    mut files: []string = []
+    mut after_dd := false
+
+    argc := sys.arg_count()
+    mut i := 1
+    while i < argc {
+        arg := sys.arg(i)
+        if after_dd {
+            files.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            _ := term.write_stdout_str(HELP_TEXT.as_str())
+            return 0
+        }
+        if arg == "-V" || arg == "--version" {
+            _ := term.write_stdout_str(f"{DED_VERSION}\n".as_str())
+            return 0
+        }
+        if arg == "--vim" {
+            keymap = .Vim
+            i += 1
+            continue
+        }
+        if arg == "--helix" || arg == "--hx" {
+            keymap = .Helix
+            i += 1
+            continue
+        }
+        if arg == "--no-lsp" {
+            lsp_enabled = false
+            i += 1
+            continue
+        }
+        if arg == "--theme" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --theme requires a theme name")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match theme.find_theme(val.as_str()) {
+                .Some(tid) => { theme_id = tid },
+                .None => {
+                    _ := sys.eprint(f"ded: unknown theme '{val}'")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--theme=") {
+            val := &arg[8..arg.len]
+            match theme.find_theme(val) {
+                .Some(tid) => { theme_id = tid },
+                .None => {
+                    _ := sys.eprint(f"ded: unknown theme '{val}'")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "-k" || arg == "--keymap" {
+            if i + 1 >= argc {
+                _ := sys.eprint(f"ded: {arg} requires 'vim' or 'helix'")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match parse_keymap_name(val.as_str()) {
+                .Some(km) => { keymap = km },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid keymap '{val}' (expected vim or helix)")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--keymap=") {
+            val := &arg[9..arg.len]
+            match parse_keymap_name(val) {
+                .Some(km) => { keymap = km },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid keymap '{val}' (expected vim or helix)")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "--ligatures" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --ligatures requires font, unicode, or off")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match cfg.parse_ligature_mode(val.as_str()) {
+                .Some(lm) => { ligatures = lm },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid ligatures mode '{val}' (expected font, unicode, or off)")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--ligatures=") {
+            val := &arg[12..arg.len]
+            match cfg.parse_ligature_mode(val) {
+                .Some(lm) => { ligatures = lm },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid ligatures mode '{val}' (expected font, unicode, or off)")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "--cursor" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --cursor requires block, auto, bar, or underline")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match cfg.parse_cursor_mode(val.as_str()) {
+                .Some(cm) => { cursor_mode = cm },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid cursor mode '{val}' (expected block, auto, bar, or underline)")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--cursor=") {
+            val := &arg[9..arg.len]
+            match cfg.parse_cursor_mode(val) {
+                .Some(cm) => { cursor_mode = cm },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid cursor mode '{val}' (expected block, auto, bar, or underline)")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "--layout" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --layout requires auto, us, se, no, de, fr, es, uk, colemak, or dvorak")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match layout.parse_layout(val.as_str()) {
+                .Some(lm) => { kbd_layout = lm },
+                .None => {
+                    _ := sys.eprint(f"ded: unknown keyboard layout '{val}'")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--layout=") {
+            val := &arg[9..arg.len]
+            match layout.parse_layout(val) {
+                .Some(lm) => { kbd_layout = lm },
+                .None => {
+                    _ := sys.eprint(f"ded: unknown keyboard layout '{val}'")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "--images" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --images requires auto, kitty, blocks, or off")
+                return 1
+            }
+            val := sys.arg(i + 1)
+            match img.parse_image_protocol(val.as_str()) {
+                .Some(ip) => { img_proto = ip },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid image mode '{val}' (expected auto, kitty, blocks, or off)")
+                    return 1
+                },
+            }
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--images=") {
+            val := &arg[9..arg.len]
+            match img.parse_image_protocol(val) {
+                .Some(ip) => { img_proto = ip },
+                .None => {
+                    _ := sys.eprint(f"ded: invalid image mode '{val}' (expected auto, kitty, blocks, or off)")
+                    return 1
+                },
+            }
+            i += 1
+            continue
+        }
+        if arg == "--lsp" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --lsp requires a command")
+                return 1
+            }
+            lsp_override = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--lsp=") {
+            lsp_override = arg[6..arg.len]
+            i += 1
+            continue
+        }
+        if arg.len > 1 && arg[0] == b'-' {
+            _ := sys.eprint(f"ded: unknown option '{arg}' (try --help)")
+            return 1
+        }
+        files.push(arg.clone())
+        i += 1
+    }
+
+    mut terminal := match term.Terminal::enter() {
+        .Ok(t) => t,
+        .Err(e) => {
+            _ := sys.eprint(f"ded: failed to initialize terminal: {e}")
+            return 1
+        },
+    }
+    defer { terminal.leave() }
+
+    mut ed := ed_mod.Editor::new(keymap, lsp_enabled, lsp_override, &files)
+    ed.apply_config(&user_cfg)
+    ed.keymap = keymap
+    ed.theme_id = theme_id
+    ed.prev_theme_id = theme_id
+    ed.ligatures = ligatures
+    ed.cursor_mode = cursor_mode
+    ed.keyboard_layout = kbd_layout
+    ed.image_protocol = img_proto
+    ed.kitty_supported = terminal.kitty_graphics || img.detect_kitty_graphics()
+    defer { ed.lsp_client.stop() }
+
+    sz := term.Terminal::size()
+    ed.term_cols = sz.cols
+    ed.term_rows = sz.rows
+    ed.ensure_cursor_visible()
+
+    // Draw initial frame
+    init_frame := render.render_frame(&mut ed)
+    _ := term.write_stdout(&init_frame)
+
+    mut last_tick_ms := time.monotonic_ms()
+    while !ed.should_quit {
+        mut dirty_render := false
+
+        cur_sz := term.Terminal::size()
+        if cur_sz.cols != ed.term_cols || cur_sz.rows != ed.term_rows {
+            ed.term_cols = cur_sz.cols
+            ed.term_rows = cur_sz.rows
+            ed.ensure_cursor_visible()
+            dirty_render = true
+        }
+
+        lsp_fd := ed.lsp_client.stdout_fd()
+        (ev, lsp_ready) := terminal.poll_stdin_and_lsp(lsp_fd, 50)
+        if dispatch.handle_event(&mut ed, ev) {
+            dirty_render = true
+        }
+
+        now := time.monotonic_ms()
+        if lsp_ready || now - last_tick_ms >= 50 {
+            last_tick_ms = now
+            if ed.tick_lsp() {
+                dirty_render = true
+            }
+        }
+
+        if dirty_render && !ed.should_quit {
+            frame := render.render_frame(&mut ed)
+            _ := term.write_stdout(&frame)
+        }
+    }
+
+    0
+}

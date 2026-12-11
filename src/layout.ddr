@@ -1,0 +1,312 @@
+capability process
+
+import std.process as proc
+import std.text as text
+
+@derive(Eq)
+pub enum KeyboardLayout {
+    Auto,
+    Us,
+    Se,
+    NoDk,
+    De,
+    Fr,
+    Es,
+    Uk,
+    Colemak,
+    Dvorak,
+}
+
+pub struct LayoutMeta {
+    id: KeyboardLayout,
+    name: string,
+    code: string,
+    desc: string,
+}
+
+pub struct LocaleInfo {
+    lang: string,
+    lc_ctype: string,
+    os_name: string,
+    input_source: string,
+    detected_layout: KeyboardLayout,
+}
+
+pub fn all_layouts() -> []LayoutMeta {
+    [
+        LayoutMeta { id: .Auto, name: "auto", code: "AUTO", desc: "Auto-detect from OS keyboard & locale" },
+        LayoutMeta { id: .Us, name: "us", code: "US", desc: "US ANSI QWERTY (standard)" },
+        LayoutMeta { id: .Se, name: "se", code: "SE", desc: "Swedish / Finnish ISO (ö/Ö/å/ä + Option)" },
+        LayoutMeta { id: .NoDk, name: "no", code: "NO", desc: "Norwegian / Danish ISO (ø/Ø/å/æ)" },
+        LayoutMeta { id: .De, name: "de", code: "DE", desc: "German QWERTZ (ö/Ö/ü/ä)" },
+        LayoutMeta { id: .Fr, name: "fr", code: "FR", desc: "French AZERTY (ù/^/$)" },
+        LayoutMeta { id: .Es, name: "es", code: "ES", desc: "Spanish ISO (ñ/Ñ/´/+)" },
+        LayoutMeta { id: .Uk, name: "uk", code: "UK", desc: "UK ISO QWERTY" },
+        LayoutMeta { id: .Colemak, name: "colemak", code: "CMK", desc: "Colemak layout" },
+        LayoutMeta { id: .Dvorak, name: "dvorak", code: "DVK", desc: "Dvorak layout" },
+    ]
+}
+
+pub fn parse_layout(s: &str) -> Option<KeyboardLayout> {
+    if s == "auto" { return .Some(.Auto) }
+    if s == "us" || s == "ansi" || s == "qwerty" { return .Some(.Us) }
+    if s == "se" || s == "sv" || s == "fi" || s == "swedish" || s == "finnish" { return .Some(.Se) }
+    if s == "no" || s == "dk" || s == "nodk" || s == "nb" || s == "nn" || s == "da" || s == "norwegian" || s == "danish" { return .Some(.NoDk) }
+    if s == "de" || s == "qwertz" || s == "german" { return .Some(.De) }
+    if s == "fr" || s == "azerty" || s == "french" { return .Some(.Fr) }
+    if s == "es" || s == "spanish" { return .Some(.Es) }
+    if s == "uk" || s == "gb" || s == "british" { return .Some(.Uk) }
+    if s == "colemak" || s == "cmk" { return .Some(.Colemak) }
+    if s == "dvorak" || s == "dvk" { return .Some(.Dvorak) }
+    .None
+}
+
+pub fn layout_name(l: KeyboardLayout) -> string {
+    match l {
+        .Auto => "auto",
+        .Us => "us",
+        .Se => "se",
+        .NoDk => "no",
+        .De => "de",
+        .Fr => "fr",
+        .Es => "es",
+        .Uk => "uk",
+        .Colemak => "colemak",
+        .Dvorak => "dvorak",
+    }
+}
+
+pub fn layout_short(l: KeyboardLayout) -> string {
+    match l {
+        .Auto => "AUTO",
+        .Us => "US",
+        .Se => "SE",
+        .NoDk => "NO",
+        .De => "DE",
+        .Fr => "FR",
+        .Es => "ES",
+        .Uk => "UK",
+        .Colemak => "CMK",
+        .Dvorak => "DVK",
+    }
+}
+
+fn trim_ws(s: &str) -> string {
+    mut start := 0
+    while start < s.len && (s[start] == b' ' || s[start] == b'\t' || s[start] == b'\r' || s[start] == b'\n') {
+        start += 1
+    }
+    mut end := s.len
+    while end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t' || s[end - 1] == b'\r' || s[end - 1] == b'\n') {
+        end -= 1
+    }
+    (&s[start..end]).str()
+}
+
+fn run_quick(prog: &str, move args: []string) -> string {
+    mut cmd := proc.Command::new(prog.str(), move args)
+    cmd.set_stdio(.Null, .Pipe, .Null)
+    cmd.set_timeout(350)
+    out := cmd.exec()
+    if !out.succeeded() { return "" }
+    trim_ws(out.stdout_text().as_str())
+}
+
+fn extract_macos_input_name(raw: &str) -> string {
+    // Parse last "KeyboardLayout Name" = ...; line from defaults output
+    mut best := ""
+    mut s := 0
+    mut i := 0
+    while i <= raw.len {
+        if i == raw.len || raw[i] == b'\n' {
+            line := trim_ws(&raw[s..i])
+            if text.contains_ignore_ascii_case(line.as_str(), "KeyboardLayout Name") ||
+                text.contains_ignore_ascii_case(line.as_str(), "BundleID") {
+                mut eq := -1
+                for k in 0..line.len {
+                    if line[k] == b'=' { eq = k; break }
+                }
+                if eq >= 0 {
+                    mut v := trim_ws(&line[(eq + 1)..line.len])
+                    if v.len > 0 && v[v.len - 1] == b';' {
+                        v = trim_ws(&v[0..(v.len - 1)])
+                    }
+                    if v.len >= 2 && v[0] == b'"' && v[v.len - 1] == b'"' {
+                        v = (&v[1..(v.len - 1)]).str()
+                    }
+                    if v.len > 0 { best = v }
+                }
+            }
+            s = i + 1
+        }
+        i += 1
+    }
+    best
+}
+
+fn extract_linux_xkb(raw: &str) -> string {
+    mut s := 0
+    mut i := 0
+    while i <= raw.len {
+        if i == raw.len || raw[i] == b'\n' {
+            line := trim_ws(&raw[s..i])
+            if text.starts_with_ignore_ascii_case(line.as_str(), "layout:") {
+                return trim_ws(&line[7..line.len])
+            }
+            if text.contains_ignore_ascii_case(line.as_str(), "X11 Layout:") {
+                mut c := -1
+                for k in 0..line.len {
+                    if line[k] == b':' { c = k; break }
+                }
+                if c >= 0 { return trim_ws(&line[(c + 1)..line.len]) }
+            }
+            s = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn infer_layout_from_hint(hint: &str) -> Option<KeyboardLayout> {
+    if hint.len == 0 { return .None }
+    if text.contains_ignore_ascii_case(hint, "colemak") { return .Some(.Colemak) }
+    if text.contains_ignore_ascii_case(hint, "dvorak") { return .Some(.Dvorak) }
+    if text.contains_ignore_ascii_case(hint, "swedish") || text.contains_ignore_ascii_case(hint, "finnish") ||
+        text.starts_with_ignore_ascii_case(hint, "sv_") || text.starts_with_ignore_ascii_case(hint, "sv-") ||
+        text.starts_with_ignore_ascii_case(hint, "fi_") || text.starts_with_ignore_ascii_case(hint, "se") ||
+        hint == "sv" || hint == "fi" {
+        return .Some(.Se)
+    }
+    if text.contains_ignore_ascii_case(hint, "norwegian") || text.contains_ignore_ascii_case(hint, "danish") ||
+        text.starts_with_ignore_ascii_case(hint, "nb_") || text.starts_with_ignore_ascii_case(hint, "nn_") ||
+        text.starts_with_ignore_ascii_case(hint, "da_") || text.starts_with_ignore_ascii_case(hint, "no") ||
+        text.starts_with_ignore_ascii_case(hint, "dk") {
+        return .Some(.NoDk)
+    }
+    if text.contains_ignore_ascii_case(hint, "german") || text.contains_ignore_ascii_case(hint, "austrian") ||
+        text.contains_ignore_ascii_case(hint, "swiss") || text.starts_with_ignore_ascii_case(hint, "de_") ||
+        text.starts_with_ignore_ascii_case(hint, "de-") || hint == "de" || hint == "ch" {
+        return .Some(.De)
+    }
+    if text.contains_ignore_ascii_case(hint, "french") || text.contains_ignore_ascii_case(hint, "azerty") ||
+        text.starts_with_ignore_ascii_case(hint, "fr_") || text.starts_with_ignore_ascii_case(hint, "fr-") ||
+        hint == "fr" {
+        return .Some(.Fr)
+    }
+    if text.contains_ignore_ascii_case(hint, "spanish") || text.starts_with_ignore_ascii_case(hint, "es_") ||
+        text.starts_with_ignore_ascii_case(hint, "es-") || hint == "es" {
+        return .Some(.Es)
+    }
+    if text.contains_ignore_ascii_case(hint, "british") || text.starts_with_ignore_ascii_case(hint, "en_gb") ||
+        hint == "gb" || hint == "uk" {
+        return .Some(.Uk)
+    }
+    if text.contains_ignore_ascii_case(hint, "u.s.") || text.starts_with_ignore_ascii_case(hint, "en_us") ||
+        hint == "us" || hint == "ABC" {
+        return .Some(.Us)
+    }
+    .None
+}
+
+pub fn detect_system_locale() -> LocaleInfo {
+    lang := proc.env("LANG").unwrap_or("")
+    lc_all := proc.env("LC_ALL").unwrap_or("")
+    lc_ct := proc.env("LC_CTYPE").unwrap_or("")
+    eff_ct := if lc_all.len > 0 { lc_all } else if lc_ct.len > 0 { lc_ct } else { lang.clone() }
+
+    uname := run_quick("uname", ["-s"])
+    os_name := if uname == "Darwin" { "macOS" } else if uname.len > 0 { uname } else { "POSIX" }
+
+    mut input_src := ""
+    if os_name == "macOS" {
+        home := proc.env("HOME").unwrap_or("")
+        plist := if home.len > 0 { f"{home}/Library/Preferences/com.apple.HIToolbox.plist" } else { "com.apple.HIToolbox.plist" }
+        raw_hi := run_quick("defaults", ["read", plist, "AppleSelectedInputSources"])
+        parsed_hi := extract_macos_input_name(raw_hi.as_str())
+        if parsed_hi.len > 0 {
+            input_src = parsed_hi
+        } else {
+            input_src = run_quick("defaults", ["read", "-g", "AppleLocale"])
+        }
+    } else {
+        xkb := proc.env("XKB_DEFAULT_LAYOUT").unwrap_or("")
+        if xkb.len > 0 {
+            input_src = xkb
+        } else {
+            qm := run_quick("setxkbmap", ["-query"])
+            lx := extract_linux_xkb(qm.as_str())
+            if lx.len > 0 {
+                input_src = lx
+            } else {
+                lc := run_quick("localectl", ["status"])
+                input_src = extract_linux_xkb(lc.as_str())
+            }
+        }
+    }
+
+    mut det := KeyboardLayout.Us
+    if .Some(l1) := infer_layout_from_hint(input_src.as_str()) {
+        det = l1
+    } else if .Some(l2) := infer_layout_from_hint(eff_ct.as_str()) {
+        det = l2
+    } else if .Some(l3) := infer_layout_from_hint(lang.as_str()) {
+        det = l3
+    }
+
+    LocaleInfo {
+        lang: if lang.len > 0 { lang } else { "(unset)" },
+        lc_ctype: if eff_ct.len > 0 { eff_ct } else { "(unset)" },
+        os_name: os_name,
+        input_source: if input_src.len > 0 { input_src } else { "(default)" },
+        detected_layout: det,
+    }
+}
+
+pub fn resolve_layout(configured: KeyboardLayout, info: &LocaleInfo) -> KeyboardLayout {
+    if configured == .Auto {
+        return info.detected_layout
+    }
+    configured
+}
+
+/// Maps locale-specific ISO punctuation keys in Normal/Visual/Select mode
+/// onto standard Helix/Vim symbols (`[`, `]`, `;`, `…`).
+pub fn normalize_normal_key(layout: KeyboardLayout, ch: rune) -> rune {
+    match layout {
+        .Se => match ch {
+            `ö` => `;`,
+            `Ö` => `…`,
+            `å` => `[`,
+            `ä` => `]`,
+            _ => ch,
+        },
+        .NoDk => match ch {
+            `ø` => `;`,
+            `Ø` => `…`,
+            `å` => `[`,
+            `æ` => `]`,
+            _ => ch,
+        },
+        .De => match ch {
+            `ö` => `;`,
+            `Ö` => `…`,
+            `ü` => `[`,
+            `ä` => `]`,
+            _ => ch,
+        },
+        .Fr => match ch {
+            `ù` => `;`,
+            `^` => `[`,
+            `$` => `]`,
+            _ => ch,
+        },
+        .Es => match ch {
+            `ñ` => `;`,
+            `Ñ` => `…`,
+            `´` => `[`,
+            `+` => `]`,
+            _ => ch,
+        },
+        _ => ch,
+    }
+}

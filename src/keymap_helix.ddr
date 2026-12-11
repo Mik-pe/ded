@@ -1,0 +1,906 @@
+capability filesystem, process, unsafe
+
+import .buffer as buf
+import .editor as ed_mod
+import .layout as layout
+import .term as term
+
+fn eff_count(ed: &mut ed_mod.Editor) -> i32 {
+    c := if ed.count > 0 { ed.count } else { 1 }
+    ed.count = 0
+    c
+}
+
+fn sel_effective_range(b: &buf.Buffer, sel: buf.Selection) -> (buf.Pos, buf.Pos) {
+    (s, e) := sel.ordered()
+    if s != e { return (s, e) }
+    line_s := b.line_at(s.line)
+    if s.col < line_s.len {
+        return (s, buf.Pos { line: s.line, col: buf.next_char_col(line_s, s.col) })
+    }
+    if s.line + 1 < b.line_count() {
+        return (s, buf.Pos { line: s.line + 1, col: 0 })
+    }
+    (s, s)
+}
+
+fn count_str_newlines(s: &str) -> i32 {
+    mut n := 0
+    for b in s.bytes() {
+        if b == b'\n' { n += 1 }
+    }
+    n
+}
+
+fn delete_selections(ed: &mut ed_mod.Editor, do_yank: bool, enter_insert: bool) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only {
+        ed.set_status("Buffer is read-only", true)
+        return
+    }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+
+    if do_yank {
+        mut yanked := ""
+        mut multi: []string = []
+        for i in 0..b.selections.len {
+            if i > 0 { yanked += "\n" }
+            (s, e) := sel_effective_range(b, b.selections[i])
+            part := b.text_in_range(s, e)
+            multi.push(part.clone())
+            yanked += part
+        }
+        ed.yank_text = yanked
+        ed.yank_multi = move multi
+        ed.yank_linewise = false
+    }
+
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        (s, e) := sel_effective_range(b, b.selections[idx])
+        line_diff := e.line - s.line
+        col_diff := if line_diff == 0 { e.col - s.col } else { 0 }
+        _ := b.delete_range(s, e)
+        b.selections[idx] = buf.Selection::point(s)
+        mut k := idx + 1
+        while k < b.selections.len {
+            if line_diff > 0 {
+                if b.selections[k].anchor.line == e.line {
+                    b.selections[k].anchor.col = b.selections[k].anchor.col - e.col + s.col
+                    b.selections[k].head.col = b.selections[k].head.col - e.col + s.col
+                }
+                b.selections[k].anchor.line -= line_diff
+                b.selections[k].head.line -= line_diff
+            } else if b.selections[k].anchor.line == s.line {
+                b.selections[k].anchor.col -= col_diff
+                b.selections[k].head.col -= col_diff
+            }
+            k += 1
+        }
+        idx -= 1
+    }
+    b.clamp_selections(true)
+    if enter_insert {
+        b.insert_grouping = true
+        ed.dismiss_popups()
+        ed.mode = .Insert
+    } else {
+        ed.mode = .Normal
+    }
+}
+
+fn yank_selections(ed: &mut ed_mod.Editor) {
+    b := &ed.buffers[ed.active_buf]
+    mut yanked := ""
+    mut multi: []string = []
+    for i in 0..b.selections.len {
+        if i > 0 { yanked += "\n" }
+        (s, e) := sel_effective_range(b, b.selections[i])
+        part := b.text_in_range(s, e)
+        multi.push(part.clone())
+        yanked += part
+    }
+    ed.yank_text = yanked
+    ed.yank_multi = move multi
+    ed.yank_linewise = false
+    n := b.selections.len
+    if n > 1 {
+        ed.set_status(f"Yanked {n} selections", false)
+    } else {
+        ed.set_status("Yanked", false)
+    }
+}
+
+fn paste_selections(ed: &mut ed_mod.Editor, after: bool) {
+    if ed.yank_text.len == 0 { return }
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+    use_multi := ed.yank_multi.len == b.selections.len && b.selections.len > 1
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        txt := if use_multi { ed.yank_multi[idx].clone() } else { ed.yank_text.clone() }
+        (s, e) := sel_effective_range(b, b.selections[idx])
+        ins_pos := if after { e } else { s }
+        end_pos := b.insert_text_at(ins_pos, txt.as_str())
+        b.selections[idx] = buf.Selection { anchor: ins_pos, head: end_pos }
+
+        delta_lines := count_str_newlines(txt.as_str())
+        mut k := idx + 1
+        while k < b.selections.len {
+            if delta_lines != 0 {
+                b.selections[k].anchor.line += delta_lines
+                b.selections[k].head.line += delta_lines
+            } else if b.selections[k].anchor.line == ins_pos.line {
+                delta_col := end_pos.col - ins_pos.col
+                b.selections[k].anchor.col += delta_col
+                b.selections[k].head.col += delta_col
+            }
+            k += 1
+        }
+        idx -= 1
+    }
+    b.clamp_selections(true)
+}
+
+fn replace_with_yank(ed: &mut ed_mod.Editor) {
+    if ed.yank_text.len == 0 { return }
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+    use_multi := ed.yank_multi.len == b.selections.len && b.selections.len > 1
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        txt := if use_multi { ed.yank_multi[idx].clone() } else { ed.yank_text.clone() }
+        (s, e) := sel_effective_range(b, b.selections[idx])
+        end_pos := b.replace_range(s, e, txt.as_str())
+        b.selections[idx] = buf.Selection { anchor: s, head: end_pos }
+
+        delta_lines := count_str_newlines(txt.as_str()) - (e.line - s.line)
+        mut k := idx + 1
+        while k < b.selections.len {
+            if delta_lines != 0 {
+                b.selections[k].anchor.line += delta_lines
+                b.selections[k].head.line += delta_lines
+            } else if b.selections[k].anchor.line == e.line {
+                delta_col := end_pos.col - e.col
+                b.selections[k].anchor.col += delta_col
+                b.selections[k].head.col += delta_col
+            }
+            k += 1
+        }
+        idx -= 1
+    }
+    b.clamp_selections(true)
+}
+
+fn replace_chars_in_selections(ed: &mut ed_mod.Editor, ch: rune) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+    ch_str := ch.str()
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        (s, e) := sel_effective_range(b, b.selections[idx])
+        if s.line == e.line && e.col > s.col {
+            line_s := b.line_at(s.line)
+            mut count_chars := 0
+            mut c := s.col
+            while c < e.col && c < line_s.len {
+                c = buf.next_char_col(line_s, c)
+                count_chars += 1
+            }
+            mut rep := ""
+            for _ in 0..count_chars { rep += ch_str }
+            end_pos := b.replace_range(s, e, rep.as_str())
+            b.selections[idx] = buf.Selection { anchor: s, head: end_pos }
+        }
+        idx -= 1
+    }
+    b.clamp_selections(true)
+}
+
+fn toggle_case_selections(ed: &mut ed_mod.Editor) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+    mut idx := b.selections.len - 1
+    while idx >= 0 {
+        (s, e) := sel_effective_range(b, b.selections[idx])
+        if s.line == e.line && e.col > s.col {
+            txt := b.text_in_range(s, e)
+            mut toggled := ""
+            for byte_val in txt.bytes() {
+                if byte_val >= b'a' && byte_val <= b'z' {
+                    toggled += rune(i32(byte_val - 32)).str()
+                } else if byte_val >= b'A' && byte_val <= b'Z' {
+                    toggled += rune(i32(byte_val + 32)).str()
+                } else {
+                    toggled += rune(i32(byte_val)).str()
+                }
+            }
+            end_p := b.replace_range(s, e, toggled.as_str())
+            b.selections[idx] = buf.Selection { anchor: s, head: end_p }
+        }
+        idx -= 1
+    }
+}
+
+fn open_line_all(ed: &mut ed_mod.Editor, below: bool) {
+    if ed.buffers[ed.active_buf].read_only {
+        ed.set_status("Buffer is read-only", true)
+        return
+    }
+    ed.dismiss_popups()
+    b := &mut ed.buffers[ed.active_buf]
+    b.snapshot_undo()
+    b.dedup_sort_selections()
+
+    // Collect unique target lines in ascending order
+    mut unique_rows: []i32 = []
+    for sel in &b.selections {
+        r := sel.head.line
+        if unique_rows.len == 0 || unique_rows[unique_rows.len - 1] != r {
+            unique_rows.push(r)
+        }
+    }
+
+    mut new_sels: []buf.Selection = []
+    mut idx := unique_rows.len - 1
+    while idx >= 0 {
+        r := unique_rows[idx]
+        line_s := b.line_at(r)
+        line_len := line_s.len
+        last_b := if line_len > 0 { line_s[line_len - 1] } else { u8(0) }
+        mut ws := 0
+        while ws < line_len && (line_s[ws] == b' ' || line_s[ws] == b'\t') { ws += 1 }
+        mut indent := (&line_s[0..ws]).str()
+        if below {
+            if last_b == b'{' || last_b == b'(' || last_b == b'[' || last_b == b':' {
+                indent += "    "
+            }
+            ins := "\n" + indent
+            _ := b.insert_text_at(buf.Pos { line: r, col: line_len }, ins.as_str())
+            // Shift earlier recorded cursors down by 1
+            for k in 0..new_sels.len {
+                new_sels[k].anchor.line += 1
+                new_sels[k].head.line += 1
+            }
+            new_sels.push(buf.Selection::point(buf.Pos { line: r + 1, col: indent.len }))
+        } else {
+            ins := indent + "\n"
+            _ := b.insert_text_at(buf.Pos { line: r, col: 0 }, ins.as_str())
+            for k in 0..new_sels.len {
+                new_sels[k].anchor.line += 1
+                new_sels[k].head.line += 1
+            }
+            new_sels.push(buf.Selection::point(buf.Pos { line: r, col: indent.len }))
+        }
+        idx -= 1
+    }
+
+    // Reverse new_sels so they are ascending
+    mut asc: []buf.Selection = []
+    mut k := new_sels.len - 1
+    while k >= 0 {
+        asc.push(new_sels[k])
+        k -= 1
+    }
+    b.selections = move asc
+    b.primary = 0
+    b.insert_grouping = true
+    ed.mode = .Insert
+}
+
+fn indent_all_selections(ed: &mut ed_mod.Editor, indent: bool) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.read_only { ed.set_status("Buffer is read-only", true); return }
+    b.dedup_sort_selections()
+    mut min_line := b.line_count()
+    mut max_line := -1
+    // Indent each selection's distinct line range once
+    mut last_done := -1
+    for i in 0..b.selections.len {
+        (s, e) := b.selections[i].ordered()
+        mut start_r := s.line
+        mut end_r := if e.line > s.line && e.col == 0 { e.line - 1 } else { e.line }
+        if start_r <= last_done { start_r = last_done + 1 }
+        if end_r >= start_r {
+            if indent { b.indent_lines(start_r, end_r, ed.tab_width) }
+            else { b.dedent_lines(start_r, end_r, ed.tab_width) }
+            last_done = end_r
+            if start_r < min_line { min_line = start_r }
+            if end_r > max_line { max_line = end_r }
+        }
+    }
+    if max_line >= min_line {
+        b.clamp_selections(true)
+    }
+}
+
+fn move_selections_simple(ed: &mut ed_mod.Editor, ch: rune, cnt: i32) {
+    extending := ed.mode == .Select
+    tw := ed.tab_width
+    b := &mut ed.buffers[ed.active_buf]
+    for i in 0..b.selections.len {
+        mut h := b.selections[i].head
+        match ch {
+            `h` => {
+                line_s := b.line_at(h.line)
+                mut c := h.col
+                for _ in 0..cnt {
+                    if c <= 0 { break }
+                    c = buf.prev_char_col(line_s, c)
+                }
+                h = buf.Pos { line: h.line, col: c }
+            },
+            `l` => {
+                line_s := b.line_at(h.line)
+                mut c := h.col
+                for _ in 0..cnt {
+                    if c >= line_s.len { break }
+                    c = buf.next_char_col(line_s, c)
+                }
+                h = buf.Pos { line: h.line, col: c }
+            },
+            `j` => {
+                mut nr := h.line + cnt
+                if nr >= b.line_count() { nr = b.line_count() - 1 }
+                vis := if i == b.primary { b.preferred_vis_col } else { buf.visual_col(b.line_at(h.line), h.col, tw) }
+                nc := buf.byte_col_from_visual(b.line_at(nr), vis, tw)
+                h = b.clamp_pos(buf.Pos { line: nr, col: nc }, true)
+            },
+            `k` => {
+                mut nr := h.line - cnt
+                if nr < 0 { nr = 0 }
+                vis := if i == b.primary { b.preferred_vis_col } else { buf.visual_col(b.line_at(h.line), h.col, tw) }
+                nc := buf.byte_col_from_visual(b.line_at(nr), vis, tw)
+                h = b.clamp_pos(buf.Pos { line: nr, col: nc }, true)
+            },
+            _ => {},
+        }
+        if extending {
+            b.selections[i].head = h
+        } else {
+            b.selections[i] = buf.Selection::point(h)
+        }
+        if i == b.primary && (ch == `h` || ch == `l`) {
+            b.preferred_vis_col = buf.visual_col(b.line_at(h.line), h.col, tw)
+        }
+    }
+}
+
+fn move_selections_word(ed: &mut ed_mod.Editor, kind: rune, cnt: i32) {
+    extending := ed.mode == .Select
+    big := kind == `W` || kind == `B` || kind == `E`
+    b := &mut ed.buffers[ed.active_buf]
+    for i in 0..b.selections.len {
+        mut anchor := b.selections[i].anchor
+        mut head := b.selections[i].head
+        if !extending {
+            anchor = head
+        }
+        if kind == `w` || kind == `W` {
+            for _ in 0..cnt {
+                head = b.move_word_forward(head, big)
+            }
+        } else if kind == `b` || kind == `B` {
+            for _ in 0..cnt {
+                head = b.move_word_backward(head, big)
+            }
+        } else {
+            for _ in 0..cnt {
+                head = b.move_word_end(head, big)
+            }
+            el := b.line_at(head.line)
+            if head.col < el.len {
+                head = buf.Pos { line: head.line, col: buf.next_char_col(el, head.col) }
+            }
+        }
+        b.selections[i] = buf.Selection { anchor: anchor, head: head }
+    }
+    b.clamp_selections(true)
+    prim := b.cursor()
+    b.preferred_vis_col = buf.visual_col(b.line_at(prim.line), prim.col, ed.tab_width)
+}
+
+fn select_line_extend(ed: &mut ed_mod.Editor, cnt: i32) {
+    b := &mut ed.buffers[ed.active_buf]
+    for i in 0..b.selections.len {
+        (s, e) := b.selections[i].ordered()
+        is_full_line := s.col == 0 && (e.col == 0 || (e.line == b.line_count() - 1 && e.col == b.line_at(e.line).len))
+        if is_full_line && buf.pos_gt(e, s) {
+            mut target_line := e.line + (if e.col == 0 { cnt - 1 } else { cnt })
+            if target_line + 1 < b.line_count() {
+                b.selections[i] = buf.Selection { anchor: s, head: buf.Pos { line: target_line + 1, col: 0 } }
+            } else {
+                last_r := b.line_count() - 1
+                b.selections[i] = buf.Selection { anchor: s, head: buf.Pos { line: last_r, col: b.line_at(last_r).len } }
+            }
+        } else {
+            start_r := s.line
+            mut end_r := s.line + cnt - 1
+            if end_r >= b.line_count() { end_r = b.line_count() - 1 }
+            if end_r + 1 < b.line_count() {
+                b.selections[i] = buf.Selection { anchor: buf.Pos { line: start_r, col: 0 }, head: buf.Pos { line: end_r + 1, col: 0 } }
+            } else {
+                b.selections[i] = buf.Selection { anchor: buf.Pos { line: start_r, col: 0 }, head: buf.Pos { line: end_r, col: b.line_at(end_r).len } }
+            }
+        }
+    }
+}
+
+fn flip_all_selections(ed: &mut ed_mod.Editor) {
+    b := &mut ed.buffers[ed.active_buf]
+    for i in 0..b.selections.len {
+        b.selections[i].flip()
+    }
+}
+
+fn remove_primary_selection(ed: &mut ed_mod.Editor) {
+    b := &mut ed.buffers[ed.active_buf]
+    if b.selections.len > 1 {
+        _ := b.selections.remove(b.primary)
+        if b.primary >= b.selections.len { b.primary = b.selections.len - 1 }
+    }
+}
+
+fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
+    ed.pending = .None
+    match ch {
+        `e` => { ed.toggle_tree() },
+        `f` => { ed.open_file_picker() },
+        `g` => { ed.open_grep_picker("") },
+        `b` => { ed.open_buffer_picker() },
+        `P` | `?` => { ed.open_command_palette() },
+        `c` => { ed.toggle_comment() },
+        `y` => { ed.yank_to_clipboard() },
+        `p` => { ed.paste_from_clipboard() },
+        `d` => { ed.open_diag_picker() },
+        `s` => { ed.request_symbols() },
+        `T` => { ed.open_theme_picker() },
+        `L` => { ed.open_layout_picker() },
+        `k` => { ed.request_hover() },
+        `=` => { ed.request_formatting() },
+        `/` => {
+            ed.mode = .SearchForward
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `w` => { _ := ed.save_active("") },
+        _ => {},
+    }
+}
+
+fn handle_goto_key(ed: &mut ed_mod.Editor, ch: rune, cnt: i32, has_count: bool) {
+    ed.pending = .None
+    extending := ed.mode == .Select
+    match ch {
+        `g` => {
+            target_r := if has_count && cnt > 0 { cnt - 1 } else { 0 }
+            b := &mut ed.buffers[ed.active_buf]
+            pos := b.clamp_pos(buf.Pos { line: target_r, col: 0 }, true)
+            if extending {
+                b.selections[b.primary].head = pos
+            } else {
+                b.set_primary_cursor(pos)
+            }
+        },
+        `e` => {
+            b := &mut ed.buffers[ed.active_buf]
+            last_r := b.line_count() - 1
+            pos := buf.Pos { line: last_r, col: b.line_at(last_r).len }
+            if extending {
+                b.selections[b.primary].head = pos
+            } else {
+                b.set_primary_cursor(pos)
+            }
+        },
+        `h` => {
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                p := buf.Pos { line: b.selections[i].head.line, col: 0 }
+                if extending { b.selections[i].head = p } else { b.selections[i] = buf.Selection::point(p) }
+            }
+        },
+        `l` => {
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                p := buf.Pos { line: r, col: b.line_at(r).len }
+                if extending { b.selections[i].head = p } else { b.selections[i] = buf.Selection::point(p) }
+            }
+        },
+        `s` => {
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                p := buf.Pos { line: r, col: b.first_non_blank(r) }
+                if extending { b.selections[i].head = p } else { b.selections[i] = buf.Selection::point(p) }
+            }
+        },
+        `d` => { ed.request_definition() },
+        `r` => { ed.request_references() },
+        `n` => { ed.next_buffer() },
+        `p` => { ed.prev_buffer() },
+        _ => {},
+    }
+}
+
+pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
+    if ev.ctrl && ev.key == .Char(`s`) {
+        _ := ed.save_active("")
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`n`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.select_next_occurrence()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`o`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.jump_back()
+        return
+    }
+    if ev.key == .F(1) || (ev.ctrl && ev.key == .Char(`p`)) {
+        ed.pending = .None
+        ed.count = 0
+        ed.open_command_palette()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`b`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.toggle_tree()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`c`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.toggle_comment()
+        return
+    }
+    if ev.ctrl && ev.key == .Char(`i`) {
+        ed.pending = .None
+        ed.count = 0
+        ed.jump_forward()
+        return
+    }
+    if ev.ctrl && (ev.key == .Char(`d`) || ev.key == .Char(`u`) || ev.key == .Char(`f`)) {
+        vh := ed.viewport_height()
+        half := if vh > 2 { vh / 2 } else { 1 }
+        step := match ev.key {
+            .Char(`d`) => half,
+            .Char(`u`) => -half,
+            _ => vh,
+        }
+        move_selections_simple(ed, if step >= 0 { `j` } else { `k` }, if step >= 0 { step } else { -step })
+        return
+    }
+
+    if ev.key == .Escape {
+        ed.pending = .None
+        ed.count = 0
+        ed.dismiss_popups()
+        ed.mode = .Normal
+        return
+    }
+
+    if ev.alt {
+        match ev.key {
+            .Up => { ed.add_cursor_vertical(-1); return },
+            .Down => { ed.add_cursor_vertical(1); return },
+            _ => {},
+        }
+    }
+
+    match ev.key {
+        .Left => { cnt := eff_count(ed); move_selections_simple(ed, `h`, cnt); return },
+        .Right => { cnt := eff_count(ed); move_selections_simple(ed, `l`, cnt); return },
+        .Up => { cnt := eff_count(ed); move_selections_simple(ed, `k`, cnt); return },
+        .Down => { cnt := eff_count(ed); move_selections_simple(ed, `j`, cnt); return },
+        .Home => { handle_goto_key(ed, `h`, 1, false); return },
+        .End => { handle_goto_key(ed, `l`, 1, false); return },
+        .PageUp => { vh := ed.viewport_height(); move_selections_simple(ed, `k`, vh); return },
+        .PageDown => { vh := ed.viewport_height(); move_selections_simple(ed, `j`, vh); return },
+        _ => {},
+    }
+
+    raw_ch := match ev.key {
+        .Char(c) => c,
+        _ => { return },
+    }
+    if ev.ctrl { return }
+    ch := match ed.pending {
+        .ReplaceChar | .MatchInside | .MatchAround | .FindChar(_, _) => raw_ch,
+        _ => layout.normalize_normal_key(ed.effective_layout(), raw_ch),
+    }
+
+    // Alt-modified Helix commands (locale-aware via normalize_normal_key)
+    if ev.alt {
+        match ch {
+            `;` | `…` => { flip_all_selections(ed) },
+            `d` => { delete_selections(ed, false, false) },
+            `c` => { delete_selections(ed, false, true) },
+            `C` => { ed.add_cursor_vertical(-1) },
+            `s` => { ed.split_selections_on_newlines() },
+            `,` => { remove_primary_selection(ed) },
+            `[` => { ed.prev_buffer() },
+            `]` => { ed.next_buffer() },
+            _ => {},
+        }
+        return
+    }
+
+    // Pending prefixes
+    match ed.pending {
+        .Leader => { handle_leader_key(ed, ch); return },
+        .Goto => {
+            has_cnt := ed.count > 0
+            cnt := eff_count(ed)
+            handle_goto_key(ed, ch, cnt, has_cnt)
+            return
+        },
+        .Match => {
+            if ch == `m` {
+                ed.pending = .None
+                b := &mut ed.buffers[ed.active_buf]
+                cur := b.cursor()
+                if .Some(mp) := b.find_matching_bracket(cur) {
+                    if ed.mode == .Select {
+                        b.selections[b.primary].head = mp
+                    } else {
+                        b.set_primary_cursor(mp)
+                    }
+                }
+                return
+            }
+            if ch == `i` { ed.pending = .MatchInside; return }
+            if ch == `a` { ed.pending = .MatchAround; return }
+            ed.pending = .None
+            return
+        },
+        .MatchInside | .MatchAround => {
+            around := ed.pending == .MatchAround
+            ed.pending = .None
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                if .Some((s, e)) := b.find_text_object(b.selections[i].head, ch, around) {
+                    b.selections[i] = buf.Selection { anchor: s, head: e }
+                }
+            }
+            return
+        },
+        .FindChar(fwd, till) => {
+            ed.pending = .None
+            cnt := eff_count(ed)
+            ed.last_find = .Some((ch, fwd, till))
+            extending := ed.mode == .Select
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                cur := b.selections[i].head
+                if .Some(tp) := b.find_char_on_line(cur, ch, fwd, till, cnt) {
+                    end_p := if fwd {
+                        l := b.line_at(tp.line)
+                        if tp.col < l.len { buf.Pos { line: tp.line, col: buf.next_char_col(l, tp.col) } } else { tp }
+                    } else { tp }
+                    if extending {
+                        b.selections[i].head = end_p
+                    } else {
+                        b.selections[i] = buf.Selection { anchor: cur, head: end_p }
+                    }
+                }
+            }
+            return
+        },
+        .ReplaceChar => {
+            ed.pending = .None
+            replace_chars_in_selections(ed, ch)
+            return
+        },
+        .BracketPrev => {
+            ed.pending = .None
+            if ch == `d` { ed.jump_diagnostic(false) }
+            else if ch == `b` { ed.prev_buffer() }
+            return
+        },
+        .BracketNext => {
+            ed.pending = .None
+            if ch == `d` { ed.jump_diagnostic(true) }
+            else if ch == `b` { ed.next_buffer() }
+            return
+        },
+        _ => {},
+    }
+
+    // Numeric count
+    if ch >= `1` && ch <= `9` {
+        ed.count = ed.count * 10 + i32(ch) - i32(`0`)
+        return
+    }
+    if ch == `0` && ed.count > 0 {
+        ed.count = ed.count * 10
+        return
+    }
+
+    // Prefix triggers (locale-normalized for SE/NO/DE/FR/ES/etc.)
+    if ch == ` ` { ed.pending = .Leader; return }
+    if ch == `g` { ed.pending = .Goto; return }
+    if ch == `m` { ed.pending = .Match; return }
+    if ch == `r` { ed.pending = .ReplaceChar; return }
+    if ch == `[` { ed.pending = .BracketPrev; return }
+    if ch == `]` { ed.pending = .BracketNext; return }
+    if ch == `f` || ch == `F` || ch == `t` || ch == `T` {
+        ed.pending = .FindChar(ch == `f` || ch == `t`, ch == `t` || ch == `T`)
+        return
+    }
+
+    cnt := eff_count(ed)
+    match ch {
+        // macOS Option-composed / shifted locale aliases
+        `∂` => { delete_selections(ed, false, false) },
+        `ç` => { delete_selections(ed, false, true) },
+        `Ç` => { ed.add_cursor_vertical(-1) },
+        `ß` => { ed.split_selections_on_newlines() },
+        `…` => { flip_all_selections(ed) },
+        `≤` | `¸` => { remove_primary_selection(ed) },
+
+        `h` | `j` | `k` | `l` => { move_selections_simple(ed, ch, cnt) },
+        `w` | `W` | `b` | `B` | `e` | `E` => { move_selections_word(ed, ch, cnt) },
+        `x` => { select_line_extend(ed, cnt) },
+        `X` => {
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                (s, e) := b.selections[i].ordered()
+                end_r := e.line
+                if end_r + 1 < b.line_count() {
+                    b.selections[i] = buf.Selection { anchor: buf.Pos { line: s.line, col: 0 }, head: buf.Pos { line: end_r + 1, col: 0 } }
+                } else {
+                    b.selections[i] = buf.Selection { anchor: buf.Pos { line: s.line, col: 0 }, head: buf.Pos { line: end_r, col: b.line_at(end_r).len } }
+                }
+            }
+        },
+        `v` => {
+            ed.mode = if ed.mode == .Select { ed_mod.EditorMode.Normal } else { ed_mod.EditorMode.Select }
+        },
+        `;` => {
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                b.selections[i] = buf.Selection::point(b.selections[i].head)
+            }
+        },
+        `%` => {
+            b := &mut ed.buffers[ed.active_buf]
+            last_r := b.line_count() - 1
+            last_c := b.line_at(last_r).len
+            b.selections = [buf.Selection { anchor: buf.Pos { line: 0, col: 0 }, head: buf.Pos { line: last_r, col: last_c } }]
+            b.primary = 0
+        },
+        `C` => { ed.add_cursor_vertical(1) },
+        `,` => { ed.buffers[ed.active_buf].collapse_to_primary() },
+        `(` => { ed.cycle_primary_selection(-1) },
+        `)` => { ed.cycle_primary_selection(1) },
+        `&` => { ed.align_selections() },
+        `_` => { ed.trim_selections() },
+        `s` => {
+            ed.mode = .SelectMatches
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `S` => {
+            ed.mode = .SplitSelection
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `d` => { delete_selections(ed, true, false) },
+        `c` => { delete_selections(ed, true, true) },
+        `y` => { yank_selections(ed) },
+        `p` => { paste_selections(ed, true) },
+        `P` => { paste_selections(ed, false) },
+        `R` => { replace_with_yank(ed) },
+        `i` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                (s, _) := b.selections[i].ordered()
+                b.selections[i] = buf.Selection::point(s)
+            }
+            ed.mode = .Insert
+        },
+        `a` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                (_, e) := sel_effective_range(b, b.selections[i])
+                b.selections[i] = buf.Selection::point(e)
+            }
+            ed.mode = .Insert
+        },
+        `I` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: b.first_non_blank(r) })
+            }
+            ed.mode = .Insert
+        },
+        `A` => {
+            ed.dismiss_popups()
+            b := &mut ed.buffers[ed.active_buf]
+            for i in 0..b.selections.len {
+                r := b.selections[i].head.line
+                b.selections[i] = buf.Selection::point(buf.Pos { line: r, col: b.line_at(r).len })
+            }
+            ed.mode = .Insert
+        },
+        `o` => { open_line_all(ed, true) },
+        `O` => { open_line_all(ed, false) },
+        `u` => {
+            if !ed.buffers[ed.active_buf].undo() {
+                ed.set_status("Already at oldest change", false)
+            }
+        },
+        `U` => {
+            if !ed.buffers[ed.active_buf].redo() {
+                ed.set_status("Already at newest change", false)
+            }
+        },
+        `>` => { indent_all_selections(ed, true) },
+        `<` => { indent_all_selections(ed, false) },
+        `J` => {
+            b := &mut ed.buffers[ed.active_buf]
+            if b.read_only { ed.set_status("Buffer is read-only", true); return }
+            (s, e) := b.primary_sel().ordered()
+            b.join_lines(s.line, e.line)
+        },
+        `~` => { toggle_case_selections(ed) },
+        `:` => {
+            ed.mode = .Command
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `/` => {
+            ed.mode = .SearchForward
+            ed.cmd_input = ""
+            ed.cmd_cursor = 0
+            ed.dismiss_popups()
+        },
+        `n` => { ed.search_next(true) },
+        `N` => { ed.search_next(false) },
+        `*` => {
+            b := &ed.buffers[ed.active_buf]
+            (s, e) := sel_effective_range(b, b.primary_sel())
+            sel_txt := b.text_in_range(s, e)
+            q := if sel_txt.len > 0 && !sel_txt_has_nl(sel_txt.as_str()) {
+                sel_txt
+            } else {
+                b.word_at(b.cursor())
+            }
+            if q.len > 0 {
+                ed.run_search(q.as_str(), true, false)
+                ed.set_status(f"Search set: {q}", false)
+            }
+        },
+        `K` => { ed.request_hover() },
+        _ => {},
+    }
+}
+
+fn sel_txt_has_nl(s: &str) -> bool {
+    for b in s.bytes() {
+        if b == b'\n' { return true }
+    }
+    false
+}

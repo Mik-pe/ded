@@ -1,0 +1,206 @@
+capability filesystem, process
+
+import .image as img
+import .layout as layout
+import .theme as theme
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as proc
+import std.toml as toml
+import sys
+
+@derive(Eq)
+pub enum LigatureMode {
+    Font,
+    Unicode,
+    Off,
+}
+
+pub fn parse_ligature_mode(s: &str) -> Option<LigatureMode> {
+    if s == "font" { return .Some(.Font) }
+    if s == "unicode" || s == "uni" { return .Some(.Unicode) }
+    if s == "off" || s == "none" { return .Some(.Off) }
+    .None
+}
+
+pub fn ligature_mode_name(m: LigatureMode) -> string {
+    match m {
+        .Font => "font",
+        .Unicode => "unicode",
+        .Off => "off",
+    }
+}
+
+@derive(Eq)
+pub enum CursorMode {
+    Block,
+    Bar,
+    Underline,
+    Auto,
+}
+
+pub fn parse_cursor_mode(s: &str) -> Option<CursorMode> {
+    if s == "block" { return .Some(.Block) }
+    if s == "bar" || s == "beam" { return .Some(.Bar) }
+    if s == "underline" || s == "line" { return .Some(.Underline) }
+    if s == "auto" || s == "modal" { return .Some(.Auto) }
+    .None
+}
+
+pub fn cursor_mode_name(m: CursorMode) -> string {
+    match m {
+        .Block => "block",
+        .Bar => "bar",
+        .Underline => "underline",
+        .Auto => "auto",
+    }
+}
+
+pub struct Config {
+    keymap: string,
+    theme: string,
+    tab_width: i32,
+    line_numbers: bool,
+    relative_numbers: bool,
+    ligatures: LigatureMode,
+    cursor: CursorMode,
+    keyboard_layout: layout.KeyboardLayout,
+    images: img.ImageProtocol,
+    indent_guides: bool,
+    auto_pairs: bool,
+    lsp: bool,
+}
+
+impl Config {
+    pub fn defaults() -> Config {
+        Config {
+            keymap: "vim",
+            theme: theme.theme_name(.CatppuccinMocha),
+            tab_width: 4,
+            line_numbers: true,
+            relative_numbers: false,
+            ligatures: .Font,
+            cursor: .Block,
+            keyboard_layout: .Auto,
+            images: .Auto,
+            indent_guides: true,
+            auto_pairs: true,
+            lsp: true,
+        }
+    }
+
+    pub fn to_toml(&self) -> string {
+        lig := ligature_mode_name(self.ligatures)
+        cur := cursor_mode_name(self.cursor)
+        klay := layout.layout_name(self.keyboard_layout)
+        imode := img.image_protocol_name(self.images)
+        ln_s := if self.line_numbers { "true" } else { "false" }
+        rel_s := if self.relative_numbers { "true" } else { "false" }
+        ig_s := if self.indent_guides { "true" } else { "false" }
+        ap_s := if self.auto_pairs { "true" } else { "false" }
+        lsp_s := if self.lsp { "true" } else { "false" }
+        f"keymap = \"{self.keymap}\"\ntheme = \"{self.theme}\"\ntab_width = {self.tab_width}\nline_numbers = {ln_s}\nrelative_numbers = {rel_s}\nligatures = \"{lig}\"\ncursor = \"{cur}\"\nkeyboard_layout = \"{klay}\"\nimages = \"{imode}\"\nindent_guides = {ig_s}\nauto_pairs = {ap_s}\nlsp = {lsp_s}\n"
+    }
+}
+
+pub fn parse_toml(src: &str) -> Config {
+    mut cfg := Config::defaults()
+    parsed := toml.parse(src.str())
+    if !parsed.ok { return cfg }
+    doc := match json.Doc::parse(parsed.json.as_str()) {
+        .Ok(d) => d,
+        .Err(_) => { return cfg },
+    }
+    root := doc.root
+    if doc.kind(root) != .Object { return cfg }
+
+    if .Some(km) := doc.get_str(root, "keymap") {
+        if km == "vim" || km == "helix" || km == "hx" {
+            cfg.keymap = if km == "hx" { "helix" } else { km }
+        }
+    }
+    if .Some(th) := doc.get_str(root, "theme") {
+        if theme.find_theme(th.as_str()).is_some() {
+            cfg.theme = th
+        }
+    }
+    if .Some(tw) := doc.get_i32(root, "tab_width") {
+        if tw >= 1 && tw <= 16 { cfg.tab_width = tw }
+    }
+    if .Some(ln) := doc.get_bool(root, "line_numbers") {
+        cfg.line_numbers = ln
+    }
+    if .Some(rn) := doc.get_bool(root, "relative_numbers") {
+        cfg.relative_numbers = rn
+    }
+    if .Some(lg) := doc.get_str(root, "ligatures") {
+        if .Some(lm) := parse_ligature_mode(lg.as_str()) {
+            cfg.ligatures = lm
+        }
+    }
+    if .Some(cs) := doc.get_str(root, "cursor") {
+        if .Some(cm) := parse_cursor_mode(cs.as_str()) {
+            cfg.cursor = cm
+        }
+    }
+    if .Some(kl) := doc.get_str(root, "keyboard_layout") {
+        if .Some(lm) := layout.parse_layout(kl.as_str()) {
+            cfg.keyboard_layout = lm
+        }
+    }
+    if .Some(im) := doc.get_str(root, "images") {
+        if .Some(ip) := img.parse_image_protocol(im.as_str()) {
+            cfg.images = ip
+        }
+    }
+    if .Some(ig) := doc.get_bool(root, "indent_guides") {
+        cfg.indent_guides = ig
+    }
+    if .Some(ap) := doc.get_bool(root, "auto_pairs") {
+        cfg.auto_pairs = ap
+    }
+    if .Some(lp) := doc.get_bool(root, "lsp") {
+        cfg.lsp = lp
+    }
+    cfg
+}
+
+pub fn config_path() -> Option<string> {
+    match proc.env("HOME") {
+        .Some(home) => {
+            if home.len == 0 { return .None }
+            .Some(path.join(home, ".config/ded/config.toml"))
+        },
+        .None => .None,
+    }
+}
+
+pub fn load_user_config() -> Config {
+    match config_path() {
+        .None => Config::defaults(),
+        .Some(cp) => {
+            if !fs.exists(cp.as_str()) { return Config::defaults() }
+            match sys.read(cp) {
+                .Ok(content) => parse_toml(content.as_str()),
+                .Err(_) => Config::defaults(),
+            }
+        },
+    }
+}
+
+pub fn save_user_config(cfg: &Config) -> Result<string, string> {
+    cp := match config_path() {
+        .Some(p) => p,
+        .None => { return .Err("HOME is not set") },
+    }
+    dir := path.dirname(cp.clone())
+    st := fs.mkdir_all(dir)
+    if !st.ok {
+        return .Err(f"mkdir failed ({st.error})")
+    }
+    match sys.write(cp.clone(), cfg.to_toml()) {
+        .Ok => .Ok(cp),
+        .Err(e) => .Err(f"write config failed: {e}"),
+    }
+}
