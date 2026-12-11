@@ -2,123 +2,264 @@
   <img src="assets/cover.png" alt="ded — Terminal-First Modal Code Editor" width="100%" />
 </p>
 
-# ded
+<h1 align="center">ded</h1>
 
-A terminal-first modal code editor written in **Dunder** (`2.6.0`), featuring syntax highlighting, built-in Language Server Protocol (LSP) integration, dual **Vim** + **Helix** keybindings (with first-class **Swedish keyboard** support), **multi-cursor** editing, **10 TrueColor themes** with live preview, **File Explorer sidebar**, **Command Palette**, **Live Workspace Grep** with split-pane code preview, **Git branch & gutter diffs**, **coalesced ANSI rendering with font/Unicode ligatures**, and persistent `~/.config/ded/config.toml` settings.
+<p align="center">
+  <img src="https://img.shields.io/badge/Dunder-2.6.0-cba6f7?style=flat-square" alt="Dunder 2.6.0" />
+  <img src="https://img.shields.io/badge/Keymaps-Vim%20%2B%20Helix-89b4fa?style=flat-square" alt="Vim + Helix Keymaps" />
+  <img src="https://img.shields.io/badge/LSP-Built--in-a6e3a1?style=flat-square" alt="Built-in LSP" />
+  <img src="https://img.shields.io/badge/Themes-10%20TrueColor-f38ba8?style=flat-square" alt="10 TrueColor Themes" />
+  <img src="https://img.shields.io/badge/Graphics-Kitty%20%2B%20Half--Block-94e2d5?style=flat-square" alt="Kitty Graphics & Half-Block Viewer" />
+</p>
 
-## Build & Install
+> A fast, terminal-first modal code editor written in Dunder — Vim and Helix muscle memory, real LSP intelligence, international keyboard layouts, native image viewing, and TrueColor themes in one native binary.
+
+Zero runtime dependencies, zero plugin boilerplate, and sub-frame coalesced ANSI rendering. Launch `ded` in any terminal and start editing immediately — with full IDE features built in.
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#first-five-minutes">First five minutes</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#keybinding-reference">Keybindings</a> ·
+  <a href="#development">Development</a>
+</p>
+
+![ded editing Dunder code with live LSP autocomplete, kind badges, detail card, and file explorer](assets/screenshots/lsp-autocomplete.jpg)
+
+---
+
+## Install
+
+Requires **Dunder 2.6.0** or newer.
 
 ```sh
-dunder build -o build/ded
-# Or install onto PATH:
+git clone https://github.com/Mik-pe/ded.git
+cd ded
 dunder install
 ```
 
-## Usage
+Or build a standalone binary directly into `build/ded`:
 
 ```sh
-ded [OPTIONS] [FILE ...]
+dunder build -o build/ded
+./build/ded --version
 ```
 
-### CLI Options
+---
+
+## Why `ded`
+
+- **Keep your Vim or Helix muscle memory.** Choose Vim motions/operators/text-objects or Helix selection-first multi-cursor workflows via `--vim`, `--helix`, `:keymap`, or `config.toml` — both backed by multi-cursor search, split, align, and per-cursor yank/paste.
+- **Built-in Language Server Protocol.** Auto-triggers completion on `.`, `:`, or identifier typing (`Ctrl+Space`), renders kind badges (`fn`, `mtd`, `fld`, `var`, `str`, `mod`, `kw`) alongside a side `Detail` documentation card, displays live wavy undercurls, and syntax-highlights Markdown code fences inside hover popups.
+- **First-class international keyboards & OS locale detection.** Inspects macOS (`HIToolbox` / `AppleLocale`) and Linux (`XKB_DEFAULT_LAYOUT` / `setxkbmap` / `localectl`) plus `LANG`/`LC_CTYPE` at startup and maps ISO punctuation keys (`ö`/`å`/`ä`, `ø`/`æ`, `ü`, `ù`, `ñ`, and macOS Option chords) cleanly.
+- **View PNGs and images natively in your terminal.** Automatically probes Kitty Graphics support (`Rex` / `libghostty`, `Ghostty`, `Kitty`, `WezTerm`) with transmit-once ID caching (`a=T` + `a=p`), falling back cleanly to TrueColor `▀` half-blocks anywhere else.
+- **Coalesced TrueColor speed & real ligatures.** A state-tracked `Pen` emits only changed SGR attributes (~10 KB frames), preserving unbroken UTF-8 character runs for terminal HarfBuzz ligatures (`--ligatures font`) or switching to column-exact Unicode ligatures (`→ `, `⇒ `, `≠ `, `≤ `, `≥ `, `≡ `, `∷ `, `∧ `, `∨ `).
+
+---
+
+## First five minutes
+
+Open the welcome dashboard, a source file, or an image:
+
+```sh
+ded                         # Launch the startup welcome dashboard
+ded --helix src/main.ddr    # Edit with Helix keybindings
+ded assets/cover.png        # View a PNG directly inside ded
+```
+
+| Key | Action |
+| --- | --- |
+| `Space f` | Fuzzy file finder with live split-pane syntax preview |
+| `Space g` | Live workspace grep with matching line focus preview |
+| `Space e` / `Ctrl+b` | Toggle the file explorer sidebar (`Enter`/`h`/`l` expand & open) |
+| `Ctrl+p` / `F1` / `Space P` | Open the command palette |
+| `Space T` | Browse 10 TrueColor themes with live code preview |
+| `Space L` | Inspect detected OS/locale & switch keyboard layout (`auto`, `se`, `no`, `de`, `fr`, `es`, `us`, …) |
+| `Space k` (or `K` in Vim) | Open syntax-highlighted LSP hover card |
+| `Space c` / `gcc` | Toggle language-aware line comments (`Space y` / `Space p` for OS clipboard) |
+
+---
+
+## Features
+
+### Code intelligence & LSP
+
+![Live LSP diagnostics wavy undercurl alongside syntax-highlighted hover documentation in Tokyo Night](assets/screenshots/lsp-hover-diagnostics.jpg)
+
+`ded` speaks UTF-16 and UTF-8 LSP over JSON-RPC with versioned `didOpen`/`didChange`/`didSave` sync, stale-completion filtering, full `textEdit` replacement (without duplicating filter characters), and automatic server switching when changing languages across open buffers.
+
+| Language | Syntax Highlighting | Auto-Detected Language Server |
+| --- | --- | --- |
+| Dunder (`.ddr`) | Full + multi-line state | `dunder lsp` |
+| Rust (`.rs`) | Full + multi-line state | `rust-analyzer` |
+| C / C++ (`.c/.h/.cpp/.hpp`) | Full + multi-line state | `clangd` |
+| TypeScript / JS (`.ts/.tsx/.js/.jsx`) | Full + multi-line state | `typescript-language-server --stdio` |
+| Python (`.py`) | Full + multi-line state | `pyright-langserver --stdio` |
+| Go (`.go`) | Full + multi-line state | `gopls` |
+| JSON, TOML, Markdown, Shell | Full + multi-line state | — |
+
+### Fast workspace navigation & split preview
+
+![Workspace live grep with split-pane syntax-highlighted file preview in Kanagawa Wave](assets/screenshots/split-grep-preview.jpg)
+
+- **Split-pane syntax preview**: When terminal width is `>= 90` columns, `Space f` (Files), `Space g` (Live Grep), `Space d` (Diagnostics), `Space s` (Document Symbols), and `gr` (References) open side-by-side with line numbers and a highlighted target line.
+- **File Explorer & Git integration**: `Space e` / `Ctrl+b` opens the project tree, while the gutter renders live added/modified/deleted diff marks (`▎` / `▁`) and the status bar displays the active `⎇ branch`.
+
+### Native PNG & image viewer
+
+![Native full-resolution PNG rendering inside ded via Kitty Graphics alongside the file explorer](assets/screenshots/image-viewer.jpg)
+
+Opening `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, or `.bmp` loads the asset in a clean read-only viewer without binary noise or LSP overhead:
+
+- **Kitty Graphics (`--images auto` / `kitty`)**: On startup, `ded` runs a fast runtime Kitty Graphics + DA1 probe (`_Gi=31;OK`) and checks **Rex** (`REX_SESSION`/`REX_BLOCK`/`TERM_PROGRAM=Rex`), **Ghostty**, **Kitty**, **WezTerm**, and **Konsole**. Images upload once (`a=T,f=100,t=d,i=<id>`) and re-place on redraws (`a=p,i=<id>`) when toggling sidebars or modals. Non-PNG images auto-convert via `sips` / `magick`.
+- **Universal fallback (`--images blocks`)**: Scales and renders aspect-corrected TrueColor `▀` half-blocks so images preview cleanly even over plain SSH or tmux.
+
+### Multi-cursor, Helix & Vim editing
+
+![Multi-cursor selection across multiple lines while live-previewing Dracula in the theme picker](assets/screenshots/theme-picker-multicursor.jpg)
+
+- Add occurrences with `Ctrl+n`, vertical cursors with `C` / `Alt+C` (`Alt+Down`/`Alt+Up`), match all in selection with `s`, split lines with `Alt+s` (`ß`), delimit-split with `S`, align vertically with `&`, and cycle primary cursors with `(`/`)`.
+- Every edit (`c`, `d`, `y`, `p`, `P`, `R`, `>`, `<`, `o`, `O`, indent, auto-pairs, line comments, and Insert typing) executes synchronously across every active cursor.
+
+### International keyboards & OS locale detection
+
+![Keyboard Layout and System Locale picker showing live macOS Swedish - Pro auto-detection](assets/screenshots/layout-locale.jpg)
+
+- `ded` reads your OS input source and POSIX locale (`macOS HIToolbox`, `AppleLocale`, `XKB_DEFAULT_LAYOUT`, `setxkbmap`, `localectl`, `LC_ALL`, `LC_CTYPE`, `LANG`) on startup and shows the active code (`SE`, `US`, `NO`, `DE`, `FR`, `ES`, `UK`, `CMK`, `DVK`) in the status bar and welcome screen.
+- Switch layouts anytime with `Space L` or `:layout <name>`, and inspect exact OS detection details with `:locale`.
+
+### Startup experience, themes, cursor & ligatures
+
+![ded startup welcome dashboard with gradient ANSI shadow logo, status pills, and quick actions](assets/screenshots/welcome.jpg)
+
+- **10 built-in TrueColor themes** (`Space T` live preview): `Catppuccin Mocha`, `Tokyo Night`, `Gruvbox Dark`, `Kanagawa Wave`, `Nord`, `Rose Pine`, `Dracula`, `One Dark`, `Solarized Dark`, `Catppuccin Latte`.
+- **Configurable cursor** (`--cursor`, `:set cursor=...`): `block` (default across modes), `auto` (bar in Insert/Prompt), `bar`, or `underline`.
+- **Smart typing ergonomics**: Auto-closing `()` / `[]` / `{}` / `""` with closing skip-over and empty-pair `Backspace` (`:set [no]autopairs`), vertical indent guides (`│`), and system clipboard sync (`Space y` / `Space p`).
+
+---
+
+## Configuration
+
+`ded` works out of the box with zero configuration and persists settings to `~/.config/ded/config.toml` whenever you run `:config save` (or via Command Palette). CLI flags always override config file values for that session.
+
+```toml
+keymap = "helix"
+theme = "Catppuccin Mocha"
+tab_width = 4
+line_numbers = true
+relative_numbers = false
+ligatures = "font"          # "font" | "unicode" | "off"
+cursor = "block"            # "block" | "auto" | "bar" | "underline"
+keyboard_layout = "auto"    # "auto" | "us" | "se" | "no" | "de" | "fr" | "es" | "uk" | "colemak" | "dvorak"
+images = "auto"             # "auto" | "kitty" | "blocks" | "off"
+indent_guides = true
+auto_pairs = true
+lsp = true
+```
+
+---
+
+## Keybinding Reference
+
+<details>
+<summary>CLI Options</summary>
 
 | Flag | Description |
 | --- | --- |
-| `-k`, `--keymap <vim\|helix>` | Initial keymap (`vim` default) |
+| `-k`, `--keymap <vim\|helix>` | Initial keymap (`vim` default, or `config.toml`) |
 | `--vim` / `--helix` | Start directly in Vim or Helix mode |
-| `--theme <name>` | Initial color theme (e.g. `mocha`, `tokyo`, `gruvbox`, `kanagawa`, `nord`, `rose`, `dracula`, `onedark`, `solarized`, `latte`) |
-| `--ligatures <font\|unicode\|off>` | Ligature mode: `font` (unbroken HarfBuzz runs), `unicode` (`→` `⇒` `≠` `≤` `≥` `≡` `∷` `∧` `∨`), or `off` |
-| `--cursor <block\|auto\|bar\|underline>` | Cursor shape (`block` default; `auto` switches to bar in Insert) |
-| `--layout <auto\|us\|se\|no\|de\|fr\|es\|uk\|colemak\|dvorak>` | Keyboard layout & locale detection (`auto` default via macOS HIToolbox / Linux XKB / `LANG`) |
-| `--images <auto\|kitty\|blocks\|off>` | Native PNG/image viewer (`auto` uses Kitty Graphics when supported, else TrueColor `▀` half-blocks) |
+| `--theme <name>` | Initial color theme (`mocha`, `tokyo`, `gruvbox`, `kanagawa`, `nord`, `rose`, `dracula`, `onedark`, `solarized`, `latte`) |
+| `--ligatures <font\|unicode\|off>` | Ligature rendering mode (`font`, `unicode`, `off`) |
+| `--cursor <block\|auto\|bar\|underline>` | Cursor shape (`block` default) |
+| `--layout <name>` | Keyboard layout (`auto`, `us`, `se`, `no`, `de`, `fr`, `es`, `uk`, `colemak`, `dvorak`) |
+| `--images <auto\|kitty\|blocks\|off>` | Image viewer protocol (`auto` probes Kitty Graphics, else half-blocks) |
 | `--lsp <command>` | Override LSP server command |
 | `--no-lsp` | Disable Language Server integration |
-| `-V`, `--version` | Show version |
-| `-h`, `--help` | Show CLI help |
+| `-V`, `--version` | Print version and exit |
+| `-h`, `--help` | Print CLI help and exit |
 
-## DX, Layout & Ligatures
+</details>
 
-- **Coalesced ANSI Renderer & Ligatures**: State-tracked `Pen` only emits SGR diffs, cutting frame output and keeping adjacent ASCII operators intact for terminal **font ligatures** (`--ligatures font`), or switching cleanly to column-exact **Unicode ligatures** (`->` `→ `, `=>` `⇒ `, `!=` `≠ `, `<=` `≤ `, `>=` `≥ `, `==` `≡ `, `::` `∷ `, `&&` `∧ `, `||` `∨ ` via `--ligatures unicode` or `:set ligatures=unicode`).
-- **File Explorer Sidebar (`Space e` / `Ctrl+b`)**: Collapsible tree sidebar with expand/collapse (`Enter`/`l`/`h`/`Space`), quick open, and mouse click support.
-- **Command Palette (`Ctrl+p` / `F1` / `Space P`)**: Fuzzy action launcher for switching themes, keymaps, ligature modes, saving config, formatting, and more.
-- **Live Grep & Split-Pane Code Preview (`Space g`, `Space f`)**: Workspace text search and fuzzy file picker with side-by-side syntax-highlighted preview and focus line highlighting.
-- **Git Branch & Diff Gutter**: Shows current `⎇ branch` in the statusline and live `▎` / `▁` added/modified/deleted gutter marks.
-- **Native Terminal Image Viewer (`--images auto|kitty|blocks`)**: Open `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, and `.bmp` directly inside `ded` — automatically uses **Kitty Graphics** in Kitty / Ghostty / WezTerm, or renders crisp TrueColor **`▀` half-blocks** in any terminal.
-- **Cross-Platform Keyboard Layouts & Locale (`Space L` / `:layout` / `:locale`)**: Automatically inspects OS input source & locale (macOS `HIToolbox`/`AppleLocale`, Linux `XKB`/`localectl`, `LC_CTYPE`/`LANG`) and normalizes locale ISO keys (`se`, `no`, `de`, `fr`, `es`, `uk`, `colemak`, `dvorak`).
-- **Indent Guides, Auto-Pairs & Line Comments**: Smart `()`/`[]`/`{}`/`""` auto-closing/skip-over/backspace cleanup, vertical indent guides (`│`), language-aware `Space c` / `gcc` / `Ctrl+c` commenting, system clipboard (`Space y` / `Space p`), and persistent `~/.config/ded/config.toml` (`:config save`).
+<details>
+<summary>Leader, Multi-Cursor, Vim, Helix & International Layout Shortcuts</summary>
 
-## Themes & Live-Preview Picker
-
-Open the Theme Picker anytime with `Space T` or `:theme`. As you navigate up/down or fuzzy-filter, the editor updates live on the left so you can preview themes in real time (`Enter` keeps, `Esc` cancels).
-
-Included themes:
-`Catppuccin Mocha` · `Tokyo Night` · `Gruvbox Dark` · `Kanagawa Wave` · `Nord` · `Rose Pine` · `Dracula` · `One Dark` · `Solarized Dark` · `Catppuccin Latte`
-
-## Keymaps (`--vim` / `--helix`, `:keymap`, or `config.toml`)
-
-### Shared & Leader (`Space`)
-
+#### Shared & Leader (`Space`)
 - `Ctrl+s` — Save buffer
 - `Ctrl+o` / `Ctrl+i` — Jump list backward / forward
-- `Ctrl+Space` (Insert) — Trigger LSP completion (auto-triggers on `.` and `:`)
-- `Space e` (or `Ctrl+b`) — Toggle File Explorer sidebar
+- `Ctrl+Space` (Insert) — Trigger LSP completion (auto-triggers on `.`, `:`, and 2+ identifier chars)
+- `Space e` / `Ctrl+b` — Toggle File Explorer sidebar
 - `Ctrl+p` / `F1` / `Space P` — Command Palette
-- `Space f` — Fuzzy file picker (with split preview)
-- `Space g` — Live workspace grep (with split preview)
-- `Space b` — Open buffer picker
+- `Space f` / `Space g` / `Space b` — Files picker / Workspace Live Grep / Buffers picker
 - `Space c` / `gcc` (Vim) / `Ctrl+c` (Helix) — Toggle language-aware line comments
-- `Space y` / `Space p` — Copy to / paste from system clipboard
-- `Space d` — Workspace diagnostics picker
-- `Space s` — LSP document symbols picker
-- `Space T` — Live-preview **Theme Picker**
-- `Space L` (or `:layout` / `:locale`) — **Keyboard Layout & System Locale** picker
-- `Space k` (or `K`) — LSP hover popup
-- `Space =` — LSP format document
-- `Space /` — Search forward
-- `Space w` — Save buffer
+- `Space y` / `Space p` — Copy to / paste from OS clipboard (`pbcopy`/`pbpaste`, `wl-copy`/`xclip`)
+- `Space d` / `Space s` — Diagnostics picker / Document symbols picker
+- `Space T` / `Space L` — Live-preview Theme picker / Keyboard Layout & Locale picker
+- `Space k` (or `K`) / `Space =` — LSP hover / format document
+- `Space /` / `Space w` — Search forward / save buffer
 - `[d` / `]d` (or `åd` / `äd`) — Previous / next diagnostic
 - `[b` / `]b` (or `åb` / `äb`) — Previous / next buffer
 
-### Multi-Cursor (Helix & Vim)
-
+#### Multi-Cursor (Helix & Vim)
 - `Ctrl+n` — Select word under cursor, then add next matching occurrence
 - `C` / `Alt+C` (or `Alt+Down` / `Alt+Up`) — Add cursor below / above
-- `s` — Select all matches inside current selections (or whole file)
-- `S` — Split current selections on delimiter
-- `Alt+s` (or macOS `ß`) — Split multi-line selection into one cursor per line
-- `(` / `)` — Cycle primary selection backward / forward
-- `,` / `Alt+,` — Keep only primary cursor / remove primary cursor
+- `s` / `S` / `Alt+s` (macOS `ß`) — Select matches inside selections / split on delimiter / split lines
+- `(` / `)` — Cycle primary cursor backward / forward
+- `,` / `Alt+,` (`≤`) — Keep only primary cursor / remove primary cursor
 - `&` / `_` — Align selections vertically / trim surrounding whitespace
-- Per-cursor yank/paste (`y`/`p`/`P`/`R`), `o`/`O`, `>`/`<`, `~`, and Insert `Home`/`End`/`Ctrl+w` all operate across every cursor
 
-### Swedish Keyboard Support (Helix & Vim)
+#### International ISO Normalization (Normal / Visual / Select)
+- **Swedish (`se`)**: `ö` → `;`, `Ö` → flip, `å` → `[`, `ä` → `]`, macOS Option (`∂`, `ç`, `Ç`, `ß`, `…`, `≤`)
+- **Norwegian/Danish (`no`)**: `ø` → `;`, `Ø` → flip, `å` → `[`, `æ` → `]`
+- **German (`de`)**: `ö` → `;`, `Ö` → flip, `ü` → `[`, `ä` → `]`
+- **French (`fr`)**: `ù` → `;`, `^` → `[`, `$` → `]`
+- **Spanish (`es`)**: `ñ` → `;`, `Ñ` → flip, `´` → `[`, `+` → `]`
 
-Works directly on Swedish ISO keyboards (both with and without macOS Option-as-Meta):
-- `ö` → `;` (collapse selections to cursor)
-- `Ö` → `Alt+;` (flip selection anchor & head)
-- `å` → `[` (e.g. `åd` prev diagnostic, `åb` prev buffer)
-- `ä` → `]` (e.g. `äd` next diagnostic, `äb` next buffer)
-- `Space /` → search forward (without needing `Shift+7`)
-- macOS Option-composed aliases: `∂` (`Alt+d`), `ç` (`Alt+c`), `Ç` (`Alt+C`), `ß` (`Alt+s`), `…` (`Alt+;`), `≤` (`Alt+,`)
-
-### Vim Mode
-
+#### Vim Highlights
 - Motions: `h/j/k/l`, `w/W/b/B/e/E`, `0/^/$`, `gg/G`, `%`, `{/}`, `f/F/t/T` + `;`/`,`
-- Operators: `d`, `c`, `y`, `>`, `<` with motions, doubled (`dd/cc/yy/>>/<<`), and text objects (`iw/aw/i"/a"/i(/a{/i[`)
-- Visual (`v`, `V`), Multi-cursor (`Ctrl+n`, `Alt+Down/Up`), Insert (`i/I/a/A/o/O`), Undo/Redo (`u` / `Ctrl+r`), Search (`/`, `?`, `n`, `N`, `*`), Hover (`K`), Goto (`gd`, `gr`, `gt`, `gT`)
+- Operators: `d`, `c`, `y`, `>`, `<` + motions, doubled (`dd/cc/yy/>>/<<`), text objects (`iw/aw/i"/a"/i(/a{/i[`), `gcc`
+- Modes & Actions: `v`, `V`, `i/I/a/A/o/O`, `u`/`Ctrl+r`, `/`/`?`/`n`/`N`/`*`, `K`, `gd`, `gr`, `gt`, `gT`
 
-### Helix Mode (Selection-First & Multi-Cursor)
+#### Helix Highlights
+- Selection-first motions: `h/j/k/l`, `w/W/b/B/e/E`, `f/F/t/T`, `x`/`X`, `v` (Select extend)
+- Actions: `d` / `Alt+d`, `c` / `Alt+c`, `y`, `p`/`P`, `R`, `r<ch>`, `;` (`ö`), `Alt+;` (`Ö`/`…`), `u`/`U`
+- Goto (`g`): `gg`, `ge`, `gh`, `gl`, `gs`, `gd`, `gr`, `gn`, `gp`  |  Match (`m`): `mm`, `mi<obj>`, `ma<obj>`
 
-- Selection-first motions: `w/W`, `b/B`, `e/E`, `f/F/t/T`, `x`/`X` (line select & extend), `v` (toggle Select mode)
-- Edits: `d` / `Alt+d`, `c` / `Alt+c`, `y`, `p`/`P`, `R`, `r<ch>`, `i/a/I/A/o/O`, `u`/`U`
-- Goto (`g`): `gg`, `ge`, `gh`, `gl`, `gs`, `gd`, `gr`, `gn`, `gp`
-- Match (`m`): `mm`, `mi<obj>`, `ma<obj>`
+</details>
 
-### Ex Commands
+<details>
+<summary>Ex Commands</summary>
 
-`:w`, `:q`, `:q!`, `:wq`, `:x`, `:e <file>`, `:new`, `:bn`, `:bp`, `:bd`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info]`, `:set ligatures=font|unicode|off|cursor=block|auto|bar|underline|layout=auto|se|no|de|fr|es|uk|us|images=auto|kitty|blocks|off|[no]indentguides|[no]autopairs|[no]number|[no]relativenumber|tabwidth=N`, `:layout [name]`, `:locale`, `:help`
+`:w [path]`, `:q`, `:q!`, `:wq`, `:x`, `:e <file>`, `:new`, `:bn`, `:bp`, `:bd`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
 
-## Language Servers & Syntax Highlighting
+</details>
 
-- **Syntax highlighting (TrueColor + incremental multi-line cache)**: Dunder (`.ddr`), Rust (`.rs`), C/C++ (`.c/.h/.cpp/.hpp`), TypeScript/JavaScript (`.ts/.tsx/.js/.jsx`), Python (`.py`), Go (`.go`), JSON, TOML, Markdown, Shell.
-- **LSP auto-detection**: `dunder lsp` (Dunder), `rust-analyzer` (Rust), `clangd` (C/C++), `typescript-language-server --stdio` (TS/JS), `pyright-langserver --stdio` (Python), `gopls` (Go).
+---
+
+## Development
+
+`ded` is written purely in Dunder (`2.6.0`) with an acyclic module structure:
+
+| Module | Responsibility |
+| --- | --- |
+| [`src/main.ddr`](src/main.ddr) | CLI flags, config merge, event/LSP/render loop |
+| [`src/editor.ddr`](src/editor.ddr) | Editor state, pickers, explorer, grep, completions, Ex commands |
+| [`src/render.ddr`](src/render.ddr) | Coalesced `Pen` ANSI renderer, ligatures, undercurls, overlays, image viewport |
+| [`src/buffer.ddr`](src/buffer.ddr) | UTF-8 & UTF-16 buffer, undo/redo, multi-cursor selections & edits |
+| [`src/lsp.ddr`](src/lsp.ddr) | JSON-RPC / Content-Length LSP client & stale-response filtering |
+| [`src/highlight.ddr`](src/highlight.ddr) | Incremental multi-line lexers for 11 languages |
+| [`src/keymap_vim.ddr`](src/keymap_vim.ddr) / [`src/keymap_helix.ddr`](src/keymap_helix.ddr) | Vim & Helix modal keymaps + dispatch ([`src/dispatch.ddr`](src/dispatch.ddr)) |
+| [`src/theme.ddr`](src/theme.ddr) | 10 TrueColor themes & live theme metadata |
+| [`src/layout.ddr`](src/layout.ddr) | OS keyboard layout & system locale detection + ISO normalization |
+| [`src/image.ddr`](src/image.ddr) | Runtime Kitty Graphics probe, PNG/BMP decoders, Base64, half-block raster |
+| [`src/git.ddr`](src/git.ddr) | Git branch detection & unified diff gutter parser |
+| [`src/config.ddr`](src/config.ddr) | Persistent `~/.config/ded/config.toml` parser & serializer |
+| [`src/term.ddr`](src/term.ddr) | Raw mode, Kitty/DA1 probe, SGR mouse, ESC timeout & input decoder |
+
+Run formatting, static checks, and all 22 unit/integration tests (including live `dunder lsp`):
+
+```sh
+dunder fmt --check
+dunder check --agent --diagnostics-only
+dunder test
+```
