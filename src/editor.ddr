@@ -258,8 +258,10 @@ pub struct Editor {
     jump_idx: i32,
     lsp_enabled: bool,
     lsp_override: string,
+    lsp_json_override: string,
     lsp_cfg: lsp.LspConfig,
-    lsp_client: lsp.LspClient,
+    lsp_mgr: lsp.LspManager,
+    lsp_utf8_test_override: Option<bool>,
     diagnostics: Map<string, []lsp.Diagnostic>,
     inlay_hints: cfg.InlayHintConfig,
     inlay_hint_cache: Map<string, InlayHintCache>,
@@ -652,8 +654,10 @@ impl Editor {
             jump_idx: -1,
             lsp_enabled: lsp_enabled,
             lsp_override: lsp_override.clone(),
+            lsp_json_override: "",
             lsp_cfg: lsp.LspConfig::defaults(),
-            lsp_client: lsp.LspClient::new(),
+            lsp_mgr: lsp.LspManager::new(),
+            lsp_utf8_test_override: .None,
             diagnostics: Map<string, []lsp.Diagnostic>::new(),
             inlay_hints: cfg.InlayHintConfig::defaults(),
             inlay_hint_cache: Map<string, InlayHintCache>::new(),
@@ -756,6 +760,7 @@ impl Editor {
                 }
             }
         }
+        _ := ed.lsp_cfg.reload_json_files(ed.cwd.as_str(), "")
         ed.ensure_lsp_for_active()
         ed
     }
@@ -782,16 +787,13 @@ impl Editor {
         self.indent_guides = c.indent_guides
         self.auto_pairs = c.auto_pairs
         self.lsp_enabled = c.lsp
-        self.lsp_cfg = lsp.LspConfig {
-            enabled: c.lsp,
-            servers: {
-                mut svs: []lsp.LspServerOverride = []
-                for s in &c.lsp_servers {
-                    svs.push(lsp.LspServerOverride { lang: s.lang.clone(), command: s.command.clone() })
-                }
-                move svs
-            },
+        mut new_lcfg := lsp.LspConfig::defaults()
+        new_lcfg.enabled = c.lsp
+        for s in &c.lsp_servers {
+            new_lcfg.set_server(s.lang.clone(), s.command.clone())
         }
+        _ := new_lcfg.reload_json_files(self.cwd.as_str(), self.lsp_json_override.as_str())
+        self.lsp_cfg = move new_lcfg
         self.inlay_hints = c.inlay_hints
         self.inlay_hint_req_dirty = true
         self.agent_cfg = c.agent.clone_cfg()
@@ -1024,7 +1026,7 @@ impl Editor {
                 self.open_file(loc.path.as_str(), false)
             }
         }
-        use_utf8 := self.lsp_client.use_utf8
+        use_utf8 := self.active_lsp_use_utf8()
         b := &mut self.buffers[self.active_buf]
         max_l := if b.line_count() > 0 { b.line_count() - 1 } else { 0 }
         clamped_l := if loc.line < 0 { 0 } else if loc.line > max_l { max_l } else { loc.line }
@@ -1346,7 +1348,8 @@ impl Editor {
             uri := self.buffers[0].uri.clone()
             img_key := if self.buffers[0].abs_path.len > 0 { self.buffers[0].abs_path.clone() } else { self.buffers[0].path.clone() }
             if uri.len > 0 {
-                self.lsp_client.did_close(uri.as_str())
+                ci := self.lsp_mgr.find_for_uri(uri.as_str())
+                if ci >= 0 { self.lsp_mgr.clients[ci].did_close(uri.as_str()) }
             }
             if img_key.len > 0 {
                 _ := self.inlay_hint_cache.take(img_key.clone())
@@ -1378,7 +1381,8 @@ impl Editor {
         prev_active_id := self.buffers[self.active_buf].id
 
         if uri.len > 0 {
-            self.lsp_client.did_close(uri.as_str())
+            ci := self.lsp_mgr.find_for_uri(uri.as_str())
+            if ci >= 0 { self.lsp_mgr.clients[ci].did_close(uri.as_str()) }
         }
         _ := self.buffers.remove(idx)
 
@@ -1503,18 +1507,19 @@ impl Editor {
                 .Ok => {
                     saved += 1
                     uri := self.buffers[i].uri.clone()
-                    if uri.len > 0 && self.lsp_client.is_running() && self.lsp_client.initialized {
-                        if !self.lsp_client.opened_uris.contains(uri.clone()) {
+                    ci := self.lsp_idx_for_buf(i)
+                    if uri.len > 0 && ci >= 0 && self.lsp_mgr.clients[ci].is_running() && self.lsp_mgr.clients[ci].initialized {
+                        if !self.lsp_mgr.clients[ci].opened_uris.contains(uri.clone()) {
                             lang_id := self.syntax.lsp_language_id(self.buffers[i].lang.as_str())
                             body := self.buffers[i].full_text()
-                            self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), self.buffers[i].version, body.as_str())
+                            self.lsp_mgr.clients[ci].did_open(uri.as_str(), lang_id.as_str(), self.buffers[i].version, body.as_str())
                             self.buffers[i].lsp_synced_version = self.buffers[i].version
                         } else if self.buffers[i].lsp_synced_version != self.buffers[i].version {
                             body := self.buffers[i].full_text()
-                            self.lsp_client.did_change(uri.as_str(), self.buffers[i].version, body.as_str())
+                            self.lsp_mgr.clients[ci].did_change(uri.as_str(), self.buffers[i].version, body.as_str())
                             self.buffers[i].lsp_synced_version = self.buffers[i].version
                         }
-                        self.lsp_client.did_save(uri.as_str())
+                        self.lsp_mgr.clients[ci].did_save(uri.as_str())
                     }
                 },
                 .Err(_) => {
@@ -1551,8 +1556,9 @@ impl Editor {
                 }
                 self.sync_active_to_lsp(true)
                 uri := self.buffers[self.active_buf].uri.clone()
-                if uri.len > 0 {
-                    self.lsp_client.did_save(uri.as_str())
+                ci := self.active_lsp_idx()
+                if uri.len > 0 && ci >= 0 && self.lsp_mgr.clients[ci].is_running() && self.lsp_mgr.clients[ci].initialized {
+                    self.lsp_mgr.clients[ci].did_save(uri.as_str())
                 }
                 self.inlay_hint_req_dirty = true
                 name := self.buffers[self.active_buf].display_name()
@@ -1720,53 +1726,130 @@ impl Editor {
         self.set_status(f"Match {chosen + 1}/{matches.len}: {self.search_query}", false)
     }
 
-    // --- LSP integration ---
+    // --- Multi-LSP integration (concurrent per-language/workspace servers + lsp.json) ---
+    pub fn lsp_idx_for_buf(&self, bi: i32) -> i32 {
+        if bi < 0 || bi >= self.buffers.len { return -1 }
+        b := &self.buffers[bi]
+        if b.uri.len == 0 || b.read_only { return -1 }
+        by_uri := self.lsp_mgr.find_for_uri(b.uri.as_str())
+        if by_uri >= 0 { return by_uri }
+        custom_lsp := self.syntax.lsp_server(b.lang.as_str())
+        if .Some(spec) := lsp.resolve_server_spec(b.lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
+            root_dir := self.detect_project_root_with(b.abs_path.as_str(), &spec.root_markers)
+            full_key := f"{spec.server_key}|{root_dir}"
+            by_key := self.lsp_mgr.find_by_key(full_key.as_str())
+            if by_key >= 0 { return by_key }
+            return self.lsp_mgr.find_for_lang_root(b.lang.as_str(), root_dir.as_str())
+        }
+        self.lsp_mgr.find_for_lang_root(b.lang.as_str(), self.cwd.as_str())
+    }
+
+    pub fn active_lsp_idx(&self) -> i32 {
+        self.lsp_idx_for_buf(self.active_buf)
+    }
+
+    pub fn active_lsp_running(&self) -> bool {
+        ci := self.active_lsp_idx()
+        ci >= 0 && self.lsp_mgr.clients[ci].is_running()
+    }
+
+    pub fn active_lsp_initialized(&self) -> bool {
+        ci := self.active_lsp_idx()
+        ci >= 0 && self.lsp_mgr.clients[ci].is_running() && self.lsp_mgr.clients[ci].initialized
+    }
+
+    pub fn active_lsp_supports_inlay_hints(&self) -> bool {
+        ci := self.active_lsp_idx()
+        ci >= 0 && self.lsp_mgr.clients[ci].is_running() && self.lsp_mgr.clients[ci].supports_inlay_hints
+    }
+
+    pub fn active_lsp_use_utf8(&self) -> bool {
+        if .Some(ov) := self.lsp_utf8_test_override { return ov }
+        ci := self.active_lsp_idx()
+        if ci >= 0 && self.lsp_mgr.clients[ci].is_running() {
+            return self.lsp_mgr.clients[ci].use_utf8
+        }
+        false
+    }
+
+    pub fn active_lsp_server_name(&self) -> string {
+        ci := self.active_lsp_idx()
+        if ci >= 0 && self.lsp_mgr.clients[ci].is_running() {
+            return self.lsp_mgr.clients[ci].server_name.clone()
+        }
+        ""
+    }
+
+    pub fn lsp_running_count(&self) -> i32 {
+        self.lsp_mgr.running_count()
+    }
+
+    pub fn lsp_stdout_fds(&self) -> []i32 {
+        self.lsp_mgr.stdout_fds()
+    }
+
+    pub fn stop_all_lsp(&mut self) {
+        self.lsp_mgr.stop_all()
+        self.clear_inlay_hints()
+    }
+
+    pub fn reload_lsp_json(&mut self, restart_running: bool) {
+        n := self.lsp_cfg.reload_json_files(self.cwd.as_str(), self.lsp_json_override.as_str())
+        if restart_running {
+            self.lsp_mgr.stop_all()
+            self.clear_inlay_hints()
+            self.ensure_lsp_for_active()
+        }
+        files_n := self.lsp_cfg.loaded_json_paths.len
+        self.set_status(f"LSP config reloaded: {n} server(s) from {files_n} lsp.json file(s)", false)
+    }
+
     pub fn ensure_lsp_for_active(&mut self) {
         if !self.lsp_enabled || self.is_active_image() { return }
-        b := &self.buffers[self.active_buf]
-        if b.uri.len == 0 || b.read_only { return }
-        b_lang := b.lang.clone()
-        b_abs := b.abs_path.clone()
+        if self.active_buf < 0 || self.active_buf >= self.buffers.len { return }
+        b_uri := self.buffers[self.active_buf].uri.clone()
+        b_ro := self.buffers[self.active_buf].read_only
+        if b_uri.len == 0 || b_ro { return }
+        b_lang := self.buffers[self.active_buf].lang.clone()
+        b_abs := self.buffers[self.active_buf].abs_path.clone()
         custom_lsp := self.syntax.lsp_server(b_lang.as_str())
-        if self.lsp_client.is_running() && self.lsp_client.active_lang != b_lang {
-            if .Some((next_prog, _)) := lsp.resolve_server_command(b_lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
-                if next_prog != self.lsp_client.server_name {
-                    self.lsp_client.stop()
-                    self.clear_inlay_hints()
+
+        spec := match lsp.resolve_server_spec(b_lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
+            .Some(s) => s,
+            .None => { return },
+        }
+        root_dir := self.detect_project_root_with(b_abs.as_str(), &spec.root_markers)
+        prog_name := spec.prog.clone()
+        match self.lsp_mgr.ensure_started(b_lang.as_str(), root_dir.as_str(), &spec) {
+            .Ok((ci, started_new)) => {
+                if started_new {
+                    total_run := self.lsp_mgr.running_count()
+                    extra := if total_run > 1 { f" ({total_run} active)" } else { "" }
+                    self.set_status(f"Starting LSP ({prog_name}) for {b_lang}{extra}...", false)
+                } else if self.lsp_mgr.clients[ci].initialized {
+                    self.sync_active_to_lsp(true)
+                    self.inlay_hint_req_dirty = true
+                    self.maybe_request_inlay_hints(true)
                 }
-            }
-        }
-        if !self.lsp_client.is_running() {
-            match lsp.resolve_server_command(b_lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
-                .Some((prog, args)) => {
-                    root_dir := self.detect_project_root(b_abs.as_str())
-                    match self.lsp_client.start(prog.clone(), move args, root_dir) {
-                        .Ok => {
-                            self.lsp_client.active_lang = b_lang.clone()
-                            self.set_status(f"Starting LSP ({prog})...", false)
-                        },
-                        .Err(err) => {
-                            self.set_status(f"LSP unavailable ({prog}): {err}", false)
-                        },
-                    }
-                },
-                .None => {},
-            }
-        } else {
-            self.lsp_client.active_lang = b_lang
-        }
-        if self.lsp_client.is_running() && self.lsp_client.initialized {
-            self.sync_active_to_lsp(true)
-            self.maybe_request_inlay_hints(true)
+            },
+            .Err(err) => {
+                self.set_status(f"LSP unavailable ({prog_name}): {err}", false)
+            },
         }
     }
 
-    fn detect_project_root(&self, file_abs: &str) -> string {
+    fn detect_project_root_with(&self, file_abs: &str, extra_markers: &[]string) -> string {
         if file_abs.len == 0 { return self.cwd.clone() }
         mut dir := path.dirname(file_abs.str())
         for _ in 0..16 {
             if dir.len == 0 { break }
-            if fs.exists(f"{dir}/dunder.toml") || fs.exists(f"{dir}/Cargo.toml") ||
+            for mk in extra_markers {
+                if mk.len > 0 && fs.exists(f"{dir}/{mk}") {
+                    return dir
+                }
+            }
+            if fs.exists(f"{dir}/lsp.json") || fs.exists(f"{dir}/.ded/lsp.json") ||
+                fs.exists(f"{dir}/dunder.toml") || fs.exists(f"{dir}/Cargo.toml") ||
                 fs.exists(f"{dir}/package.json") || fs.exists(f"{dir}/tsconfig.json") ||
                 fs.exists(f"{dir}/go.mod") || fs.exists(f"{dir}/pyproject.toml") ||
                 fs.exists(f"{dir}/build.zig") || fs.exists(f"{dir}/CMakeLists.txt") ||
@@ -1789,14 +1872,15 @@ impl Editor {
     }
 
     pub fn sync_active_to_lsp(&mut self, force: bool) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized { return }
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized { return }
         b := &mut self.buffers[self.active_buf]
         if b.uri.len == 0 || b.read_only { return }
         uri := b.uri.clone()
-        if !self.lsp_client.opened_uris.contains(uri.clone()) {
+        if !self.lsp_mgr.clients[ci].opened_uris.contains(uri.clone()) {
             lang_id := self.syntax.lsp_language_id(b.lang.as_str())
             body := b.full_text()
-            self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), b.version, body.as_str())
+            self.lsp_mgr.clients[ci].did_open(uri.as_str(), lang_id.as_str(), b.version, body.as_str())
             b.lsp_synced_version = b.version
             return
         }
@@ -1804,34 +1888,41 @@ impl Editor {
             now := time.monotonic_ms()
             if force || (now - b.last_edit_ms >= 150) {
                 body := b.full_text()
-                self.lsp_client.did_change(uri.as_str(), b.version, body.as_str())
+                self.lsp_mgr.clients[ci].did_change(uri.as_str(), b.version, body.as_str())
                 b.lsp_synced_version = b.version
             }
         }
     }
 
     pub fn tick_lsp(&mut self) -> bool {
-        if !self.lsp_client.is_running() { return false }
+        if self.lsp_mgr.running_count() == 0 { return false }
         self.sync_active_to_lsp(false)
         self.maybe_request_inlay_hints(false)
-        events := self.lsp_client.poll_events()
+        events := self.lsp_mgr.poll_all_events()
         if events.len == 0 { return false }
-        for ev in move events {
+        for (cidx, ev) in move events {
             match move ev {
                 .Initialized(_) => {
+                    // Open ONLY buffers that route to this specific LSP server!
                     for i in 0..self.buffers.len {
-                        b := &mut self.buffers[i]
-                        if b.uri.len > 0 && !b.read_only {
-                            lang_id := self.syntax.lsp_language_id(b.lang.as_str())
-                            body := b.full_text()
-                            self.lsp_client.did_open(b.uri.as_str(), lang_id.as_str(), b.version, body.as_str())
-                            b.lsp_synced_version = b.version
+                        if self.buffers[i].uri.len == 0 || self.buffers[i].read_only { continue }
+                        if self.lsp_idx_for_buf(i) == cidx {
+                            lang_id := self.syntax.lsp_language_id(self.buffers[i].lang.as_str())
+                            body := self.buffers[i].full_text()
+                            uri := self.buffers[i].uri.clone()
+                            ver := self.buffers[i].version
+                            self.lsp_mgr.clients[cidx].did_open(uri.as_str(), lang_id.as_str(), ver, body.as_str())
+                            self.buffers[i].lsp_synced_version = ver
                         }
                     }
-                    self.inlay_hint_req_dirty = true
-                    self.maybe_request_inlay_hints(true)
-                    srv := self.lsp_client.server_name.clone()
-                    self.set_status(f"LSP ready: {srv}", false)
+                    if self.active_lsp_idx() == cidx {
+                        self.inlay_hint_req_dirty = true
+                        self.maybe_request_inlay_hints(true)
+                    }
+                    srv := self.lsp_mgr.clients[cidx].server_name.clone()
+                    total_run := self.lsp_mgr.running_count()
+                    extra := if total_run > 1 { f" ({total_run} servers active)" } else { "" }
+                    self.set_status(f"LSP ready: {srv}{extra}", false)
                 },
                 .Diagnostics(fpath, diags) => {
                     norm := buf.resolve_abs_path(fpath.as_str())
@@ -1883,7 +1974,7 @@ impl Editor {
                         self.set_status("Already formatted", false)
                     } else {
                         mut conv_edits := edits.clone()
-                        if !self.lsp_client.use_utf8 {
+                        if !self.lsp_mgr.clients[cidx].use_utf8 {
                             b := &self.buffers[self.active_buf]
                             for ei in 0..conv_edits.len {
                                 sl := if conv_edits[ei].start_line < 0 { 0 } else if conv_edits[ei].start_line >= b.line_count() { b.line_count() - 1 } else { conv_edits[ei].start_line }
@@ -1925,14 +2016,18 @@ impl Editor {
                     }
                 },
                 .InlayHintRefresh => {
-                    self.inlay_hint_req_dirty = true
-                    self.maybe_request_inlay_hints(true)
+                    if self.active_lsp_idx() == cidx {
+                        self.inlay_hint_req_dirty = true
+                        self.maybe_request_inlay_hints(true)
+                    }
                 },
                 .Status(msg) => {
                     self.set_status(msg, false)
                 },
                 .Exited(msg) => {
-                    self.clear_inlay_hints()
+                    if self.active_lsp_idx() == cidx || self.lsp_mgr.running_count() == 0 {
+                        self.clear_inlay_hints()
+                    }
                     self.set_status(msg, true)
                 },
             }
@@ -1982,67 +2077,73 @@ impl Editor {
         }
     }
 
-    fn lsp_cursor_pos(&mut self) -> (string, i32, i32) {
+    fn lsp_cursor_pos(&mut self, ci: i32) -> (string, i32, i32) {
         self.sync_active_to_lsp(true)
         b := &self.buffers[self.active_buf]
         c := b.cursor()
-        lsp_col := self.lsp_client.char_col_to_lsp(b.line_at(c.line), c.col)
+        lsp_col := self.lsp_mgr.clients[ci].char_col_to_lsp(b.line_at(c.line), c.col)
         (b.uri.clone(), c.line, lsp_col)
     }
 
     pub fn request_hover(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
-            self.set_status("LSP not running", false)
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
+            self.set_status("LSP not running for active buffer", false)
             return
         }
-        (uri, line, col) := self.lsp_cursor_pos()
-        self.lsp_client.hover(uri.as_str(), line, col)
+        (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_mgr.clients[ci].hover(uri.as_str(), line, col)
     }
 
     pub fn request_definition(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
-            self.set_status("LSP not running", false)
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
+            self.set_status("LSP not running for active buffer", false)
             return
         }
-        (uri, line, col) := self.lsp_cursor_pos()
-        self.lsp_client.definition(uri.as_str(), line, col)
+        (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_mgr.clients[ci].definition(uri.as_str(), line, col)
     }
 
     pub fn request_references(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
-            self.set_status("LSP not running", false)
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
+            self.set_status("LSP not running for active buffer", false)
             return
         }
-        (uri, line, col) := self.lsp_cursor_pos()
-        self.lsp_client.references(uri.as_str(), line, col)
+        (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_mgr.clients[ci].references(uri.as_str(), line, col)
     }
 
     pub fn request_completion(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
             return
         }
-        (uri, line, col) := self.lsp_cursor_pos()
-        self.lsp_client.completion(uri.as_str(), line, col)
+        (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_mgr.clients[ci].completion(uri.as_str(), line, col)
     }
 
     pub fn request_symbols(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
-            self.set_status("LSP not running", false)
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
+            self.set_status("LSP not running for active buffer", false)
             return
         }
         self.sync_active_to_lsp(true)
         uri := self.buffers[self.active_buf].uri.clone()
-        self.lsp_client.document_symbols(uri.as_str())
+        self.lsp_mgr.clients[ci].document_symbols(uri.as_str())
     }
 
     pub fn request_formatting(&mut self) {
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized {
-            self.set_status("LSP not running", false)
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
+            self.set_status("LSP not running for active buffer", false)
             return
         }
         self.sync_active_to_lsp(true)
         uri := self.buffers[self.active_buf].uri.clone()
-        self.lsp_client.formatting(uri.as_str(), self.tab_width)
+        self.lsp_mgr.clients[ci].formatting(uri.as_str(), self.tab_width)
     }
 
     // --- Inlay Hints ---
@@ -2078,7 +2179,7 @@ impl Editor {
             .None => out,
             .Some(cache) => {
                 line_s := b.line_at(row_idx)
-                use_utf8 := self.lsp_client.use_utf8
+                use_utf8 := self.active_lsp_use_utf8()
                 ih_cfg := self.inlay_hints
                 for h in &cache.hints {
                     if h.line < row_idx { continue }
@@ -2172,13 +2273,14 @@ impl Editor {
 
     pub fn maybe_request_inlay_hints(&mut self, force: bool) {
         if !self.inlay_hints.enabled { return }
-        if !self.lsp_client.is_running() || !self.lsp_client.initialized || !self.lsp_client.supports_inlay_hints {
+        ci := self.active_lsp_idx()
+        if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized || !self.lsp_mgr.clients[ci].supports_inlay_hints {
             return
         }
         if self.is_active_image() { return }
         uri := self.buffers[self.active_buf].uri.clone()
         if uri.len == 0 || self.buffers[self.active_buf].read_only { return }
-        if !self.lsp_client.opened_uris.contains(uri.clone()) { return }
+        if !self.lsp_mgr.clients[ci].opened_uris.contains(uri.clone()) { return }
         ver := self.buffers[self.active_buf].version
         if self.buffers[self.active_buf].lsp_synced_version != ver { return }
 
@@ -2212,8 +2314,8 @@ impl Editor {
         }
 
         end_line_s := self.buffers[self.active_buf].line_at(want_end)
-        end_lsp_col := self.lsp_client.char_col_to_lsp(end_line_s, end_line_s.len)
-        if self.lsp_client.inlay_hints(uri.as_str(), key.as_str(), ver, want_start, want_end, end_lsp_col) {
+        end_lsp_col := self.lsp_mgr.clients[ci].char_col_to_lsp(end_line_s, end_line_s.len)
+        if self.lsp_mgr.clients[ci].inlay_hints(uri.as_str(), key.as_str(), ver, want_start, want_end, end_lsp_col) {
             self.inlay_hint_req_path = key
             self.inlay_hint_req_version = ver
             self.inlay_hint_req_start = want_start
@@ -2229,8 +2331,8 @@ impl Editor {
             self.inlay_hint_req_dirty = true
             self.maybe_request_inlay_hints(true)
             st := cfg.inlay_hint_style_name(self.inlay_hints.style)
-            if self.lsp_client.is_running() && self.lsp_client.initialized && !self.lsp_client.supports_inlay_hints {
-                srv := self.lsp_client.server_name.clone()
+            if self.active_lsp_running() && self.active_lsp_initialized() && !self.active_lsp_supports_inlay_hints() {
+                srv := self.active_lsp_server_name()
                 self.set_status(f"Inlay hints: on ({st}, {srv} has no inlayHintProvider)", false)
             } else {
                 self.set_status(f"Inlay hints: on ({st})", false)
@@ -2268,11 +2370,11 @@ impl Editor {
         ins := if ih.in_insert { "on" } else { "off" }
         pad := if ih.padding { "on" } else { "off" }
         ml := if ih.max_length == 0 { "unlimited" } else { ih.max_length.str() }
-        srv_s := if !self.lsp_client.is_running() {
+        srv_s := if !self.active_lsp_running() {
             "off"
-        } else if !self.lsp_client.initialized {
+        } else if !self.active_lsp_initialized() {
             "starting"
-        } else if self.lsp_client.supports_inlay_hints {
+        } else if self.active_lsp_supports_inlay_hints() {
             "supported"
         } else {
             "unsupported"
@@ -2303,8 +2405,8 @@ impl Editor {
             self.inlay_hint_req_dirty = true
             self.sync_active_to_lsp(true)
             self.maybe_request_inlay_hints(true)
-            if self.lsp_client.is_running() && self.lsp_client.initialized && !self.lsp_client.supports_inlay_hints {
-                srv := self.lsp_client.server_name.clone()
+            if self.active_lsp_running() && self.active_lsp_initialized() && !self.active_lsp_supports_inlay_hints() {
+                srv := self.active_lsp_server_name()
                 self.set_status(f"Inlay hints unsupported by {srv}", false)
             } else {
                 self.set_status("Refreshing inlay hints...", false)
@@ -2855,8 +2957,13 @@ impl Editor {
             },
         }
         if target_line >= 0 {
+            use_utf8 := self.active_lsp_use_utf8()
             b := &mut self.buffers[self.active_buf]
-            byte_c := self.lsp_client.lsp_col_to_byte(b.line_at(target_line), target_col)
+            byte_c := if use_utf8 {
+                buf.snap_utf8_col(b.line_at(target_line), target_col)
+            } else {
+                buf.byte_col_from_utf16(b.line_at(target_line), target_col)
+            }
             pos := b.clamp_pos(buf.Pos { line: target_line, col: byte_c }, true)
             b.set_primary_cursor(pos)
             self.ensure_cursor_visible()
@@ -2943,7 +3050,7 @@ impl Editor {
         ed_ec := self.completion.items[item_idx].edit.end_col
         ed_txt := self.completion.items[item_idx].edit.new_text.clone()
         ins_txt := self.completion.items[item_idx].insert_text.clone()
-        use_utf8 := self.lsp_client.use_utf8
+        use_utf8 := self.active_lsp_use_utf8()
         trig := self.completion.trigger_col
 
         b := &mut self.buffers[self.active_buf]
@@ -3204,6 +3311,9 @@ impl Editor {
             PickerEntry { label: "Config: Save Settings to ~/.config/ded/config.toml", detail: ":config save", path: "", line: 0, col: 0, buf_idx: 16 },
             PickerEntry { label: "LSP: Restart Language Server", detail: ":lsp restart", path: "", line: 0, col: 0, buf_idx: 17 },
             PickerEntry { label: "LSP: Show Supported & Installed Servers", detail: ":lsp servers", path: "", line: 0, col: 0, buf_idx: 44 },
+            PickerEntry { label: "LSP: Show Active Running Servers", detail: ":lsp running", path: "", line: 0, col: 0, buf_idx: 47 },
+            PickerEntry { label: "LSP: Reload lsp.json Configuration", detail: ":lsp reload", path: "", line: 0, col: 0, buf_idx: 48 },
+            PickerEntry { label: "LSP: Open Starter lsp.json Template", detail: ":lsp init", path: "", line: 0, col: 0, buf_idx: 49 },
             PickerEntry { label: "Editor: Check for Updates (GitHub Releases)", detail: ":update check", path: "", line: 0, col: 0, buf_idx: 45 },
             PickerEntry { label: "Editor: Self-Update ded to Latest Release", detail: ":update", path: "", line: 0, col: 0, buf_idx: 46 },
             PickerEntry { label: "Keyboard: Layout & System Locale", detail: "Space L / :layout", path: "", line: 0, col: 0, buf_idx: 20 },
@@ -3255,7 +3365,8 @@ impl Editor {
             15 => { self.paste_from_clipboard() },
             16 => { self.save_config() },
             17 => {
-                self.lsp_client.stop()
+                ci := self.active_lsp_idx()
+                if ci >= 0 { self.lsp_mgr.stop_client(ci) }
                 self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
@@ -3307,6 +3418,9 @@ impl Editor {
             44 => { self.open_lsp_servers_buffer() },
             45 => { self.execute_update_cmd("check") },
             46 => { self.execute_update_cmd("") },
+            47 => { self.open_lsp_running_buffer() },
+            48 => { self.reload_lsp_json(true) },
+            49 => { self.open_lsp_json_template() },
             _ => {},
         }
     }
@@ -3480,7 +3594,14 @@ impl Editor {
 
     pub fn open_lsp_servers_buffer(&mut self) {
         mut report := "# ded — Language Server (LSP) Matrix\n\n"
-        report += "Configure custom overrides in `~/.config/ded/config.toml` under `[lsp.servers]` or run `:lsp set <lang> <cmd>`.\n\n"
+        report += "Configure servers in `lsp.json` (`~/.config/ded/lsp.json`, `.ded/lsp.json`, or `./lsp.json`), `~/.config/ded/config.toml` (`[lsp.servers]`), or `:lsp set <lang> <cmd>`.\n"
+        if self.lsp_cfg.loaded_json_paths.len > 0 {
+            report += "\nLoaded `lsp.json` files:\n"
+            for lp in &self.lsp_cfg.loaded_json_paths {
+                report += f"- `{lp}`\n"
+            }
+        }
+        report += f"\nCurrently running servers: **{self.lsp_mgr.running_count()}**\n\n"
         langs := self.syntax.all_languages()
         mut installed_n := 0
         mut supported_n := 0
@@ -3490,12 +3611,14 @@ impl Editor {
             desc := lsp.describe_lang_lsp(m.id.as_str(), &self.lsp_cfg, custom_lsp.as_str())
             if desc == "no built-in LSP server" { continue }
             supported_n += 1
-            is_inst := text.starts_with(desc.as_str(), "installed:") || text.starts_with(desc.as_str(), "config:") || text.starts_with(desc.as_str(), "syntax:")
+            is_running := self.lsp_mgr.find_for_lang_root(m.id.as_str(), self.cwd.as_str()) >= 0
+            is_inst := is_running || text.starts_with(desc.as_str(), "installed:") || text.starts_with(desc.as_str(), "config:") || text.starts_with(desc.as_str(), "syntax:") || text.contains(desc.as_str(), "(installed)")
             if is_inst { installed_n += 1 }
-            mark := if is_inst { "[✓]" } else { "[ ]" }
-            report += f"- {mark} **{m.name}** (`{m.id}`) — {desc}\n"
+            mark := if is_running { "[●]" } else if is_inst { "[✓]" } else { "[ ]" }
+            run_note := if is_running { " · **RUNNING**" } else { "" }
+            report += f"- {mark} **{m.name}** (`{m.id}`) — {desc}{run_note}\n"
         }
-        report += f"\nSummary: {installed_n}/{supported_n} language servers available.\n"
+        report += f"\nSummary: {installed_n}/{supported_n} language servers available ({self.lsp_mgr.running_count()} running).\n"
         mut b := buf.Buffer::from_text(self.next_buf_id, "[LSP Servers]", report.as_str())
         b.read_only = true
         b.set_lang("markdown")
@@ -3507,7 +3630,58 @@ impl Editor {
         self.active_buf = self.buffers.len - 1
         self.show_welcome = false
         self.mode = .Normal
-        self.set_status(f"LSP servers: {installed_n}/{supported_n} available", false)
+        self.set_status(f"LSP servers: {installed_n}/{supported_n} available ({self.lsp_mgr.running_count()} running)", false)
+    }
+
+    pub fn open_lsp_running_buffer(&mut self) {
+        mut report := "# ded — Active Running LSP Servers\n\n"
+        mut count := 0
+        for i in 0..self.lsp_mgr.clients.len {
+            c := &self.lsp_mgr.clients[i]
+            if !c.is_running() { continue }
+            count += 1
+            st := if c.initialized { "ready" } else { "starting" }
+            enc := if c.use_utf8 { "utf-8" } else { "utf-16" }
+            ih := if c.supports_inlay_hints { "yes" } else { "no" }
+            report += f"## {count}. `{c.server_name}` ({st})\n"
+            report += f"- Primary language: `{c.active_lang}`\n"
+            report += f"- Workspace root: `{c.root_dir}`\n"
+            report += f"- Open documents: {c.opened_uris.len()}\n"
+            report += f"- Encoding: `{enc}` · Inlay hints: `{ih}`\n"
+            if c.init_options_json.len > 0 { report += "- `initializationOptions`: configured via `lsp.json`\n" }
+            if c.settings_json.len > 0 { report += "- `settings`: configured via `lsp.json`\n" }
+            report += "\n"
+        }
+        if count == 0 {
+            report += "_No LSP servers are currently running._\n"
+        }
+        mut b := buf.Buffer::from_text(self.next_buf_id, "[LSP Running]", report.as_str())
+        b.read_only = true
+        b.set_lang("markdown")
+        self.next_buf_id += 1
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.show_welcome = false
+        self.mode = .Normal
+        self.set_status(f"Active LSP servers: {count}", false)
+    }
+
+    pub fn open_lsp_json_template(&mut self) {
+        tmpl := lsp.starter_lsp_json()
+        mut b := buf.Buffer::from_text(self.next_buf_id, "[lsp.json template]", tmpl.as_str())
+        b.set_lang("json")
+        self.next_buf_id += 1
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.show_welcome = false
+        self.mode = .Normal
+        self.set_status("Starter lsp.json opened (save with ':w lsp.json' or ':w ~/.config/ded/lsp.json')", false)
     }
 
     pub fn execute_update_cmd(&mut self, raw_arg: &str) {
@@ -4037,14 +4211,34 @@ impl Editor {
             self.execute_update_cmd(arg.as_str())
         } else if cmd == "lsp" {
             if arg == "stop" {
-                self.lsp_client.stop()
-                self.clear_inlay_hints()
-                self.set_status("LSP stopped", false)
+                ci := self.active_lsp_idx()
+                if ci >= 0 {
+                    srv := self.lsp_mgr.clients[ci].server_name.clone()
+                    self.lsp_mgr.stop_client(ci)
+                    self.clear_inlay_hints()
+                    self.set_status(f"LSP stopped: {srv} ({self.lsp_mgr.running_count()} remaining)", false)
+                } else {
+                    self.set_status("No active LSP for current buffer (use ':lsp stop all')", false)
+                }
+            } else if arg == "stop all" || arg == "stop-all" {
+                self.stop_all_lsp()
+                self.set_status("All LSP servers stopped", false)
             } else if arg == "restart" {
-                self.lsp_client.stop()
+                ci := self.active_lsp_idx()
+                if ci >= 0 { self.lsp_mgr.stop_client(ci) }
                 self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
+            } else if arg == "restart all" || arg == "restart-all" {
+                self.stop_all_lsp()
+                self.lsp_enabled = true
+                self.ensure_lsp_for_active()
+            } else if arg == "reload" {
+                self.reload_lsp_json(true)
+            } else if arg == "init" || arg == "template" {
+                self.open_lsp_json_template()
+            } else if arg == "running" || arg == "active" {
+                self.open_lsp_running_buffer()
             } else if arg == "servers" || arg == "list" {
                 self.open_lsp_servers_buffer()
             } else if text.starts_with(arg.as_str(), "set ") {
@@ -4058,7 +4252,8 @@ impl Editor {
                     self.lsp_cfg.set_server(resolved.clone(), c_tok.clone())
                     self.set_status(f"LSP for {resolved}: {c_tok} (use ':config save' to persist)", false)
                     if self.buffers[self.active_buf].lang == resolved {
-                        self.lsp_client.stop()
+                        ci := self.active_lsp_idx()
+                        if ci >= 0 { self.lsp_mgr.stop_client(ci) }
                         self.clear_inlay_hints()
                         self.ensure_lsp_for_active()
                     }
@@ -4068,14 +4263,16 @@ impl Editor {
             } else {
                 cur_l := self.buffers[self.active_buf].lang.clone()
                 custom_lsp := self.syntax.lsp_server(cur_l.as_str())
-                if self.lsp_client.is_running() {
-                    srv := self.lsp_client.server_name.clone()
-                    state := if self.lsp_client.initialized { "ready" } else { "starting" }
-                    ih_s := if self.lsp_client.supports_inlay_hints { "yes" } else { "no" }
-                    self.set_status(f"LSP {srv} ({cur_l}, {state}, inlayHints:{ih_s})", false)
+                ci := self.active_lsp_idx()
+                tot := self.lsp_mgr.running_count()
+                if ci >= 0 && self.lsp_mgr.clients[ci].is_running() {
+                    srv := self.lsp_mgr.clients[ci].server_name.clone()
+                    state := if self.lsp_mgr.clients[ci].initialized { "ready" } else { "starting" }
+                    ih_s := if self.lsp_mgr.clients[ci].supports_inlay_hints { "yes" } else { "no" }
+                    self.set_status(f"LSP {srv} ({cur_l}, {state}, inlayHints:{ih_s}) | {tot} server(s) active", false)
                 } else {
                     desc := lsp.describe_lang_lsp(cur_l.as_str(), &self.lsp_cfg, custom_lsp.as_str())
-                    self.set_status(f"LSP inactive for {cur_l} — {desc}", false)
+                    self.set_status(f"LSP inactive for {cur_l} — {desc} ({tot} other active)", false)
                 }
             }
         } else if cmd == "set" {
@@ -5104,7 +5301,7 @@ impl Editor {
                             self.request_completion()
                         } else if self.completion.active {
                             self.filter_completion()
-                        } else if is_id && self.lsp_client.is_running() && self.lsp_client.initialized {
+                        } else if is_id && self.active_lsp_running() && self.active_lsp_initialized() {
                             (_, pref) := self.word_prefix_at_cursor()
                             if pref.len >= 2 {
                                 self.request_completion()
@@ -5263,7 +5460,7 @@ impl Editor {
             if cmd_tok == "config" {
                 if text.starts_with("save", arg_pref.as_str()) { candidates.push("save") }
             } else if cmd_tok == "lsp" {
-                opts: []string = ["restart", "stop", "info", "servers", "set "]
+                opts: []string = ["restart", "restart all", "stop", "stop all", "reload", "running", "servers", "init", "info", "set "]
                 for o in &opts {
                     if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
                 }

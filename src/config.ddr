@@ -378,7 +378,9 @@ pub fn parse_toml(src: &str) -> Config {
                 for (mk, mv) in doc.members(srv_tbl) {
                     if .Some(cmd_s) := doc.as_str(mv) {
                         if mk.len > 0 && cmd_s.len > 0 {
-                            mut lcfg := lsp.LspConfig { enabled: cfg.lsp, servers: move cfg.lsp_servers }
+                            mut lcfg := lsp.LspConfig::defaults()
+                            lcfg.enabled = cfg.lsp
+                            lcfg.servers = move cfg.lsp_servers
                             lcfg.set_server(mk.clone(), cmd_s)
                             cfg.lsp_servers = move lcfg.servers
                         }

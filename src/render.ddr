@@ -834,7 +834,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
     gw := ed.gutter_width()
     cc := ed.code_cols()
     tw := ed.tab_width
-    use_utf8 := ed.lsp_client.use_utf8
+    use_utf8 := ed.active_lsp_use_utf8()
     is_vline := ed.mode == .VisualLine
     show_nums := ed.show_line_numbers
     rel_nums := ed.relative_numbers
@@ -1175,10 +1175,16 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
     }
 
     (errs, warns) := ed.active_diagnostics_count()
-    lsp_running := ed.lsp_client.is_running()
+    lsp_running := ed.active_lsp_running()
+    lsp_init := ed.active_lsp_initialized()
+    lsp_total := ed.lsp_running_count()
     lsp_head := if lsp_running {
-        st := if ed.lsp_client.initialized { "" } else { "…" }
-        f"LSP:{ed.lsp_client.server_name}{st}"
+        st := if lsp_init { "" } else { "…" }
+        srv_name := ed.active_lsp_server_name()
+        extra := if lsp_total > 1 { f" (+{lsp_total - 1})" } else { "" }
+        f"LSP:{srv_name}{st}{extra}"
+    } else if lsp_total > 0 {
+        f"LSP:{lsp_total} active"
     } else {
         "LSP:off"
     }
@@ -1224,7 +1230,7 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
             }
             pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
             push_str(out, " ")
-            lsp_fg := if lsp_running && ed.lsp_client.initialized && errs == 0 && warns == 0 {
+            lsp_fg := if lsp_running && lsp_init && errs == 0 && warns == 0 {
                 th.green
             } else {
                 th.subtext

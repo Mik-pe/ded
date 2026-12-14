@@ -172,6 +172,12 @@ enabled = true
 python = "basedpyright-langserver --stdio"
 cpp = "clangd --background-index"
 
+# Alternatively, configure rich per-project or global LSPs in `lsp.json`
+# (~/.config/ded/lsp.json, .ded/lsp.json, ./lsp.json, or --lsp-config <path>).
+# Run `:lsp init` for a starter `lsp.json` supporting `command`, `args`, `languages`,
+# `root_markers`, `initialization_options`, `settings`, `env`, and `enabled`.
+# Multiple LSP servers run concurrently across open buffers of different languages!
+
 [inlay_hints]
 enabled = true
 types = true
@@ -247,6 +253,7 @@ Drop-in syntax files in `~/.config/ded/syntaxes/*.toml` or `<project>/.ded/synta
 | `--no-syntax` | Disable syntax highlighting |
 | `--syntax-dir <path>` | Directory containing custom `*.toml` syntax definitions |
 | `--lsp <command>` | Override LSP server command |
+| `--lsp-config <path>` | Load an additional `lsp.json` configuration file |
 | `--no-lsp` | Disable Language Server integration |
 | `--update` / `ded update` | Self-update `ded` from the latest GitHub Release (with SHA-256 verification) |
 | `--check-update` / `ded update --check` | Check if a newer GitHub Release is available |
@@ -309,7 +316,7 @@ Drop-in syntax files in `~/.config/ded/syntaxes/*.toml` or `<project>/.ded/synta
 <details>
 <summary>Ex Commands</summary>
 
-`:w [path]`, `:wa`, `:q`, `:q!`, `:qa`, `:wq`, `:wqa`, `:x`, `:e <file[:line[:col]]>`, `:new`, `:bn`, `:bp`, `:b#`, `:bd [N]`, `:bc [N]`, `:bco`, `:bca`, `:noh`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:lang [name]`, `:ft [name]`, `:syntax [on|off|toggle|reload|info|list|dump [lang]|bold-keywords|italic-comments|italic-keywords]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info|servers|set <lang> <cmd>]`, `:update [check|force]`, `:ih [on|off|toggle|refresh|info|style|types|params|other|insert|padding|maxlen]`, `:ai <prompt>`, `:agent [use|picker|cmd|model|stop|info|<prompt>]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]syntax`, `:set syntax=<lang|on|off|toggle>`, `:set ft=<lang>`, `:set [no]inlayhints`, `:set inlayhints=pill|ghost|plain|off`, `:set inlayhintmaxlen=N`, `:set agent=<name>`, `:set agentcmd=<cmd>`, `:set agentmodel=<m>`, `:set agenttimeout=N`, `:set agentcontext=N`, `:set [no]agentstripfences`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
+`:w [path]`, `:wa`, `:q`, `:q!`, `:qa`, `:wq`, `:wqa`, `:x`, `:e <file[:line[:col]]>`, `:new`, `:bn`, `:bp`, `:b#`, `:bd [N]`, `:bc [N]`, `:bco`, `:bca`, `:noh`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:lang [name]`, `:ft [name]`, `:syntax [on|off|toggle|reload|info|list|dump [lang]|bold-keywords|italic-comments|italic-keywords]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart [all]|stop [all]|reload|running|servers|init|info|set <lang> <cmd>]`, `:update [check|force]`, `:ih [on|off|toggle|refresh|info|style|types|params|other|insert|padding|maxlen]`, `:ai <prompt>`, `:agent [use|picker|cmd|model|stop|info|<prompt>]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]syntax`, `:set syntax=<lang|on|off|toggle>`, `:set ft=<lang>`, `:set [no]inlayhints`, `:set inlayhints=pill|ghost|plain|off`, `:set inlayhintmaxlen=N`, `:set agent=<name>`, `:set agentcmd=<cmd>`, `:set agentmodel=<m>`, `:set agenttimeout=N`, `:set agentcontext=N`, `:set [no]agentstripfences`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
 
 </details>
 
@@ -325,7 +332,7 @@ Drop-in syntax files in `~/.config/ded/syntaxes/*.toml` or `<project>/.ded/synta
 | [`src/editor.ddr`](src/editor.ddr) | Editor state, pickers, explorer, grep, completions, Ex commands |
 | [`src/render.ddr`](src/render.ddr) | Coalesced `Pen` ANSI renderer, ligatures, undercurls, overlays, image viewport |
 | [`src/buffer.ddr`](src/buffer.ddr) | UTF-8 & UTF-16 buffer, undo/redo, multi-cursor selections & edits |
-| [`src/lsp.ddr`](src/lsp.ddr) | JSON-RPC / Content-Length LSP client, multi-language PATH server auto-discovery (45+ languages) & `[lsp.servers]` overrides |
+| [`src/lsp.ddr`](src/lsp.ddr) | Multi-LSP `LspManager` (concurrent servers across buffers), `lsp.json` loader (`initializationOptions`, `settings`, `workspace/configuration`, `env`, `root_markers`), PATH auto-discovery (45+ languages) |
 | [`src/updater.ddr`](src/updater.ddr) | GitHub Releases self-updater (`ded update`, `:update`) with semver check, SHA-256 verification & atomic binary replacement |
 | [`src/agent.ddr`](src/agent.ddr) | Headless CLI agent presets (`agy`, `claude`, `codex`, `copilot`, `gemini`, custom), template engine & async runner |
 | [`src/highlight.ddr`](src/highlight.ddr) / [`src/syntax_defs.ddr`](src/syntax_defs.ddr) | Configurable `SyntaxRegistry`, TOML drop-in loader, style overrides & 11 incremental lexers for 60+ languages (incl. Markdown embedded code fences) |

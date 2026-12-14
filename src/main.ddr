@@ -14,7 +14,7 @@ import std.text as text
 import std.time as time
 import sys
 
-const DED_VERSION: string = "ded 0.2.0 (written in Dunder 2.6.0)"
+const DED_VERSION: string = "ded 0.2.1 (written in Dunder 2.6.0)"
 
 const HELP_TEXT: string = """
 ded — Terminal-first modal code editor written in Dunder
@@ -46,6 +46,7 @@ Options:
       --no-syntax                 Disable syntax highlighting
       --syntax-dir <path>         Directory with custom *.toml syntax definitions
       --lsp <command>             Override LSP server command
+      --lsp-config <path>         Path to extra lsp.json configuration file
       --no-lsp                    Disable Language Server integration
       --update                    Self-update ded from latest GitHub Release
       --check-update              Check if a newer GitHub Release is available
@@ -185,6 +186,7 @@ fn main() -> i32 {
     mut no_syntax := false
     mut lsp_enabled := proc.env("DED_NO_LSP").unwrap_or("") != "1"
     mut lsp_override := ""
+    mut lsp_config_override := ""
     mut files: []string = []
     mut after_dd := false
 
@@ -447,6 +449,20 @@ fn main() -> i32 {
             i += 1
             continue
         }
+        if arg == "--lsp-config" {
+            if i + 1 >= argc {
+                _ := sys.eprint("ded: --lsp-config requires a file path")
+                return 1
+            }
+            lsp_config_override = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if text.starts_with(arg.as_str(), "--lsp-config=") {
+            lsp_config_override = arg[13..arg.len]
+            i += 1
+            continue
+        }
         if arg == "--agent" {
             if i + 1 >= argc {
                 _ := sys.eprint("ded: --agent requires a preset or command name")
@@ -575,8 +591,12 @@ fn main() -> i32 {
     } else if syntax_override.len > 0 && syntax_override != "on" {
         ed.set_buffer_lang(syntax_override.as_str())
     }
+    if lsp_config_override.len > 0 {
+        ed.lsp_json_override = lsp_config_override
+        ed.reload_lsp_json(false)
+    }
     ed.kitty_supported = terminal.kitty_graphics || img.detect_kitty_graphics()
-    defer { ed.lsp_client.stop() }
+    defer { ed.stop_all_lsp() }
     defer { ed.agent_runner.cancel() }
 
     sz := term.Terminal::size()
@@ -601,8 +621,8 @@ fn main() -> i32 {
             dirty_render = true
         }
 
-        lsp_fd := ed.lsp_client.stdout_fd()
-        (ev, lsp_ready) := terminal.poll_stdin_and_lsp(lsp_fd, 50)
+        lsp_fds := ed.lsp_stdout_fds()
+        (ev, lsp_ready) := terminal.poll_stdin_and_lsps(&lsp_fds, 50)
         if dispatch.handle_event(&mut ed, ev) {
             dirty_render = true
         }

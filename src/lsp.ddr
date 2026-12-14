@@ -19,9 +19,405 @@ pub struct LspServerOverride {
 }
 
 @derive(Eq)
+pub struct LspEnvVar {
+    key: string,
+    value: string,
+}
+
+@derive(Eq)
+pub struct LspServerSpec {
+    name: string,
+    enabled: bool,
+    command: string,
+    args: []string,
+    languages: []string,
+    root_markers: []string,
+    init_options_json: string,
+    settings_json: string,
+    env: []LspEnvVar,
+    source: string,
+}
+
+pub struct ResolvedLspSpec {
+    server_key: string,
+    prog: string,
+    args: []string,
+    root_markers: []string,
+    init_options_json: string,
+    settings_json: string,
+    env: []LspEnvVar,
+}
+
+fn clone_str_list(xs: &[]string) -> []string {
+    mut out: []string = []
+    out.reserve(xs.len)
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+fn clone_env_list(xs: &[]LspEnvVar) -> []LspEnvVar {
+    mut out: []LspEnvVar = []
+    out.reserve(xs.len)
+    for e in xs { out.push(LspEnvVar { key: e.key.clone(), value: e.value.clone() }) }
+    out
+}
+
+fn lower_ascii_lsp(s: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len)
+    for b in s.bytes() {
+        if b >= b'A' && b <= b'Z' { out.push(b + 32) }
+        else { out.push(b) }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn normalize_lsp_lang_alias(raw: &str) -> string {
+    k := lower_ascii_lsp(raw)
+    match k.as_str() {
+        "ddr" => "dunder",
+        "rs" => "rust",
+        "c++" | "cxx" | "cc" | "hpp" => "cpp",
+        "cs" | "c#" => "csharp",
+        "golang" => "go",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "py" | "py3" | "python3" => "python",
+        "rb" => "ruby",
+        "sh" | "bash" | "zsh" | "shellscript" => "shell",
+        "yml" => "yaml",
+        "md" | "mdx" => "markdown",
+        "tex" => "latex",
+        "tf" | "terraform" => "hcl",
+        "kt" => "kotlin",
+        "hs" => "haskell",
+        "ml" => "ocaml",
+        "ex" | "exs" => "elixir",
+        "erl" => "erlang",
+        "clj" | "cljs" => "clojure",
+        "sol" => "solidity",
+        "proto" => "protobuf",
+        "gql" => "graphql",
+        "docker" => "dockerfile",
+        "make" | "mk" => "makefile",
+        "objective-c" | "objectivec" => "objc",
+        "wgsl" | "hlsl" => "glsl",
+        _ => k,
+    }
+}
+
+impl LspServerSpec {
+    pub fn clone_spec(&self) -> LspServerSpec {
+        LspServerSpec {
+            name: self.name.clone(),
+            enabled: self.enabled,
+            command: self.command.clone(),
+            args: clone_str_list(&self.args),
+            languages: clone_str_list(&self.languages),
+            root_markers: clone_str_list(&self.root_markers),
+            init_options_json: self.init_options_json.clone(),
+            settings_json: self.settings_json.clone(),
+            env: clone_env_list(&self.env),
+            source: self.source.clone(),
+        }
+    }
+
+    pub fn matches_lang(&self, lang: &str) -> bool {
+        norm := normalize_lsp_lang_alias(lang)
+        for l in &self.languages {
+            if normalize_lsp_lang_alias(l.as_str()) == norm {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn full_command_display(&self) -> string {
+        if !self.enabled { return "disabled" }
+        mut out := self.command.clone()
+        for a in &self.args {
+            out += f" {a}"
+        }
+        out
+    }
+}
+
+@derive(Eq)
 pub struct LspConfig {
     enabled: bool,
     servers: []LspServerOverride,
+    json_specs: []LspServerSpec,
+    loaded_json_paths: []string,
+}
+
+fn json_read_str_array(doc: &json.Doc, parent: i32, key: &str) -> []string {
+    mut out: []string = []
+    n := doc.field(parent, key)
+    if n < 0 { return out }
+    if doc.kind(n) == .Array {
+        cnt := doc.count(n)
+        out.reserve(cnt)
+        for i in 0..cnt {
+            el := doc.at(n, i)
+            if .Some(s) := doc.as_str(el) {
+                if s.len > 0 { out.push(move s) }
+            }
+        }
+    } else if .Some(s) := doc.as_str(n) {
+        if s.len > 0 { out.push(move s) }
+    }
+    out
+}
+
+fn parse_lsp_entry_node(doc: &json.Doc, key: &str, node: i32, source: &str) -> Option<LspServerSpec> {
+    if node < 0 { return .None }
+    norm_key := normalize_lsp_lang_alias(key)
+    k := doc.kind(node)
+    if k == .Bool {
+        en := doc.as_bool(node).unwrap_or(true)
+        return .Some(LspServerSpec {
+            name: norm_key.clone(),
+            enabled: en,
+            command: "",
+            args: [],
+            languages: [norm_key],
+            root_markers: [],
+            init_options_json: "",
+            settings_json: "",
+            env: [],
+            source: source.str(),
+        })
+    }
+    if k == .String {
+        raw_cmd := doc.as_str(node).unwrap_or_default()
+        low := lower_ascii_lsp(raw_cmd.as_str())
+        if low == "off" || low == "none" || low == "false" || raw_cmd.len == 0 {
+            return .Some(LspServerSpec {
+                name: norm_key.clone(),
+                enabled: false,
+                command: "",
+                args: [],
+                languages: [norm_key],
+                root_markers: [],
+                init_options_json: "",
+                settings_json: "",
+                env: [],
+                source: source.str(),
+            })
+        }
+        if .Some((prog, args)) := parse_command_line(raw_cmd.as_str()) {
+            return .Some(LspServerSpec {
+                name: norm_key.clone(),
+                enabled: true,
+                command: prog,
+                args: move args,
+                languages: [norm_key],
+                root_markers: [],
+                init_options_json: "",
+                settings_json: "",
+                env: [],
+                source: source.str(),
+            })
+        }
+        return .None
+    }
+    if k == .Array {
+        cnt := doc.count(node)
+        if cnt <= 0 { return .None }
+        prog := doc.as_str(doc.at(node, 0)).unwrap_or_default()
+        if prog.len == 0 { return .None }
+        mut args: []string = []
+        for i in 1..cnt {
+            if .Some(a) := doc.as_str(doc.at(node, i)) {
+                args.push(move a)
+            }
+        }
+        return .Some(LspServerSpec {
+            name: norm_key.clone(),
+            enabled: true,
+            command: prog,
+            args: move args,
+            languages: [norm_key],
+            root_markers: [],
+            init_options_json: "",
+            settings_json: "",
+            env: [],
+            source: source.str(),
+        })
+    }
+    if k != .Object { return .None }
+
+    mut enabled := true
+    if .Some(v) := doc.get_bool(node, "enabled") { enabled = v }
+    if .Some(v) := doc.get_bool(node, "disabled") { if v { enabled = false } }
+
+    mut prog := ""
+    mut args: []string = []
+    cmd_n := doc.field(node, "command")
+    cmd_node := if cmd_n >= 0 { cmd_n } else { doc.field(node, "cmd") }
+    if cmd_node >= 0 {
+        if doc.kind(cmd_node) == .String {
+            raw_c := doc.as_str(cmd_node).unwrap_or_default()
+            if .Some((p, a)) := parse_command_line(raw_c.as_str()) {
+                prog = p
+                args = move a
+            }
+        } else if doc.kind(cmd_node) == .Array {
+            cnt := doc.count(cmd_node)
+            if cnt > 0 {
+                prog = doc.as_str(doc.at(cmd_node, 0)).unwrap_or_default()
+                for i in 1..cnt {
+                    if .Some(a) := doc.as_str(doc.at(cmd_node, i)) {
+                        args.push(move a)
+                    }
+                }
+            }
+        }
+    }
+    extra_args := json_read_str_array(doc, node, "args")
+    for ea in &extra_args {
+        args.push(ea.clone())
+    }
+
+    mut langs := json_read_str_array(doc, node, "languages")
+    if langs.len == 0 {
+        langs = json_read_str_array(doc, node, "filetypes")
+    }
+    if langs.len == 0 {
+        langs.push(norm_key.clone())
+    } else {
+        for i in 0..langs.len {
+            langs[i] = normalize_lsp_lang_alias(langs[i].as_str())
+        }
+    }
+
+    mut root_markers := json_read_str_array(doc, node, "root_markers")
+    if root_markers.len == 0 {
+        root_markers = json_read_str_array(doc, node, "rootMarkers")
+    }
+    if root_markers.len == 0 {
+        root_markers = json_read_str_array(doc, node, "roots")
+    }
+
+    mut init_opts := ""
+    io_n := doc.field(node, "initialization_options")
+    io_node := if io_n >= 0 { io_n } else { doc.field(node, "initializationOptions") }
+    if io_node >= 0 && doc.kind(io_node) != .Null {
+        init_opts = doc.raw_span(io_node)
+    }
+
+    mut settings := ""
+    st_node := doc.field(node, "settings")
+    if st_node >= 0 && doc.kind(st_node) != .Null {
+        settings = doc.raw_span(st_node)
+    }
+
+    mut env_vars: []LspEnvVar = []
+    env_node := doc.field(node, "env")
+    if env_node >= 0 && doc.kind(env_node) == .Object {
+        for (ek, ev) in doc.members(env_node) {
+            if .Some(val_s) := doc.as_str(ev) {
+                if ek.len > 0 {
+                    env_vars.push(LspEnvVar { key: ek.clone(), value: move val_s })
+                }
+            }
+        }
+    }
+
+    if enabled && prog.len == 0 {
+        return .None
+    }
+
+    .Some(LspServerSpec {
+        name: norm_key,
+        enabled: enabled,
+        command: prog,
+        args: move args,
+        languages: move langs,
+        root_markers: move root_markers,
+        init_options_json: init_opts,
+        settings_json: settings,
+        env: move env_vars,
+        source: source.str(),
+    })
+}
+
+pub fn parse_lsp_json(src: &str, source_label: &str) -> Result<[]LspServerSpec, string> {
+    doc := match json.Doc::parse(src) {
+        .Ok(d) => d,
+        .Err(_) => { return .Err(f"Invalid JSON in {source_label}") },
+    }
+    root := doc.root
+    if doc.kind(root) != .Object {
+        return .Err(f"Root of {source_label} must be a JSON object")
+    }
+
+    mut out: []LspServerSpec = []
+    // Support nested `"servers"`, `"lsp"`, or `"languages"` container, OR flat top-level language map!
+    mut container := doc.field(root, "servers")
+    if container < 0 || doc.kind(container) != .Object {
+        container = doc.field(root, "lsp")
+    }
+    if container < 0 || doc.kind(container) != .Object {
+        container = doc.field(root, "languages")
+    }
+    target_obj := if container >= 0 && doc.kind(container) == .Object { container } else { root }
+
+    for (mk, mv) in doc.members(target_obj) {
+        if mk == "$schema" || mk == "enabled" || mk == "version" { continue }
+        if .Some(spec) := parse_lsp_entry_node(&doc, mk.as_str(), mv, source_label) {
+            out.push(move spec)
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn starter_lsp_json() -> string {
+    """{
+  "servers": {
+    "dunder": {
+      "command": "dunder",
+      "args": ["lsp"],
+      "root_markers": ["dunder.toml", ".git"]
+    },
+    "rust": {
+      "command": "rust-analyzer",
+      "root_markers": ["Cargo.toml", ".git"],
+      "initialization_options": {
+        "check": { "command": "clippy" }
+      }
+    },
+    "typescript": {
+      "command": "typescript-language-server",
+      "args": ["--stdio"],
+      "languages": ["typescript", "javascript"],
+      "root_markers": ["tsconfig.json", "package.json", ".git"]
+    },
+    "python": {
+      "command": "basedpyright-langserver",
+      "args": ["--stdio"],
+      "root_markers": ["pyproject.toml", "pyrightconfig.json", ".git"],
+      "settings": {
+        "python": {
+          "analysis": {
+            "typeCheckingMode": "basic"
+          }
+        }
+      }
+    },
+    "cpp": {
+      "command": "clangd",
+      "args": ["--background-index"],
+      "languages": ["c", "cpp", "objc"],
+      "root_markers": ["compile_commands.json", "CMakeLists.txt", ".git"]
+    },
+    "go": {
+      "command": "gopls",
+      "root_markers": ["go.mod", ".git"]
+    }
+  }
+}
+"""
 }
 
 impl LspConfig {
@@ -29,6 +425,8 @@ impl LspConfig {
         LspConfig {
             enabled: true,
             servers: [],
+            json_specs: [],
+            loaded_json_paths: [],
         }
     }
 
@@ -38,15 +436,23 @@ impl LspConfig {
         for s in &self.servers {
             srvs.push(LspServerOverride { lang: s.lang.clone(), command: s.command.clone() })
         }
+        mut jspecs: []LspServerSpec = []
+        jspecs.reserve(self.json_specs.len)
+        for js in &self.json_specs {
+            jspecs.push(js.clone_spec())
+        }
         LspConfig {
             enabled: self.enabled,
             servers: move srvs,
+            json_specs: move jspecs,
+            loaded_json_paths: clone_str_list(&self.loaded_json_paths),
         }
     }
 
     pub fn get_server(&self, lang: &str) -> Option<string> {
+        norm := normalize_lsp_lang_alias(lang)
         for s in &self.servers {
-            if s.lang == lang {
+            if normalize_lsp_lang_alias(s.lang.as_str()) == norm {
                 return .Some(s.command.clone())
             }
         }
@@ -55,13 +461,86 @@ impl LspConfig {
 
     pub fn set_server(&mut self, lang: string, command: string) {
         if lang.len == 0 { return }
+        norm := normalize_lsp_lang_alias(lang.as_str())
         for i in 0..self.servers.len {
-            if self.servers[i].lang == lang {
+            if normalize_lsp_lang_alias(self.servers[i].lang.as_str()) == norm {
                 self.servers[i].command = command.clone()
                 return
             }
         }
-        self.servers.push(LspServerOverride { lang: lang.clone(), command: command.clone() })
+        self.servers.push(LspServerOverride { lang: norm, command: command.clone() })
+    }
+
+    pub fn upsert_json_spec(&mut self, move spec: LspServerSpec) {
+        // Merge/override by name if same name exists, else append (later entries have higher priority)
+        for i in 0..self.json_specs.len {
+            if self.json_specs[i].name == spec.name {
+                self.json_specs[i] = move spec
+                return
+            }
+        }
+        self.json_specs.push(move spec)
+    }
+
+    pub fn load_json_str(&mut self, src: &str, source_label: &str) -> Result<i32, string> {
+        specs := parse_lsp_json(src, source_label)?
+        cnt := specs.len
+        for sp in move specs {
+            self.upsert_json_spec(move sp)
+        }
+        .Ok(cnt)
+    }
+
+    pub fn load_json_file(&mut self, file_path: &str) -> Result<i32, string> {
+        if file_path.len == 0 || !fs.exists(file_path) || fs.is_dir(file_path) {
+            return .Ok(0)
+        }
+        content := match sys.read(file_path.str()) {
+            .Ok(c) => c,
+            .Err(e) => { return .Err(f"read '{file_path}': {e}") },
+        }
+        cnt := self.load_json_str(content.as_str(), file_path)?
+        self.loaded_json_paths.push(file_path.str())
+        .Ok(cnt)
+    }
+
+    pub fn reload_json_files(&mut self, cwd: &str, extra_path: &str) -> i32 {
+        self.json_specs.clear()
+        self.loaded_json_paths.clear()
+        mut total := 0
+        if .Some(home) := proc.env("HOME") {
+            if home.len > 0 {
+                global_p := path.join(home, ".config/ded/lsp.json")
+                if .Ok(n) := self.load_json_file(global_p.as_str()) { total += n }
+            }
+        }
+        if .Some(env_p) := proc.env("DED_LSP_CONFIG") {
+            if env_p.len > 0 {
+                if .Ok(n) := self.load_json_file(env_p.as_str()) { total += n }
+            }
+        }
+        if cwd.len > 0 {
+            dot_p := path.join(cwd.str(), ".ded/lsp.json")
+            if .Ok(n) := self.load_json_file(dot_p.as_str()) { total += n }
+            root_p := path.join(cwd.str(), "lsp.json")
+            if .Ok(n) := self.load_json_file(root_p.as_str()) { total += n }
+        }
+        if extra_path.len > 0 {
+            if .Ok(n) := self.load_json_file(extra_path) { total += n }
+        }
+        total
+    }
+
+    pub fn find_json_spec(&self, lang: &str) -> Option<LspServerSpec> {
+        // Search backwards so higher-priority (project-local) specs win
+        mut i := self.json_specs.len - 1
+        while i >= 0 {
+            if self.json_specs[i].matches_lang(lang) {
+                return .Some(self.json_specs[i].clone_spec())
+            }
+            i -= 1
+        }
+        .None
     }
 }
 
@@ -162,6 +641,7 @@ struct LspProcess {
 
 pub struct LspClient {
     proc: Option<LspProcess>,
+    server_key: string,
     server_name: string,
     root_dir: string,
     initialized: bool,
@@ -171,10 +651,17 @@ pub struct LspClient {
     latest_completion_id: i64,
     latest_inlay_hint_id: i64,
     active_lang: string,
+    languages: Set<string>,
+    init_options_json: string,
+    settings_json: string,
     pending: Map<i64, PendingReq>,
     read_buf: []u8,
     opened_uris: Set<string>,
     last_error: string,
+}
+
+pub struct LspManager {
+    clients: []LspClient,
 }
 
 pub fn path_to_uri(abs_path: &str) -> string {
@@ -429,39 +916,112 @@ pub fn server_command_for_lang(lang: &str, override_cmd: &str) -> Option<(string
     .None
 }
 
-pub fn resolve_server_command(
+pub fn resolve_server_spec(
     lang: &str,
     override_cmd: &str,
     cfg: &LspConfig,
     custom_lang_lsp: &str,
-) -> Option<(string, []string)> {
+) -> Option<ResolvedLspSpec> {
     if override_cmd.len > 0 {
-        return parse_command_line(override_cmd)
+        if .Some((prog, args)) := parse_command_line(override_cmd) {
+            return .Some(ResolvedLspSpec {
+                server_key: prog.clone(),
+                prog: prog,
+                args: move args,
+                root_markers: [],
+                init_options_json: "",
+                settings_json: "",
+                env: [],
+            })
+        }
+        return .None
+    }
+    if .Some(js) := cfg.find_json_spec(lang) {
+        if !js.enabled || js.command.len == 0 {
+            return .None
+        }
+        return .Some(ResolvedLspSpec {
+            server_key: js.command.clone(),
+            prog: js.command,
+            args: move js.args,
+            root_markers: move js.root_markers,
+            init_options_json: js.init_options_json,
+            settings_json: js.settings_json,
+            env: move js.env,
+        })
     }
     if .Some(cfg_cmd) := cfg.get_server(lang) {
         if cfg_cmd == "off" || cfg_cmd == "none" || cfg_cmd == "false" || cfg_cmd.len == 0 {
             return .None
         }
-        return parse_command_line(cfg_cmd.as_str())
+        if .Some((prog, args)) := parse_command_line(cfg_cmd.as_str()) {
+            return .Some(ResolvedLspSpec {
+                server_key: prog.clone(),
+                prog: prog,
+                args: move args,
+                root_markers: [],
+                init_options_json: "",
+                settings_json: "",
+                env: [],
+            })
+        }
+        return .None
     }
     if custom_lang_lsp.len > 0 {
         if custom_lang_lsp == "off" || custom_lang_lsp == "none" {
             return .None
         }
-        return parse_command_line(custom_lang_lsp)
+        if .Some((prog, args)) := parse_command_line(custom_lang_lsp) {
+            return .Some(ResolvedLspSpec {
+                server_key: prog.clone(),
+                prog: prog,
+                args: move args,
+                root_markers: [],
+                init_options_json: "",
+                settings_json: "",
+                env: [],
+            })
+        }
+        return .None
     }
     cands := candidate_commands_for_lang(lang)
     for c in &cands {
         if .Some((prog, args)) := parse_command_line(c.as_str()) {
             if find_binary_in_path(prog.as_str()) {
-                return .Some((prog, move args))
+                return .Some(ResolvedLspSpec {
+                    server_key: prog.clone(),
+                    prog: prog,
+                    args: move args,
+                    root_markers: [],
+                    init_options_json: "",
+                    settings_json: "",
+                    env: [],
+                })
             }
         }
     }
     .None
 }
 
+pub fn resolve_server_command(
+    lang: &str,
+    override_cmd: &str,
+    cfg: &LspConfig,
+    custom_lang_lsp: &str,
+) -> Option<(string, []string)> {
+    match resolve_server_spec(lang, override_cmd, cfg, custom_lang_lsp) {
+        .Some(sp) => .Some((sp.prog, move sp.args)),
+        .None => .None,
+    }
+}
+
 pub fn describe_lang_lsp(lang: &str, cfg: &LspConfig, custom_lang_lsp: &str) -> string {
+    if .Some(js) := cfg.find_json_spec(lang) {
+        if !js.enabled { return f"disabled in {js.source}" }
+        cmd_s := js.full_command_display()
+        inst := if find_binary_in_path(js.command.as_str()) { "installed" } else { "missing" }
+        return f"lsp.json ({inst}): {cmd_s}"
+    }
     if .Some(cfg_cmd) := cfg.get_server(lang) {
         if cfg_cmd == "off" || cfg_cmd == "none" { return "disabled in config" }
         return f"config: {cfg_cmd}"
@@ -492,6 +1052,7 @@ impl LspClient {
     pub fn new() -> LspClient {
         LspClient {
             proc: .None,
+            server_key: "",
             server_name: "",
             root_dir: "",
             initialized: false,
@@ -501,6 +1062,9 @@ impl LspClient {
             latest_completion_id: 0,
             latest_inlay_hint_id: 0,
             active_lang: "plain",
+            languages: Set<string>::new(),
+            init_options_json: "",
+            settings_json: "",
             pending: Map<i64, PendingReq>::new(),
             read_buf: [],
             opened_uris: Set<string>::new(),
@@ -529,9 +1093,32 @@ impl LspClient {
         buf.byte_col_from_utf16(line, lsp_col)
     }
 
-    pub fn start(&mut self, prog: string, move args: []string, root_dir: string) -> Result<(), string> {
+    pub fn start_with_opts(
+        &mut self,
+        prog: string,
+        move args: []string,
+        root_dir: string,
+        server_key: string,
+        init_options_json: string,
+        settings_json: string,
+        env_vars: &[]LspEnvVar,
+    ) -> Result<(), string> {
         self.stop()
-        mut cmd := proc.Command::new(prog.clone(), move args)
+        mut actual_prog := prog.clone()
+        mut actual_args := move args
+        if env_vars.len > 0 {
+            mut env_args: []string = []
+            for ev in env_vars {
+                env_args.push(f"{ev.key}={ev.value}")
+            }
+            env_args.push(prog.clone())
+            for a in &actual_args {
+                env_args.push(a.clone())
+            }
+            actual_prog = "env"
+            actual_args = move env_args
+        }
+        mut cmd := proc.Command::new(actual_prog, move actual_args)
         if root_dir.len > 0 {
             cmd.set_cwd(root_dir.clone())
         }
@@ -546,14 +1133,18 @@ impl LspClient {
             stdin: move stdin,
             stdout: move stdout,
         })
+        self.server_key = server_key.clone()
         self.server_name = prog.clone()
         self.root_dir = root_dir.clone()
+        self.init_options_json = init_options_json.clone()
+        self.settings_json = settings_json.clone()
         self.initialized = false
         self.use_utf8 = false
         self.supports_inlay_hints = false
         self.next_id = 1
         self.latest_completion_id = 0
         self.latest_inlay_hint_id = 0
+        self.languages.clear()
         self.pending.clear()
         self.read_buf.clear()
         self.opened_uris.clear()
@@ -561,6 +1152,11 @@ impl LspClient {
 
         self.send_initialize()
         .Ok
+    }
+
+    pub fn start(&mut self, prog: string, move args: []string, root_dir: string) -> Result<(), string> {
+        skey := f"{prog}|{root_dir}"
+        self.start_with_opts(prog.clone(), move args, root_dir.clone(), skey, "", "", &[])
     }
 
     pub fn stop(&mut self) {
@@ -597,6 +1193,10 @@ impl LspClient {
         self.latest_completion_id = 0
         self.latest_inlay_hint_id = 0
         self.active_lang = "plain"
+        self.server_key = ""
+        self.languages.clear()
+        self.init_options_json = ""
+        self.settings_json = ""
         self.pending.clear()
         self.opened_uris.clear()
         self.read_buf.clear()
@@ -649,6 +1249,7 @@ impl LspClient {
         w.end() // positionEncodings
         w.end() // general
         w.key("workspace"); w.object()
+        w.key("configuration"); w.boolean(true)
         w.key("inlayHint"); w.object()
         w.key("refreshSupport"); w.boolean(true)
         w.end() // inlayHint
@@ -673,7 +1274,18 @@ impl LspClient {
         w.end() // capabilities
         w.end() // params
         w.end() // root
-        _ := self.send_raw(w.finish().unwrap_or_default().as_str())
+        mut payload := w.finish().unwrap_or_default()
+        if self.init_options_json.len > 0 && payload.len >= 2 && payload[payload.len - 2] == b'}' && payload[payload.len - 1] == b'}' {
+            prefix := &payload[0..(payload.len - 2)]
+            payload = f"{prefix},\"initializationOptions\":{self.init_options_json}}}}}"
+        }
+        _ := self.send_raw(payload.as_str())
+    }
+
+    pub fn send_did_change_configuration(&mut self, settings_json: &str) {
+        if settings_json.len == 0 || !self.is_running() { return }
+        payload := f"{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{{\"settings\":{settings_json}}}}}"
+        _ := self.send_raw(payload.as_str())
     }
 
     fn send_initialized(&mut self) {
@@ -932,6 +1544,62 @@ impl LspClient {
         events
     }
 
+    fn reply_workspace_configuration(&mut self, doc: &json.Doc, id_node: i32, params_node: i32) {
+        id_raw := doc.raw_span(id_node)
+        items_n := doc.field(params_node, "items")
+        mut arr := "["
+        if items_n >= 0 && doc.kind(items_n) == .Array {
+            cnt := doc.count(items_n)
+            sdoc_opt := if self.settings_json.len > 0 {
+                match json.Doc::parse(self.settings_json.as_str()) {
+                    .Ok(sd) => .Some(sd),
+                    .Err(_) => .None,
+                }
+            } else { .None }
+            for i in 0..cnt {
+                if i > 0 { arr += "," }
+                it := doc.at(items_n, i)
+                sec := doc.get_str(it, "section").unwrap_or("")
+                mut val_json := "null"
+                if .Some(sd) := &sdoc_opt {
+                    if sec.len == 0 {
+                        val_json = self.settings_json.clone()
+                    } else if sd.kind(sd.root) == .Object {
+                        // Support dotted sections like "python.analysis"
+                        mut cur := sd.root
+                        mut start := 0
+                        mut k := 0
+                        mut ok_sec := true
+                        while k <= sec.len {
+                            if k == sec.len || sec[k] == b'.' {
+                                part := &sec[start..k]
+                                nxt := sd.field(cur, part)
+                                if nxt < 0 {
+                                    ok_sec = false
+                                    break
+                                }
+                                cur = nxt
+                                start = k + 1
+                            }
+                            k += 1
+                        }
+                        if ok_sec && cur >= 0 {
+                            val_json = sd.raw_span(cur)
+                        } else {
+                            // Also try literal top-level key (e.g. "rust-analyzer")
+                            lit := sd.field(sd.root, sec.as_str())
+                            if lit >= 0 { val_json = sd.raw_span(lit) }
+                        }
+                    }
+                }
+                arr += val_json
+            }
+        }
+        arr += "]"
+        payload := f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{arr}}}"
+        _ := self.send_raw(payload.as_str())
+    }
+
     fn handle_message(&mut self, body: &str, events: &mut []LspEvent) {
         doc := match json.Doc::parse(body) {
             .Ok(d) => d,
@@ -946,6 +1614,11 @@ impl LspClient {
         match method_opt {
             .Some(method) => {
                 if has_id {
+                    if method == "workspace/configuration" {
+                        params := doc.field(root, "params")
+                        self.reply_workspace_configuration(&doc, id_node, params)
+                        return
+                    }
                     // Server-to-client request: reply null so server does not stall
                     self.reply_null(&doc, id_node)
                     if method == "workspace/inlayHint/refresh" {
@@ -1025,6 +1698,10 @@ impl LspClient {
                         }
                         self.initialized = true
                         self.send_initialized()
+                        if self.settings_json.len > 0 {
+                            sjson := self.settings_json.clone()
+                            self.send_did_change_configuration(sjson.as_str())
+                        }
                         events.push(.Initialized(self.use_utf8))
                     },
                     .Hover => {
@@ -1354,4 +2031,135 @@ pub fn parse_inlay_hints_json(json_array: &str) -> []InlayHint {
         .Err(_) => { return [] },
     }
     parse_inlay_hints(&doc, doc.root)
+}
+
+impl LspManager {
+    pub fn new() -> LspManager {
+        LspManager { clients: [] }
+    }
+
+    pub fn find_by_key(&self, full_key: &str) -> i32 {
+        for i in 0..self.clients.len {
+            if self.clients[i].is_running() && self.clients[i].server_key == full_key {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn find_for_uri(&self, uri: &str) -> i32 {
+        if uri.len == 0 { return -1 }
+        for i in 0..self.clients.len {
+            if self.clients[i].is_running() && self.clients[i].opened_uris.contains(uri.str()) {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn find_for_lang_root(&self, lang: &str, root_dir: &str) -> i32 {
+        if lang.len == 0 { return -1 }
+        // Exact root match first
+        for i in 0..self.clients.len {
+            c := &self.clients[i]
+            if c.is_running() && c.root_dir == root_dir && (c.active_lang == lang || c.languages.contains(lang.str())) {
+                return i
+            }
+        }
+        // Fallback: any running server already handling this language
+        for i in 0..self.clients.len {
+            c := &self.clients[i]
+            if c.is_running() && (c.active_lang == lang || c.languages.contains(lang.str())) {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn find_for_buffer(&self, lang: &str, root_dir: &str, uri: &str) -> i32 {
+        u_idx := self.find_for_uri(uri)
+        if u_idx >= 0 { return u_idx }
+        self.find_for_lang_root(lang, root_dir)
+    }
+
+    pub fn ensure_started(&mut self, lang: &str, root_dir: &str, spec: &ResolvedLspSpec) -> Result<(i32, bool), string> {
+        full_key := f"{spec.server_key}|{root_dir}"
+        existing := self.find_by_key(full_key.as_str())
+        if existing >= 0 {
+            _ := self.clients[existing].languages.insert(lang.str())
+            return .Ok((existing, false))
+        }
+
+        // Reuse any stopped slot or append a new LspClient
+        mut slot := -1
+        for i in 0..self.clients.len {
+            if !self.clients[i].is_running() {
+                slot = i
+                break
+            }
+        }
+        if slot < 0 {
+            slot = self.clients.len
+            self.clients.push(LspClient::new())
+        }
+
+        args_copy := clone_str_list(&spec.args)
+        match self.clients[slot].start_with_opts(
+            spec.prog.clone(),
+            move args_copy,
+            root_dir.str(),
+            full_key,
+            spec.init_options_json.clone(),
+            spec.settings_json.clone(),
+            &spec.env,
+        ) {
+            .Ok => {
+                self.clients[slot].active_lang = lang.str()
+                _ := self.clients[slot].languages.insert(lang.str())
+                .Ok((slot, true))
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+
+    pub fn stdout_fds(&self) -> []i32 {
+        mut fds: []i32 = []
+        for i in 0..self.clients.len {
+            fd := self.clients[i].stdout_fd()
+            if fd >= 0 { fds.push(fd) }
+        }
+        fds
+    }
+
+    pub fn running_count(&self) -> i32 {
+        mut n := 0
+        for i in 0..self.clients.len {
+            if self.clients[i].is_running() { n += 1 }
+        }
+        n
+    }
+
+    pub fn stop_client(&mut self, idx: i32) {
+        if idx >= 0 && idx < self.clients.len {
+            self.clients[idx].stop()
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for i in 0..self.clients.len {
+            self.clients[i].stop()
+        }
+    }
+
+    pub fn poll_all_events(&mut self) -> [](i32, LspEvent) {
+        mut out: [](i32, LspEvent) = []
+        for i in 0..self.clients.len {
+            if !self.clients[i].is_running() { continue }
+            evs := self.clients[i].poll_events()
+            for ev in move evs {
+                out.push((i, move ev))
+            }
+        }
+        out
+    }
 }

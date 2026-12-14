@@ -254,22 +254,39 @@ impl Terminal {
         .None
     }
 
-    pub fn poll_stdin_and_lsp(&mut self, lsp_fd: i32, timeout_ms: i32) -> (InputEvent, bool) {
-        buffered := self.pop_buffered(false)
-        if buffered != .None {
-            mut lsp_ready := false
-            if lsp_fd >= 0 {
-                mut fds: []u8 = []
-                append_pollfd(&mut fds, lsp_fd, 1)
-                unsafe {
-                    r := sys.fd_poll(&mut fds, 1, 0)
-                    if r > 0 {
-                        rev := read_u16_le(&fds, 6)
-                        if rev.bit_and(1 + 16 + 8) != 0 { lsp_ready = true }
-                    }
+    fn any_fd_ready(lsp_fds: &[]i32) -> bool {
+        if lsp_fds.len == 0 { return false }
+        mut fds: []u8 = []
+        mut nfds: i64 = 0
+        for fd in lsp_fds {
+            if fd >= 0 {
+                append_pollfd(&mut fds, fd, 1)
+                nfds += 1
+            }
+        }
+        if nfds == 0 { return false }
+        unsafe {
+            r := sys.fd_poll(&mut fds, nfds, 0)
+            if r > 0 {
+                for k in 0..i32(nfds) {
+                    rev := read_u16_le(&fds, k * 8 + 6)
+                    if rev.bit_and(1 + 16 + 8) != 0 { return true }
                 }
             }
-            return (buffered, lsp_ready)
+        }
+        false
+    }
+
+    pub fn poll_stdin_and_lsp(&mut self, lsp_fd: i32, timeout_ms: i32) -> (InputEvent, bool) {
+        mut fds: []i32 = []
+        if lsp_fd >= 0 { fds.push(lsp_fd) }
+        self.poll_stdin_and_lsps(&fds, timeout_ms)
+    }
+
+    pub fn poll_stdin_and_lsps(&mut self, lsp_fds: &[]i32, timeout_ms: i32) -> (InputEvent, bool) {
+        buffered := self.pop_buffered(false)
+        if buffered != .None {
+            return (buffered, Terminal::any_fd_ready(lsp_fds))
         }
 
         self.compact()
@@ -280,18 +297,7 @@ impl Terminal {
             if self.esc_since_ms == 0 {
                 self.esc_since_ms = now0
             } else if now0 - self.esc_since_ms >= expiry_ms {
-                mut lsp_rdy := false
-                if lsp_fd >= 0 {
-                    mut lf: []u8 = []
-                    append_pollfd(&mut lf, lsp_fd, 1)
-                    unsafe {
-                        lr := sys.fd_poll(&mut lf, 1, 0)
-                        if lr > 0 {
-                            rev := read_u16_le(&lf, 6)
-                            if rev.bit_and(1 + 16 + 8) != 0 { lsp_rdy = true }
-                        }
-                    }
-                }
+                lsp_rdy := Terminal::any_fd_ready(lsp_fds)
                 ev_exp := self.pop_buffered(true)
                 if ev_exp != .None {
                     return (ev_exp, lsp_rdy)
@@ -312,9 +318,11 @@ impl Terminal {
         mut fds: []u8 = []
         append_pollfd(&mut fds, 0, 1)
         mut nfds: i64 = 1
-        if lsp_fd >= 0 {
-            append_pollfd(&mut fds, lsp_fd, 1)
-            nfds = 2
+        for fd in lsp_fds {
+            if fd >= 0 {
+                append_pollfd(&mut fds, fd, 1)
+                nfds += 1
+            }
         }
 
         mut rc: i64 = 0
@@ -335,9 +343,12 @@ impl Terminal {
         }
 
         mut lsp_ready := false
-        if nfds == 2 {
-            rev_lsp := read_u16_le(&fds, 14)
-            if rev_lsp.bit_and(1 + 16 + 8) != 0 { lsp_ready = true }
+        for k in 1..i32(nfds) {
+            rev_lsp := read_u16_le(&fds, k * 8 + 6)
+            if rev_lsp.bit_and(1 + 16 + 8) != 0 {
+                lsp_ready = true
+                break
+            }
         }
 
         rev_in := read_u16_le(&fds, 6)
