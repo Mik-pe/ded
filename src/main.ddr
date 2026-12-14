@@ -14,7 +14,7 @@ import std.text as text
 import std.time as time
 import sys
 
-const DED_VERSION: string = "ded 0.2.1 (written in Dunder 2.6.0)"
+const DED_VERSION: string = "ded 0.2.2 (written in Dunder 2.6.0)"
 
 const HELP_TEXT: string = """
 ded — Terminal-first modal code editor written in Dunder
@@ -559,8 +559,15 @@ fn main() -> i32 {
     }
     defer { terminal.leave() }
 
-    mut ed := ed_mod.Editor::new(keymap, lsp_enabled, lsp_override, &files)
+    mut ed := ed_mod.Editor::new_with_startup_lsp(keymap, lsp_enabled, lsp_override.clone(), &files, false)
     ed.apply_config(&user_cfg)
+    if !lsp_enabled {
+        ed.lsp_enabled = false
+        ed.lsp_cfg.enabled = false
+    } else if lsp_override.len > 0 {
+        ed.lsp_enabled = true
+        ed.lsp_cfg.enabled = true
+    }
     ed.keymap = keymap
     ed.theme_id = theme_id
     ed.prev_theme_id = theme_id
@@ -593,8 +600,9 @@ fn main() -> i32 {
     }
     if lsp_config_override.len > 0 {
         ed.lsp_json_override = lsp_config_override
-        ed.reload_lsp_json(false)
+        _ := ed.lsp_cfg.reload_json_files(ed.cwd.as_str(), ed.lsp_json_override.as_str())
     }
+    ed.ensure_lsp_for_active()
     ed.kitty_supported = terminal.kitty_graphics || img.detect_kitty_graphics()
     defer { ed.stop_all_lsp() }
     defer { ed.agent_runner.cancel() }

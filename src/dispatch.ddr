@@ -21,9 +21,36 @@ pub fn handle_event(ed: &mut ed_mod.Editor, ev: term.InputEvent) -> bool {
             true
         },
         .Key(kev) => {
-            // Any key dismisses hover popup unless scrolling? Dismiss hover cleanly on keypress
-            if ed.hover.active && !(kev.key == .Char(`K`) && !kev.ctrl && !kev.alt) {
-                ed.hover.active = false
+            if ed.hover.active {
+                if kev.key == .Escape {
+                    ed.hover.active = false
+                    ed.hover.scroll_y = 0
+                    ed.hover.max_scroll = 0
+                    return true
+                }
+                if ed.hover.max_scroll > 0 {
+                    if kev.key == .Down || (!kev.ctrl && !kev.alt && kev.key == .Char(`j`)) {
+                        ed.scroll_hover(1)
+                        return true
+                    }
+                    if kev.key == .Up || (!kev.ctrl && !kev.alt && kev.key == .Char(`k`)) {
+                        ed.scroll_hover(-1)
+                        return true
+                    }
+                    if kev.key == .PageDown || (kev.ctrl && kev.key == .Char(`d`)) {
+                        ed.scroll_hover(6)
+                        return true
+                    }
+                    if kev.key == .PageUp || (kev.ctrl && kev.key == .Char(`u`)) {
+                        ed.scroll_hover(-6)
+                        return true
+                    }
+                }
+                if !(kev.key == .Char(`K`) && !kev.ctrl && !kev.alt) {
+                    ed.hover.active = false
+                    ed.hover.scroll_y = 0
+                    ed.hover.max_scroll = 0
+                }
             }
             if ed.mode == .JumpWord {
                 ed.handle_jump_word_key(kev)

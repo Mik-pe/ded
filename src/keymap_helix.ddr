@@ -476,6 +476,7 @@ fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
         `d` => { ed.open_diag_picker() },
         `s` => { ed.request_symbols() },
         `T` => { ed.open_theme_picker() },
+        `l` => { ed.execute_command("lsp") },
         `L` => { ed.open_layout_picker() },
         `k` => { ed.request_hover() },
         `i` => { ed.toggle_inlay_hints() },

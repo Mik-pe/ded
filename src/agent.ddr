@@ -45,6 +45,7 @@ pub struct AgentPromptCtx {
     after: string,
     line_prefix: string,
     line_suffix: string,
+    diagnostics: string,
 }
 
 pub struct ResolvedCommand {
@@ -299,6 +300,10 @@ pub fn build_headless_prompt(ctx: &AgentPromptCtx, include_context: bool) -> str
     p += f"File: {ctx.file_path} ({ctx.lang})\n"
     p += f"Cursor: line {ctx.line1}, col {ctx.col1}\n"
     p += f"Instruction: {ctx.instruction}\n"
+
+    if ctx.diagnostics.len > 0 {
+        p += f"\nActive LSP diagnostics in target region:\n{ctx.diagnostics}\n"
+    }
 
     if ctx.is_replace {
         if include_context && ctx.before.len > 0 {

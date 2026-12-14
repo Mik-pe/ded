@@ -172,10 +172,13 @@ enabled = true
 python = "basedpyright-langserver --stdio"
 cpp = "clangd --background-index"
 
-# Alternatively, configure rich per-project or global LSPs in `lsp.json`
-# (~/.config/ded/lsp.json, .ded/lsp.json, ./lsp.json, or --lsp-config <path>).
-# Run `:lsp init` for a starter `lsp.json` supporting `command`, `args`, `languages`,
-# `root_markers`, `initialization_options`, `settings`, `env`, and `enabled`.
+# Alternatively, configure rich per-project or global LSPs in `lsp.json` — ded automatically
+# discovers `.github/lsp.json` (VS Code / Copilot `lspServers` + `fileExtensions`),
+# `.vscode/lsp.json`, `.cursor/lsp.json`, `.claude/lsp.json`, `.zed/settings.json` (JSONC `lsp`),
+# `.lsp.json`, `lsp.json`, `.ded/lsp.json`, `~/.copilot/lsp-config.json`, `~/.config/zed/settings.json`,
+# `~/.config/ded/lsp.json`, and `--lsp-config <path>` (walking up to repo root!).
+# Run `:lsp init` for a starter `lsp.json` supporting `command`, `args`, `languages`, `fileExtensions`,
+# `cwd`, `root_markers`, `initialization_options`, `settings`, `env`, and `enabled`.
 # Multiple LSP servers run concurrently across open buffers of different languages!
 
 [inlay_hints]

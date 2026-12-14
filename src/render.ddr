@@ -1,3 +1,4 @@
+import .agent as agent
 import .buffer as buf
 import .config as cfg
 import .editor as ed_mod
@@ -9,6 +10,7 @@ import .lsp as lsp
 import .term as term
 import .theme as theme
 import std.bytes as bytes
+import std.text as text
 
 fn push_str(out: &mut []u8, s: &str) {
     bytes.append_str(&mut out, s)
@@ -292,22 +294,45 @@ fn diag_at_col(diags: &[]lsp.Diagnostic, line: i32, byte_col: i32, use_utf8: boo
     best
 }
 
-fn first_diag_on_line(diags: &[]lsp.Diagnostic, line: i32) -> Option<(lsp.DiagSeverity, string)> {
+fn first_diag_on_line(diags: &[]lsp.Diagnostic, line: i32) -> Option<(lsp.DiagSeverity, string, i32)> {
     mut best_sev: Option<lsp.DiagSeverity> = .None
     mut best_msg := ""
+    mut count := 0
     for d in diags {
         if line >= d.start_line && line <= d.end_line {
-            if best_sev.is_none() || d.severity == .Error {
+            count += 1
+            if best_sev.is_none() || (d.severity == .Error && best_sev != .Some(.Error)) {
                 best_sev = .Some(d.severity)
-                best_msg = d.message.clone()
-                if d.severity == .Error { break }
+                best_msg = lsp.sanitize_single_line(d.message.as_str())
             }
         }
     }
     match best_sev {
-        .Some(s) => .Some((s, best_msg)),
+        .Some(s) => .Some((s, best_msg, count)),
         .None => .None,
     }
+}
+
+fn byte_in_agent_target(ed: &ed_mod.Editor, buf_id: i32, row: i32, byte_col: i32) -> bool {
+    if !(ed.mode == .AgentPrompt || ed.agent_runner.is_running()) { return false }
+    if !ed.agent_target.active || ed.agent_target.buf_id != buf_id { return false }
+    if !ed.agent_target.is_replace { return false }
+    pos := buf.Pos { line: row, col: byte_col }
+    buf.pos_le(ed.agent_target.start, pos) && buf.pos_lt(pos, ed.agent_target.end)
+}
+
+fn line_in_agent_target(ed: &ed_mod.Editor, buf_id: i32, row: i32) -> bool {
+    if !(ed.mode == .AgentPrompt || ed.agent_runner.is_running()) { return false }
+    if !ed.agent_target.active || ed.agent_target.buf_id != buf_id { return false }
+    if ed.agent_target.is_replace {
+        end_l := if ed.agent_target.end.col == 0 && ed.agent_target.end.line > ed.agent_target.start.line {
+            ed.agent_target.end.line - 1
+        } else {
+            ed.agent_target.end.line
+        }
+        return row >= ed.agent_target.start.line && row <= end_l
+    }
+    row == ed.agent_target.start.line
 }
 
 fn diag_color(th: &theme.Theme, sev: lsp.DiagSeverity) -> theme.Rgb {
@@ -629,6 +654,7 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         "Space g",
         "Space b",
         "Space e",
+        "Space a",
         "Ctrl+p ",
         "Space T",
         ":help  ",
@@ -639,13 +665,14 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         "Live workspace grep",
         "Buffers picker (Ctrl+d to close)",
         "Toggle File Explorer sidebar",
+        "Ask CLI agent (generate / replace)",
         "Command Palette (all actions)",
         "Live-preview Theme Picker (10 themes)",
         "Keybinding & Ex command reference",
         "Quit editor",
     ]
 
-    compact := vh < 22
+    compact := vh < 23
     tagline_h := if compact { 2 } else { 3 }
     pill_h := 2
     card_h := actions_desc.len + 2
@@ -656,7 +683,7 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         mid := 2 + vh / 2
         if mid >= 2 {
             print_centered_plain(out, mid - 1, area_left, area_w, "ded · Terminal-First Editor · Dunder 2.6.0", th.mauve, th.base, true, pen)
-            print_centered_plain(out, mid + 1, area_left, area_w, "Space f: Files  |  Space g: Grep  |  Ctrl+p: Palette  |  :q: Quit", th.subtext, th.base, false, pen)
+            print_centered_plain(out, mid + 1, area_left, area_w, "Space f: Files  |  Space g: Grep  |  Space a: Agent  |  Ctrl+p: Palette", th.subtext, th.base, false, pen)
         }
         pen.reset(out)
         return
@@ -672,11 +699,12 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
 
     if !compact { cur_r += 1 }
     // 2. Centered tagline
-    print_centered_plain(out, cur_r, area_left, area_w, "terminal-first modal editor  ·  Dunder 2.6.0", th.subtext, th.base, false, pen)
+    print_centered_plain(out, cur_r, area_left, area_w, "ded v0.2.2  ·  terminal-first modal editor  ·  Dunder 2.6.0", th.subtext, th.base, false, pen)
     cur_r += 2
 
     // 3. Colored status pills row
     eff_lay := layout.layout_short(ed.effective_layout())
+    ag_lbl := agent.active_agent_label(&ed.agent_cfg)
     mut pills_labels: []string = [
         f" {eff_km} ",
         f" {th_name} ",
@@ -685,9 +713,17 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
         f" kbd:{eff_lay} ",
     ]
     mut pills_colors: []theme.Rgb = [th.teal, th.lavender, th.peach, th.green, th.blue]
+    if ag_lbl.len > 0 && ag_lbl != "auto" {
+        pills_labels.push(f" ai:{ag_lbl} ")
+        pills_colors.push(th.mauve)
+    }
+    if ed.lsp_cfg.loaded_json_paths.len > 0 {
+        pills_labels.push(f" lsp.json:{ed.lsp_cfg.json_specs.len} ")
+        pills_colors.push(th.green)
+    }
     if ed.git_branch.len > 0 {
         pills_labels.push(f" ⎇ {ed.git_branch} ")
-        pills_colors.push(th.mauve)
+        pills_colors.push(th.lavender)
     }
     mut pills_total_w := 0
     for i in 0..pills_labels.len {
@@ -893,35 +929,47 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
         }
 
         is_cur_line := row_idx == cur.line
-        line_bg := if is_cur_line { th.curline_bg } else { th.base }
+        is_agent_line := line_in_agent_target(ed, b.id, row_idx)
+        line_bg := if is_agent_line {
+            mix_rgb(if is_cur_line { th.curline_bg } else { th.base }, th.mauve, 14)
+        } else if is_cur_line {
+            th.curline_bg
+        } else {
+            th.base
+        }
 
-        // Sign gutter: diagnostic dot takes priority over git diff mark
-        match line_diag_severity(&buf_diags, row_idx) {
-            .Some(sev) => {
-                pen.apply(out, diag_color(th, sev), th.base, false, false, false, false, th.base)
-                push_str(out, "●")
-            },
-            .None => {
-                gdiff := if row_idx < buf_diffs.len { buf_diffs[row_idx] } else { git.DiffKind.None }
-                match gdiff {
-                    .Added => {
-                        pen.apply(out, th.green, th.base, false, false, false, false, th.base)
-                        push_str(out, "▎")
-                    },
-                    .Modified => {
-                        pen.apply(out, th.yellow, th.base, false, false, false, false, th.base)
-                        push_str(out, "▎")
-                    },
-                    .Deleted => {
-                        pen.apply(out, th.red, th.base, false, false, false, false, th.base)
-                        push_str(out, "▁")
-                    },
-                    .None => {
-                        pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
-                        push_str(out, " ")
-                    },
-                }
-            },
+        // Sign gutter: agent target star / diagnostic dot / git diff mark
+        if is_agent_line && row_idx == ed.agent_target.start.line {
+            pen.apply(out, th.mauve, th.base, true, false, false, false, th.base)
+            push_str(out, "✦")
+        } else {
+            match line_diag_severity(&buf_diags, row_idx) {
+                .Some(sev) => {
+                    pen.apply(out, diag_color(th, sev), th.base, false, false, false, false, th.base)
+                    push_str(out, "●")
+                },
+                .None => {
+                    gdiff := if row_idx < buf_diffs.len { buf_diffs[row_idx] } else { git.DiffKind.None }
+                    match gdiff {
+                        .Added => {
+                            pen.apply(out, th.green, th.base, false, false, false, false, th.base)
+                            push_str(out, "▎")
+                        },
+                        .Modified => {
+                            pen.apply(out, th.yellow, th.base, false, false, false, false, th.base)
+                            push_str(out, "▎")
+                        },
+                        .Deleted => {
+                            pen.apply(out, th.red, th.base, false, false, false, false, th.base)
+                            push_str(out, "▁")
+                        },
+                        .None => {
+                            pen.apply(out, th.overlay, th.base, false, false, false, false, th.base)
+                            push_str(out, " ")
+                        },
+                    }
+                },
+            }
         }
 
         if show_nums {
@@ -992,6 +1040,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
             kind := token_kind_at(&tokens, bi)
             st := ed.syntax.token_style(th, kind)
             (is_sel, is_sec_cur, is_any_cur) := byte_in_selection(b, row_idx, bi, is_vline, ed_mode)
+            is_agent_sel := byte_in_agent_target(ed, b.id, row_idx, bi)
             is_search := byte_in_search(&search_matches, row_idx, bi)
             is_bmatch := match bracket_match {
                 .Some(mp) => mp.line == row_idx && mp.col == bi,
@@ -1039,6 +1088,8 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
 
             (fg, bg) := if is_sec_cur {
                 (th.sec_cursor_fg, th.sec_cursor_bg)
+            } else if is_agent_sel {
+                (st.fg, mix_rgb(th.sel_bg, th.mauve, 24))
             } else if is_sel {
                 (st.fg, th.sel_bg)
             } else if is_search {
@@ -1091,13 +1142,16 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
         }
 
         if drawn + 4 < cc {
-            if .Some((sev, msg)) := first_diag_on_line(&buf_diags, row_idx) {
-                pen.apply(out, diag_color(th, sev), line_bg, false, false, false, false, th.base)
+            if .Some((sev, msg, dcnt)) := first_diag_on_line(&buf_diags, row_idx) {
+                base_dc := diag_color(th, sev)
+                virt_fg := if is_cur_line { base_dc } else { mix_rgb(base_dc, th.subtext, 28) }
+                pen.apply(out, virt_fg, line_bg, false, true, false, false, th.base)
                 push_str(out, "  ")
                 drawn += 2
                 avail := cc - drawn
                 if avail > 4 {
-                    raw_v := f"● {msg}"
+                    extra_s := if dcnt > 1 { f" (+{dcnt - 1})" } else { "" }
+                    raw_v := f"● {msg}{extra_s}"
                     (clipped, cl_w) := truncate_utf8_cols(raw_v.as_str(), avail, tw)
                     push_str(out, clipped.as_str())
                     drawn += cl_w
@@ -1134,45 +1188,15 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         .AgentPrompt => (" AGENT ", th.mauve),
     }
 
-    pen.apply(out, th.base, mode_bg, true, false, false, false, th.base)
-    push_str(out, mode_label)
-
     (km_label, km_fg) := match ed.keymap {
         .Vim => (" VIM ", th.green),
         .Helix => (" HX ", th.teal),
-    }
-    pen.apply(out, km_fg, th.surface1, true, false, false, false, th.base)
-    push_str(out, km_label)
-
-    mut used_left := str_cols(mode_label) + str_cols(km_label)
-
-    if ed.git_branch.len > 0 {
-        git_s := f" ⎇ {ed.git_branch} "
-        pen.apply(out, th.lavender, th.surface0, true, false, false, false, th.base)
-        push_str(out, git_s.as_str())
-        used_left += str_cols(git_s.as_str())
     }
 
     b := &ed.buffers[ed.active_buf]
     dirty_s := if b.dirty { " [+]" } else { "" }
     ro_s := if b.read_only { " [RO]" } else { "" }
     sel_s := if b.selections.len > 1 { f" ({b.selections.len} sel)" } else { "" }
-    left_info := f" {b.display_name()}{dirty_s}{ro_s}{sel_s} "
-
-    pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
-    push_str(out, left_info.as_str())
-    used_left += str_cols(left_info.as_str())
-
-    if ed.agent_runner.is_running() {
-        spin := ed.agent_runner.spinner_glyph()
-        albl := ed.agent_runner.active_label()
-        esecs := ed.agent_runner.elapsed_secs()
-        ag_s := f" {spin} {albl} {esecs}s "
-        pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
-        push_str(out, ag_s.as_str())
-        used_left += str_cols(ag_s.as_str())
-        pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
-    }
 
     (errs, warns) := ed.active_diagnostics_count()
     lsp_running := ed.active_lsp_running()
@@ -1214,24 +1238,109 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         .Off => "RAW",
     }
     eff_lay := layout.layout_short(ed.effective_layout())
-    tail_info := f" │ {eff_lay} │ {lig_badge} │ {tname} │ {lname} │ Ln {cur.line + 1}:{vis_col} │ {pct_s} "
-    right_info := f"{pend_part} {lsp_s}{tail_info}"
-    r_cols := str_cols(right_info.as_str())
 
-    mut gap := ed.term_cols - used_left - r_cols
+    // Build agent pill string if running
+    ag_s := if ed.agent_runner.is_running() {
+        spin := ed.agent_runner.spinner_glyph()
+        albl := ed.agent_runner.active_label()
+        esecs := ed.agent_runner.elapsed_secs()
+        f" {spin} {albl} {esecs}s "
+    } else { "" }
+
+    // Essential right core (never dropped unless terminal is tiny)
+    pos_seg := f"Ln {cur.line + 1}:{vis_col}"
+    core_right_w := str_cols(pend_part.as_str()) + 1 + str_cols(lsp_s.as_str()) + 3 + str_cols(lname.as_str()) + 3 + str_cols(pos_seg.as_str()) + 3 + str_cols(pct_s.as_str()) + 1
+
+    // Left chrome: clip git branch & filename smartly so core right info never gets shoved off-screen
+    pen.apply(out, th.base, mode_bg, true, false, false, false, th.base)
+    push_str(out, mode_label)
+    pen.apply(out, km_fg, th.surface1, true, false, false, false, th.base)
+    push_str(out, km_label)
+    mut used_left := str_cols(mode_label) + str_cols(km_label)
+
+    ag_w := str_cols(ag_s.as_str())
+    left_budget := ed.term_cols - core_right_w - 1
+
+    if ed.git_branch.len > 0 && ed.term_cols >= 74 {
+        raw_git := f" ⎇ {ed.git_branch} "
+        max_git := if ed.term_cols >= 110 { 24 } else { 14 }
+        (git_clip, gw) := truncate_utf8_cols(raw_git.as_str(), max_git, 4)
+        if used_left + gw + ag_w + 10 <= left_budget {
+            pen.apply(out, th.lavender, th.surface0, true, false, false, false, th.base)
+            push_str(out, git_clip.as_str())
+            used_left += gw
+        }
+    }
+
+    raw_left_info := f" {b.display_name()}{dirty_s}{ro_s}{sel_s} "
+    mut file_budget := left_budget - used_left - ag_w
+    if file_budget < 10 { file_budget = ed.term_cols - used_left - ag_w }
+    if file_budget > 0 {
+        (left_clip, lw) := truncate_utf8_cols(raw_left_info.as_str(), file_budget, 4)
+        pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+        push_str(out, left_clip.as_str())
+        used_left += lw
+    }
+
+    if ag_w > 0 && used_left + ag_w <= ed.term_cols {
+        pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
+        push_str(out, ag_s.as_str())
+        used_left += ag_w
+        pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+    }
+
+    // Progressively enable optional right segments based on remaining width
+    avail_right := ed.term_cols - used_left
+    mut r_cols := core_right_w
+    mut show_lig := false
+    mut show_lay := false
+    mut show_theme := false
+    mut show_lang := true
+    mut show_lsp := true
+
+    lig_extra := 3 + str_cols(lig_badge)
+    lay_extra := 3 + str_cols(eff_lay.as_str())
+    theme_extra := 3 + str_cols(tname.as_str())
+    if r_cols + lig_extra <= avail_right {
+        r_cols += lig_extra
+        show_lig = true
+    }
+    if r_cols + lay_extra <= avail_right {
+        r_cols += lay_extra
+        show_lay = true
+    }
+    if r_cols + theme_extra <= avail_right {
+        r_cols += theme_extra
+        show_theme = true
+    }
+    if r_cols > avail_right {
+        show_lang = false
+        r_cols -= (3 + str_cols(lname.as_str()))
+    }
+    if r_cols > avail_right {
+        show_lsp = false
+        r_cols -= (1 + str_cols(lsp_s.as_str()) + 3)
+    }
+
+    mut gap := avail_right - r_cols
     if gap < 0 { gap = 0 }
+    pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
     push_spaces(out, gap)
+
     if used_left + gap < ed.term_cols {
-        avail := ed.term_cols - used_left - gap
-        if avail >= r_cols {
-            if pend_part.len > 0 {
-                pen.apply(out, th.peach, th.surface0, true, false, false, false, th.base)
-                push_str(out, pend_part.as_str())
-            }
+        if pend_part.len > 0 {
+            pen.apply(out, th.peach, th.surface0, true, false, false, false, th.base)
+            push_str(out, pend_part.as_str())
+        }
+        if show_lsp {
             pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
             push_str(out, " ")
-            lsp_fg := if lsp_running && lsp_init && errs == 0 && warns == 0 {
+            lsp_fg := if lsp_running && !lsp_init {
+                th.yellow
+            } else if lsp_running && lsp_init && errs == 0 && warns == 0 {
                 th.green
+            } else if !lsp_running && lsp_total == 0 {
+                th.overlay
             } else {
                 th.subtext
             }
@@ -1240,22 +1349,50 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
             if lsp_running {
                 pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
                 push_str(out, " ")
-                err_fg := if errs > 0 { th.red } else { th.subtext }
+                err_fg := if errs > 0 { th.red } else { th.overlay }
                 pen.apply(out, err_fg, th.surface0, errs > 0, false, false, false, th.base)
                 push_str(out, f"E:{errs}".as_str())
                 pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
                 push_str(out, " ")
-                warn_fg := if warns > 0 { th.yellow } else { th.subtext }
+                warn_fg := if warns > 0 { th.yellow } else { th.overlay }
                 pen.apply(out, warn_fg, th.surface0, warns > 0, false, false, false, th.base)
                 push_str(out, f"W:{warns}".as_str())
             }
-            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
-            push_str(out, tail_info.as_str())
-        } else {
-            (r_clipped, _) := truncate_utf8_cols(right_info.as_str(), avail, 4)
-            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
-            push_str(out, r_clipped.as_str())
         }
+        if show_lay {
+            pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+            push_str(out, " │ ")
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, eff_lay.as_str())
+        }
+        if show_lig {
+            pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+            push_str(out, " │ ")
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, lig_badge)
+        }
+        if show_theme {
+            pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+            push_str(out, " │ ")
+            pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+            push_str(out, tname.as_str())
+        }
+        if show_lang {
+            pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+            push_str(out, " │ ")
+            pen.apply(out, th.lavender, th.surface0, false, false, false, false, th.base)
+            push_str(out, lname.as_str())
+        }
+        if show_lsp || show_lang || show_lig || show_lay || show_theme {
+            pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+            push_str(out, " │ ")
+        }
+        pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+        push_str(out, pos_seg.as_str())
+        pen.apply(out, th.surface1, th.surface0, false, false, false, false, th.base)
+        push_str(out, " │ ")
+        pen.apply(out, th.subtext, th.surface0, false, false, false, false, th.base)
+        push_str(out, f"{pct_s} ".as_str())
     }
     pen.reset(out)
 }
@@ -1320,6 +1457,98 @@ fn is_prompt_mode(mode: ed_mod.EditorMode) -> bool {
     mode == .Command || mode == .SearchForward || mode == .SearchBackward || mode == .SelectMatches || mode == .SplitSelection || mode == .AgentPrompt
 }
 
+fn prompt_badge_info(ed: &ed_mod.Editor, pref_cols: i32) -> (string, bool) {
+    if (ed.mode == .SearchForward || ed.mode == .SearchBackward) && ed.cmd_input.len > 0 {
+        matches := ed.buffers[ed.active_buf].find_search_matches(ed.cmd_input.as_str())
+        badge_ok := matches.len > 0
+        badge := if matches.len == 0 {
+            " no matches "
+        } else if matches.len == 1 {
+            " 1 match "
+        } else {
+            f" {matches.len} matches "
+        }
+        return (badge, badge_ok)
+    }
+    if ed.mode == .AgentPrompt && ed.term_cols >= pref_cols + 34 {
+        return (" Enter: run · Esc: cancel ", true)
+    }
+    ("", false)
+}
+
+fn prompt_max_input_width(ed: &ed_mod.Editor, pref_cols: i32, badge_cols: i32) -> i32 {
+    mut w := if badge_cols > 0 && ed.term_cols > pref_cols + badge_cols + 8 {
+        ed.term_cols - pref_cols - badge_cols - 1
+    } else {
+        ed.term_cols - pref_cols
+    }
+    if w < 1 { w = 1 }
+    w
+}
+
+/// Computes horizontally scrolled window of `input` keeping `cursor` visible within `max_w` cols.
+/// Returns (visible_slice, drawn_cols, cursor_screen_offset, has_left_clip, has_right_clip).
+fn prompt_view_slice(input: &str, cursor: i32, max_w: i32) -> (string, i32, i32, bool, bool) {
+    if max_w <= 0 || input.len == 0 {
+        return ("", 0, 0, false, false)
+    }
+    cur_b := buf.snap_utf8_col(input, if cursor < 0 { 0 } else if cursor > input.len { input.len } else { cursor })
+    cur_vis := buf.visual_col(input, cur_b, 4)
+    total_vis := buf.visual_col(input, input.len, 4)
+    if total_vis < max_w {
+        return (input.str(), total_vis, cur_vis, false, false)
+    }
+    // Keep at least 1 cell for cursor at right edge, and reserve 1 cell for left indicator when scrolled
+    mut scroll_vis := 0
+    if cur_vis >= max_w - 1 {
+        scroll_vis = cur_vis - (max_w - 2)
+    }
+    has_left := scroll_vis > 0
+    inner_w := if has_left && max_w > 2 { max_w - 1 } else { max_w }
+    start_b := buf.byte_col_from_visual(input, scroll_vis, 4)
+    actual_start_vis := buf.visual_col(input, start_b, 4)
+    (clipped, cw) := truncate_utf8_cols(&input[start_b..input.len], inner_w, 4)
+    has_right := start_b + clipped.len < input.len
+    mut cur_off := (if has_left && max_w > 2 { 1 } else { 0 }) + (cur_vis - actual_start_vis)
+    if cur_off < 0 { cur_off = 0 }
+    if cur_off > max_w - 1 { cur_off = max_w - 1 }
+    (clipped, cw, cur_off, has_left && max_w > 2, has_right)
+}
+
+fn render_cmd_completions(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+    if ed.mode != .Command || ed.cmd_completions.len == 0 || ed.term_rows < 5 { return }
+    row := ed.term_rows - 2
+    push_move(out, row, 1)
+    pen.apply(out, th.lavender, th.surface0, true, false, false, false, th.base)
+    hdr := " Tab: "
+    push_str(out, hdr)
+    mut used := str_cols(hdr)
+    for i in 0..ed.cmd_completions.len {
+        cand := ed.cmd_completions[i].as_str()
+        pill := f" {cand} "
+        pw := str_cols(pill.as_str())
+        if used + pw + 2 >= ed.term_cols {
+            if used + 2 <= ed.term_cols {
+                pen.apply(out, th.overlay, th.surface0, false, false, false, false, th.base)
+                push_str(out, "…")
+                used += 1
+            }
+            break
+        }
+        pen.apply(out, th.text, th.surface1, false, false, false, false, th.base)
+        push_str(out, pill.as_str())
+        used += pw
+        pen.apply(out, th.overlay, th.surface0, false, false, false, false, th.base)
+        out.push(b' ')
+        used += 1
+    }
+    if used < ed.term_cols {
+        pen.apply(out, th.overlay, th.surface0, false, false, false, false, th.base)
+        push_spaces(out, ed.term_cols - used)
+    }
+    pen.reset(out)
+}
+
 fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
     row := ed.term_rows
     if row < 1 { return }
@@ -1328,41 +1557,38 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
     if is_prompt_mode(ed.mode) {
         prefix := prompt_prefix(ed)
         pref_cols := str_cols(prefix.as_str())
-        mut badge := ""
-        mut badge_ok := false
-        if (ed.mode == .SearchForward || ed.mode == .SearchBackward) && ed.cmd_input.len > 0 {
-            matches := ed.buffers[ed.active_buf].find_search_matches(ed.cmd_input.as_str())
-            badge_ok = matches.len > 0
-            badge = if matches.len == 0 {
-                " no matches "
-            } else if matches.len == 1 {
-                " 1 match "
-            } else {
-                f" {matches.len} matches "
-            }
-        } else if ed.mode == .AgentPrompt && ed.term_cols >= pref_cols + 34 {
-            badge_ok = true
-            badge = " Enter: run · Esc: cancel "
-        }
+        (badge, badge_ok) := prompt_badge_info(ed, pref_cols)
         badge_cols := str_cols(badge.as_str())
-        max_input_w := if badge_cols > 0 && ed.term_cols > pref_cols + badge_cols + 4 {
-            ed.term_cols - pref_cols - badge_cols - 1
-        } else {
-            ed.term_cols - pref_cols
-        }
+        max_input_w := prompt_max_input_width(ed, pref_cols, badge_cols)
+
         pref_fg := if ed.mode == .AgentPrompt { th.mauve } else { th.peach }
         pen.apply(out, pref_fg, th.base, ed.mode == .AgentPrompt, false, false, false, th.base)
         push_str(out, prefix.as_str())
+
+        (clipped, cw, _, has_l, has_r) := prompt_view_slice(ed.cmd_input.as_str(), ed.cmd_cursor, max_input_w)
+        mut used_w := pref_cols
+        if has_l {
+            pen.apply(out, th.peach, th.base, true, false, false, false, th.base)
+            push_str(out, "‹")
+            used_w += 1
+        }
         pen.apply(out, th.text, th.base, false, false, false, false, th.base)
-        (clipped, cw) := truncate_utf8_cols(ed.cmd_input.as_str(), max_input_w, 4)
         push_str(out, clipped.as_str())
-        used_w := pref_cols + cw
+        used_w += cw
+        if has_r && used_w < ed.term_cols {
+            pen.apply(out, th.peach, th.base, true, false, false, false, th.base)
+            push_str(out, "›")
+            used_w += 1
+        }
+
         if badge_cols > 0 && used_w + badge_cols < ed.term_cols {
+            pen.apply(out, th.text, th.base, false, false, false, false, th.base)
             push_spaces(out, ed.term_cols - used_w - badge_cols)
             badge_fg := if ed.mode == .AgentPrompt { th.overlay } else if badge_ok { th.teal } else { th.red }
             pen.apply(out, badge_fg, th.surface0, ed.mode != .AgentPrompt, false, false, false, th.base)
             push_str(out, badge.as_str())
         } else if used_w < ed.term_cols {
+            pen.apply(out, th.text, th.base, false, false, false, false, th.base)
             push_spaces(out, ed.term_cols - used_w)
         }
         pen.reset(out)
@@ -1389,7 +1615,8 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
     if ed.status_msg.len > 0 {
         fg := if ed.status_is_err { th.red } else { th.subtext }
         pen.apply(out, fg, th.base, false, false, false, false, th.base)
-        (clipped, cw) := truncate_utf8_cols(ed.status_msg.as_str(), ed.term_cols, 4)
+        clean_s := lsp.sanitize_single_line(ed.status_msg.as_str())
+        (clipped, cw) := truncate_utf8_cols(clean_s.as_str(), ed.term_cols, 4)
         push_str(out, clipped.as_str())
         if cw < ed.term_cols { push_spaces(out, ed.term_cols - cw) }
         pen.reset(out)
@@ -1402,7 +1629,9 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
         d := &line_diags[0]
         pen.apply(out, diag_color(th, d.severity), th.base, false, false, false, false, th.base)
         code_part := if d.code.len > 0 { f"[{d.code}] " } else { "" }
-        full := f"● {code_part}{d.message}"
+        clean_msg := lsp.sanitize_single_line(d.message.as_str())
+        extra := if line_diags.len > 1 { f" (+{line_diags.len - 1} more)" } else { "" }
+        full := f"● {code_part}{clean_msg}{extra}"
         (clipped, cw) := truncate_utf8_cols(full.as_str(), ed.term_cols, 4)
         push_str(out, clipped.as_str())
         if cw < ed.term_cols { push_spaces(out, ed.term_cols - cw) }
@@ -1502,10 +1731,14 @@ fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme,
         fi := start_idx + row_off
         if fi >= total { break }
         it := &ed.completion.items[ed.completion.filtered[fi]]
-        w := str_cols(it.label.as_str()) + 10
+        det_bonus := if it.detail.len > 0 {
+            dw := str_cols(it.detail.as_str())
+            if dw > 20 { 22 } else { dw + 2 }
+        } else { 0 }
+        w := str_cols(it.label.as_str()) + det_bonus + 9
         if w > max_lbl { max_lbl = w }
     }
-    mut box_w := if max_lbl > 54 { 54 } else { max_lbl }
+    mut box_w := if max_lbl > 56 { 56 } else { max_lbl }
     if box_w < 34 { box_w = 34 }
     if ed.term_cols - 2 < box_w { box_w = ed.term_cols - 2 }
     if box_w < 18 { return }
@@ -1551,12 +1784,14 @@ fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme,
         push_str(out, badge.as_str())
         push_str(out, " ")
 
-        avail := inner_w - 5
+        // Reserve 1 trailing space before right border so text never slams into │/┃
+        avail := inner_w - 6
         mut det_clip := ""
         mut det_w := 0
         if it.detail.len > 0 && avail >= 18 {
             max_d := avail / 2
-            (dc, dw) := truncate_utf8_cols(it.detail.as_str(), max_d, 4)
+            clean_det := lsp.sanitize_single_line(it.detail.as_str())
+            (dc, dw) := truncate_utf8_cols(clean_det.as_str(), max_d, 4)
             det_clip = dc
             det_w = dw
         }
@@ -1581,6 +1816,8 @@ fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme,
             pen.apply(out, lbl_fg, row_bg, false, false, false, false, th.base)
             push_spaces(out, avail - used)
         }
+        pen.apply(out, lbl_fg, row_bg, false, false, false, false, th.base)
+        out.push(b' ')
 
         if row_off >= thumb_start && row_off < thumb_end {
             pen.apply(out, th.lavender, th.mantle, false, false, false, false, th.base)
@@ -1588,7 +1825,16 @@ fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme,
         }
     }
 
-    // Side Detail / Documentation card when space permits
+    if box_w >= 28 {
+        comp_hint := " Tab/↑↓ · Enter · Esc "
+        if str_cols(comp_hint) + 4 <= box_w {
+            push_move(out, top_r + box_h - 1, left_c + 2)
+            pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+            push_str(out, comp_hint)
+        }
+    }
+
+    // Side Detail / Documentation card when space permits (never overlaps statusline)
     if ed.completion.selected >= 0 && ed.completion.selected < total {
         sel_it := &ed.completion.items[ed.completion.filtered[ed.completion.selected]]
         if sel_it.detail.len > 0 || sel_it.documentation.len > 0 {
@@ -1625,11 +1871,19 @@ fn render_completion_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme,
                         dkinds.push(0)
                     }
                 }
-                max_dl := if dlines.len > 10 { 10 } else { dlines.len }
-                if max_dl > 0 && top_r + max_dl + 2 <= ed.term_rows {
-                    draw_box(out, top_r, doc_left, doc_w, max_dl + 2, "Detail", th, pen)
+                max_screen_h := (ed.term_rows - 1) - 2 - 2
+                mut max_dl := if dlines.len > 10 { 10 } else { dlines.len }
+                if max_dl > max_screen_h { max_dl = max_screen_h }
+                if max_dl > 0 {
+                    doc_h := max_dl + 2
+                    mut doc_top := top_r
+                    if doc_top + doc_h > ed.term_rows - 1 {
+                        doc_top = (ed.term_rows - 1) - doc_h
+                    }
+                    if doc_top < 2 { doc_top = 2 }
+                    draw_box(out, doc_top, doc_left, doc_w, doc_h, "Detail", th, pen)
                     for di in 0..max_dl {
-                        push_move(out, top_r + 1 + di, doc_left + 1)
+                        push_move(out, doc_top + 1 + di, doc_left + 1)
                         k := dkinds[di]
                         if k == 2 {
                             pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
@@ -1680,6 +1934,7 @@ fn wrap_lines(txt: &str, max_cols: i32) -> []string {
 struct HoverLine {
     text: string,
     kind: i32, // 0 = prose, 1 = code, 2 = heading, 3 = hr
+    lang: string,
 }
 
 fn parse_hover_lines(txt: &str, max_cols: i32) -> []HoverLine {
@@ -1697,21 +1952,31 @@ fn parse_hover_lines(txt: &str, max_cols: i32) -> []HoverLine {
         i += 1
     }
     mut in_fence := false
+    mut fence_lang := ""
     for rl in &raw_lines {
         ls := rl.as_str()
         if ls.len >= 3 && ls[0] == u8(96) && ls[1] == u8(96) && ls[2] == u8(96) {
             in_fence = !in_fence
+            if in_fence {
+                mut fi := 3
+                while fi < ls.len && ls[fi] == b' ' { fi += 1 }
+                mut fe := fi
+                while fe < ls.len && ls[fe] != b' ' && ls[fe] != b'\t' && ls[fe] != b',' { fe += 1 }
+                fence_lang = (&ls[fi..fe]).str()
+            } else {
+                fence_lang = ""
+            }
             continue
         }
         if in_fence {
             wrapped := wrap_lines(ls, max_cols)
             for wl in &wrapped {
-                out.push(HoverLine { text: wl.clone(), kind: 1 })
+                out.push(HoverLine { text: wl.clone(), kind: 1, lang: fence_lang.clone() })
             }
             continue
         }
         if ls == "---" || ls == "***" || ls == "___" {
-            out.push(HoverLine { text: "", kind: 3 })
+            out.push(HoverLine { text: "", kind: 3, lang: "" })
             continue
         }
         if ls.len >= 2 && ls[0] == b'#' {
@@ -1721,28 +1986,51 @@ fn parse_hover_lines(txt: &str, max_cols: i32) -> []HoverLine {
             heading := (&ls[h..ls.len]).str()
             wrapped := wrap_lines(heading.as_str(), max_cols)
             for wl in &wrapped {
-                out.push(HoverLine { text: wl.clone(), kind: 2 })
+                out.push(HoverLine { text: wl.clone(), kind: 2, lang: "" })
             }
             continue
         }
         wrapped := wrap_lines(ls, max_cols)
         for wl in &wrapped {
-            out.push(HoverLine { text: wl.clone(), kind: 0 })
+            out.push(HoverLine { text: wl.clone(), kind: 0, lang: "" })
         }
     }
     out
 }
 
-fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
+fn render_hover_popup(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
     if !ed.hover.active || ed.hover.text.len == 0 { return }
     (cur_r, cur_c) := cursor_screen_pos(ed)
-    mut box_w := 68
-    if ed.term_cols - 4 < box_w { box_w = ed.term_cols - 4 }
-    if box_w < 20 { return }
-    lines := parse_hover_lines(ed.hover.text.as_str(), box_w - 4)
-    max_lines := if lines.len > 14 { 14 } else { lines.len }
+    mut max_box_w := 74
+    if ed.term_cols - 4 < max_box_w { max_box_w = ed.term_cols - 4 }
+    if max_box_w < 20 { return }
+    lines := parse_hover_lines(ed.hover.text.as_str(), max_box_w - 4)
+    if lines.len == 0 { return }
+
+    max_avail_rows := ed.term_rows - 5
+    mut cap_lines := 14
+    if max_avail_rows < cap_lines { cap_lines = max_avail_rows }
+    if cap_lines < 3 { cap_lines = 3 }
+    max_lines := if lines.len > cap_lines { cap_lines } else { lines.len }
     if max_lines == 0 { return }
     box_h := max_lines + 2
+
+    // Auto-fit width to actual content so short hover cards stay crisp & tight
+    mut content_w := 24
+    for hl_it in &lines {
+        lw := str_cols(hl_it.text.as_str())
+        if lw > content_w { content_w = lw }
+    }
+    mut box_w := content_w + 4
+    if box_w > max_box_w { box_w = max_box_w }
+    min_w := if lines.len > max_lines { 32 } else { 28 }
+    if box_w < min_w && max_box_w >= min_w { box_w = min_w }
+
+    max_scroll := if lines.len > max_lines { lines.len - max_lines } else { 0 }
+    ed.hover.max_scroll = max_scroll
+    if ed.hover.scroll_y > max_scroll { ed.hover.scroll_y = max_scroll }
+    if ed.hover.scroll_y < 0 { ed.hover.scroll_y = 0 }
+    start_off := ed.hover.scroll_y
 
     mut top_r := cur_r - box_h
     if top_r < 2 { top_r = cur_r + 1 }
@@ -1751,14 +2039,28 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
     if left_c + box_w > ed.term_cols { left_c = ed.term_cols - box_w + 1 }
     if left_c < 1 { left_c = 1 }
 
-    draw_box(out, top_r, left_c, box_w, box_h, "Hover", th, pen)
+    hov_title := if lines.len > max_lines {
+        f"Hover ({start_off + 1}-{start_off + max_lines}/{lines.len})"
+    } else {
+        "Hover"
+    }
+    draw_box(out, top_r, left_c, box_w, box_h, hov_title.as_str(), th, pen)
     inner_w := box_w - 2
-    lang := ed.buffers[ed.active_buf].lang.as_str()
+    buf_lang := ed.buffers[ed.active_buf].lang.clone()
     mut code_state := hl.LineState.Normal
+
+    mut thumb_start := -1
+    mut thumb_end := -1
+    if lines.len > max_lines && max_lines > 0 {
+        mut th_len := (max_lines * max_lines) / lines.len
+        if th_len < 1 { th_len = 1 }
+        thumb_start = (start_off * (max_lines - th_len)) / (lines.len - max_lines)
+        thumb_end = thumb_start + th_len
+    }
 
     for i in 0..max_lines {
         push_move(out, top_r + 1 + i, left_c + 1)
-        hl_item := &lines[i]
+        hl_item := &lines[start_off + i]
         if hl_item.kind == 3 {
             pen.apply(out, th.surface1, th.mantle, false, false, false, false, th.base)
             push_str(out, " ")
@@ -1768,7 +2070,12 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
             pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
             push_str(out, " ")
             ls := hl_item.text.as_str()
-            (tokens, next_st) := ed.syntax.tokenize_line(lang, ls, code_state)
+            eff_lang := if hl_item.lang.len > 0 {
+                ed.syntax.resolve_lang(hl_item.lang.as_str()).unwrap_or(buf_lang.clone())
+            } else {
+                buf_lang.clone()
+            }
+            (tokens, next_st) := ed.syntax.tokenize_line(eff_lang.as_str(), ls, code_state)
             code_state = next_st
             mut drawn := 1
             mut bi := 0
@@ -1794,54 +2101,194 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
             code_state = .Normal
             pen.apply(out, th.lavender, th.mantle, true, false, false, false, th.base)
             push_str(out, " ")
-            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 1, 4)
+            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 2, 4)
             push_str(out, clipped.as_str())
             if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
         } else {
             code_state = .Normal
             pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
             push_str(out, " ")
-            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 1, 4)
+            (clipped, cw) := truncate_utf8_cols(hl_item.text.as_str(), inner_w - 2, 4)
             push_str(out, clipped.as_str())
             if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+        }
+        if i >= thumb_start && i < thumb_end {
+            pen.apply(out, th.lavender, th.mantle, false, false, false, false, th.base)
+            push_str(out, "┃")
+        }
+    }
+
+    if lines.len > max_lines && box_w >= 30 {
+        h_hint := " ↑↓/j/k scroll · Esc close "
+        if str_cols(h_hint) + 4 <= box_w {
+            push_move(out, top_r + box_h - 1, left_c + 2)
+            pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
+            push_str(out, h_hint)
         }
     }
     pen.reset(out)
 }
 
 fn has_split_preview(ed: &ed_mod.Editor, p: &ed_mod.PickerState) -> bool {
-    is_preview_kind := p.kind == .Files || p.kind == .Buffers || p.kind == .Grep || p.kind == .Diagnostics || p.kind == .Symbols || p.kind == .References
-    is_preview_kind && ed.term_cols >= 90 && ed.preview.lines.len > 0
+    ed.picker_has_split_preview(p)
 }
 
 fn picker_geometry(ed: &ed_mod.Editor, kind: ed_mod.PickerKind, split: bool) -> (i32, i32, i32, i32) {
-    if (kind == .Themes || kind == .Languages) && ed.term_cols >= 72 {
-        w := if kind == .Languages { 46 } else { 42 }
-        mut h := if kind == .Languages { 18 } else { 14 }
-        if h > ed.term_rows - 4 { h = ed.term_rows - 4 }
-        top_r := 2
-        left_c := ed.term_cols - w
-        return (top_r, left_c, w, h)
+    ed.picker_bounds(kind, split)
+}
+
+fn rel_preview_path(cwd: &str, full_path: &str) -> string {
+    if cwd.len > 0 && full_path.len > cwd.len + 1 && text.starts_with(full_path, cwd) && full_path[cwd.len] == b'/' {
+        return (&full_path[(cwd.len + 1)..full_path.len]).str()
     }
-    if split {
-        mut w := 130
-        if w > ed.term_cols - 6 { w = ed.term_cols - 6 }
-        mut h := (ed.term_rows * 72) / 100
-        if h < 16 { h = 16 }
-        if h > ed.term_rows - 4 { h = ed.term_rows - 4 }
-        top_r := (ed.term_rows - h) / 2 + 1
-        left_c := (ed.term_cols - w) / 2 + 1
-        return (top_r, left_c, w, h)
+    full_path.str()
+}
+
+fn render_picker_row_content(
+    out: &mut []u8,
+    kind: ed_mod.PickerKind,
+    entry: &ed_mod.PickerEntry,
+    is_sel: bool,
+    width: i32,
+    th: &theme.Theme,
+    pen: &mut Pen,
+) {
+    row_bg := if is_sel { th.surface1 } else { th.mantle }
+    if is_sel {
+        pen.apply(out, th.peach, row_bg, true, false, false, false, th.base)
+        push_str(out, "▸ ")
+    } else {
+        pen.apply(out, th.subtext, row_bg, false, false, false, false, th.base)
+        push_str(out, "  ")
     }
-    mut w := (ed.term_cols * 72) / 100
-    if w < 36 { w = ed.term_cols - 4 }
-    if w > ed.term_cols - 2 { w = ed.term_cols - 2 }
-    mut h := (ed.term_rows * 65) / 100
-    if h < 10 { h = ed.term_rows - 4 }
-    if h > ed.term_rows - 3 { h = ed.term_rows - 3 }
-    top_r := (ed.term_rows - h) / 2 + 1
-    left_c := (ed.term_cols - w) / 2 + 1
-    (top_r, left_c, w, h)
+    avail := width - 3 // 2 left prefix + 1 trailing right padding
+    if avail <= 0 {
+        if width > 2 { push_spaces(out, width - 2) }
+        return
+    }
+
+    // Determine right-aligned detail text & semantic color
+    mut det_text := ""
+    mut det_w := 0
+    mut det_fg := if is_sel { th.teal } else { th.overlay }
+    if entry.detail.len > 0 && avail >= 22 {
+        mut max_d := (avail * 42) / 100
+        if kind == .Commands || kind == .Symbols {
+            max_d = if avail > 26 { 22 } else { avail / 2 }
+        }
+        if max_d >= 4 {
+            (dc, dw) := truncate_utf8_cols(entry.detail.as_str(), max_d, 4)
+            det_text = dc
+            det_w = dw
+        }
+        if kind == .Commands {
+            det_fg = if is_sel { th.peach } else { th.lavender }
+        } else if kind == .Agents {
+            if text.starts_with(entry.detail.as_str(), "installed") || text.starts_with(entry.detail.as_str(), "detected:") {
+                det_fg = th.green
+            } else if text.starts_with(entry.detail.as_str(), "not in PATH") || text.starts_with(entry.detail.as_str(), "none in PATH") {
+                det_fg = th.overlay
+            }
+        } else if kind == .Symbols {
+            det_fg = if is_sel { th.lavender } else { th.overlay }
+        }
+    }
+
+    lbl_budget := if det_w > 0 { avail - det_w - 2 } else { avail }
+    lbl_s := entry.label.as_str()
+    mut drawn := 0
+
+    // Accent leading badge/prefix for Diagnostics, Symbols, Commands, and Agents
+    if kind == .Diagnostics && lbl_s.len >= 5 && lbl_s[0] == b'[' {
+        mut rb := 1
+        while rb < lbl_s.len && lbl_s[rb] != b']' { rb += 1 }
+        if rb < lbl_s.len {
+            tag_s := &lbl_s[0..(rb + 1)]
+            tag_fg := if tag_s == "[ERR]" { th.red } else if tag_s == "[WARN]" { th.yellow } else { th.blue }
+            (tc, tw) := truncate_utf8_cols(tag_s, lbl_budget, 4)
+            pen.apply(out, tag_fg, row_bg, true, false, false, false, th.base)
+            push_str(out, tc.as_str())
+            drawn += tw
+            rest := &lbl_s[(rb + 1)..lbl_s.len]
+            (rc, rw) := truncate_utf8_cols(rest, lbl_budget - drawn, 4)
+            pen.apply(out, if is_sel { th.text } else { th.subtext }, row_bg, is_sel, false, false, false, th.base)
+            push_str(out, rc.as_str())
+            drawn += rw
+        }
+    } else if kind == .Symbols && lbl_s.len >= 5 && lbl_s[3] == b' ' && lbl_s[4] == b' ' {
+        badge := &lbl_s[0..4]
+        rest := &lbl_s[4..lbl_s.len]
+        (bc, bw) := truncate_utf8_cols(badge, lbl_budget, 4)
+        pen.apply(out, th.teal, row_bg, true, false, false, false, th.base)
+        push_str(out, bc.as_str())
+        drawn += bw
+        (rc, rw) := truncate_utf8_cols(rest, lbl_budget - drawn, 4)
+        pen.apply(out, if is_sel { th.text } else { th.subtext }, row_bg, is_sel, false, false, false, th.base)
+        push_str(out, rc.as_str())
+        drawn += rw
+    } else if kind == .Agents && text.starts_with(lbl_s, "● ") {
+        dot_len := "● ".len
+        pen.apply(out, th.mauve, row_bg, true, false, false, false, th.base)
+        push_str(out, "● ")
+        drawn += 2
+        rest := &lbl_s[dot_len..lbl_s.len]
+        (rc, rw) := truncate_utf8_cols(rest, lbl_budget - drawn, 4)
+        pen.apply(out, if is_sel { th.text } else { th.lavender }, row_bg, true, false, false, false, th.base)
+        push_str(out, rc.as_str())
+        drawn += rw
+    } else if kind == .Commands {
+        mut colon := -1
+        for ci in 0..lbl_s.len {
+            if lbl_s[ci] == b':' { colon = ci; break }
+        }
+        if colon > 0 && colon < 16 {
+            cat := &lbl_s[0..(colon + 1)]
+            rest := &lbl_s[(colon + 1)..lbl_s.len]
+            cat_fg := if cat == "Agent:" {
+                th.mauve
+            } else if cat == "LSP:" {
+                th.teal
+            } else if cat == "Syntax:" {
+                th.green
+            } else {
+                th.lavender
+            }
+            (cc, cw) := truncate_utf8_cols(cat, lbl_budget, 4)
+            pen.apply(out, cat_fg, row_bg, true, false, false, false, th.base)
+            push_str(out, cc.as_str())
+            drawn += cw
+            (rc, rw) := truncate_utf8_cols(rest, lbl_budget - drawn, 4)
+            pen.apply(out, if is_sel { th.text } else { th.subtext }, row_bg, is_sel, false, false, false, th.base)
+            push_str(out, rc.as_str())
+            drawn += rw
+        }
+    }
+
+    if drawn == 0 {
+        lbl_fg := if is_sel { th.text } else { th.subtext }
+        (lc, lw) := truncate_utf8_cols(lbl_s, lbl_budget, 4)
+        pen.apply(out, lbl_fg, row_bg, is_sel, false, false, false, th.base)
+        push_str(out, lc.as_str())
+        drawn += lw
+    }
+
+    if det_w > 0 {
+        gap := avail - drawn - det_w
+        if gap > 0 {
+            pen.apply(out, th.subtext, row_bg, false, false, false, false, th.base)
+            push_spaces(out, gap)
+            drawn += gap
+        }
+        pen.apply(out, det_fg, row_bg, false, false, false, false, th.base)
+        push_str(out, det_text.as_str())
+        drawn += det_w
+    }
+    if drawn < avail {
+        pen.apply(out, th.subtext, row_bg, false, false, false, false, th.base)
+        push_spaces(out, avail - drawn)
+    }
+    pen.apply(out, th.subtext, row_bg, false, false, false, false, th.base)
+    out.push(b' ')
 }
 
 fn render_preview_line(
@@ -1935,7 +2382,8 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                 pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
                 push_str(out, "│")
                 pen.apply(out, th.teal, th.surface0, true, false, false, false, th.base)
-                (p_hdr, pw) := truncate_utf8_cols(f" Preview: {ed.preview.path}".as_str(), right_w, 4)
+                rel_p := rel_preview_path(ed.cwd.as_str(), ed.preview.path.as_str())
+                (p_hdr, pw) := truncate_utf8_cols(f" Preview: {rel_p}".as_str(), right_w, 4)
                 push_str(out, p_hdr.as_str())
                 if pw < right_w { push_spaces(out, right_w - pw) }
             }
@@ -1955,31 +2403,48 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                 return
             }
             start_idx := if p.selected >= list_h { p.selected - list_h + 1 } else { 0 }
+
+            mut thumb_start := -1
+            mut thumb_end := -1
+            if p.filtered.len > list_h && list_h > 0 {
+                mut th_len := (list_h * list_h) / p.filtered.len
+                if th_len < 1 { th_len = 1 }
+                thumb_start = (start_idx * (list_h - th_len)) / (p.filtered.len - list_h)
+                thumb_end = thumb_start + th_len
+            }
+
             mut pv_state := hl.LineState.Normal
             for row_off in 0..list_h {
                 fi := start_idx + row_off
                 push_move(out, top_r + 3 + row_off, left_c + 1)
-                if fi >= p.filtered.len {
+                if p.filtered.len == 0 && row_off == 0 {
+                    empty_msg := if p.kind == .Grep && p.query.len == 0 {
+                        "  Type to search across workspace…"
+                    } else if p.query.len > 0 {
+                        f"  No matches for \"{p.query}\""
+                    } else {
+                        "  (No items)"
+                    }
+                    pen.apply(out, th.overlay, th.mantle, false, true, false, false, th.base)
+                    (ec, ew) := truncate_utf8_cols(empty_msg.as_str(), left_w, 4)
+                    push_str(out, ec.as_str())
+                    if ew < left_w { push_spaces(out, left_w - ew) }
+                } else if fi >= p.filtered.len {
                     pen.apply(out, th.subtext, th.mantle, false, false, false, false, th.base)
                     push_spaces(out, left_w)
                 } else {
                     entry := &p.items[p.filtered[fi]]
                     is_sel := fi == p.selected
-                    if is_sel {
-                        pen.apply(out, th.text, th.surface1, false, false, false, false, th.base)
-                        push_str(out, "▸ ")
-                    } else {
-                        pen.apply(out, th.subtext, th.mantle, false, false, false, false, th.base)
-                        push_str(out, "  ")
-                    }
-                    row_txt := if entry.detail.len > 0 { f"{entry.label}  ({entry.detail})" } else { entry.label.clone() }
-                    (clipped, cw) := truncate_utf8_cols(row_txt.as_str(), left_w - 2, 4)
-                    push_str(out, clipped.as_str())
-                    if 2 + cw < left_w { push_spaces(out, left_w - 2 - cw) }
+                    render_picker_row_content(out, p.kind, entry, is_sel, left_w, th, pen)
                 }
                 if do_split {
-                    pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
-                    push_str(out, "│")
+                    if row_off >= thumb_start && row_off < thumb_end {
+                        pen.apply(out, th.lavender, th.mantle, false, false, false, false, th.base)
+                        push_str(out, "┃")
+                    } else {
+                        pen.apply(out, th.blue, th.mantle, false, false, false, false, th.base)
+                        push_str(out, "│")
+                    }
                     if row_off < ed.preview.lines.len {
                         abs_l := ed.preview.start_line + row_off
                         pv_state = render_preview_line(
@@ -1998,6 +2463,9 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                         pen.apply(out, th.overlay, th.mantle, false, false, false, false, th.base)
                         push_spaces(out, right_w)
                     }
+                } else if row_off >= thumb_start && row_off < thumb_end {
+                    pen.apply(out, th.lavender, th.mantle, false, false, false, false, th.base)
+                    push_str(out, "┃")
                 }
             }
             if w >= 46 {
@@ -2005,7 +2473,9 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                     .Buffers => " Enter: open · Ctrl+d: close · Esc: cancel ",
                     .Themes => " ↑↓: preview · Enter: apply · Esc: revert ",
                     .Languages => " ↑↓: preview · Enter: apply · Esc: revert ",
-                    _ => " ↑↓: move · Enter: open · Ctrl+u: clear · Esc: cancel ",
+                    .Commands => " ↑↓/Tab: move · Enter: run · Esc: cancel ",
+                    .Agents => " ↑↓/Tab: move · Enter: select · Esc: cancel ",
+                    _ => " ↑↓/Tab: move · Enter: open · Ctrl+u: clear · Esc: cancel ",
                 }
                 if str_cols(hint_s) + 4 <= w {
                     push_move(out, top_r + h - 1, left_c + 2)
@@ -2083,6 +2553,7 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
                 "c  Comment",
                 "y/p Clipboard",
                 "T  Theme",
+                "l  LSP status",
                 "L  Layout",
                 "d  Diagnostics",
                 "s  Symbols",
@@ -2151,33 +2622,56 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
         col_w := inner_w / 2
         for r in 0..rows {
             push_move(out, top_r + 1 + r, left_c + 1)
-            pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
-            push_str(out, " ")
-            (c1, w1) := truncate_utf8_cols(hints[r].as_str(), col_w - 1, 4)
-            push_str(out, c1.as_str())
-            if 1 + w1 < col_w { push_spaces(out, col_w - 1 - w1) }
+            render_which_key_cell(out, hints[r].as_str(), col_w, th, pen)
 
             r2 := r + rows
             if r2 < hints.len {
-                push_str(out, " ")
-                (c2, w2) := truncate_utf8_cols(hints[r2].as_str(), (inner_w - col_w) - 1, 4)
-                push_str(out, c2.as_str())
-                if 1 + w2 < (inner_w - col_w) { push_spaces(out, (inner_w - col_w) - 1 - w2) }
+                render_which_key_cell(out, hints[r2].as_str(), inner_w - col_w, th, pen)
             } else {
+                pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
                 push_spaces(out, inner_w - col_w)
             }
         }
     } else {
         for i in 0..hints.len {
             push_move(out, top_r + 1 + i, left_c + 1)
-            pen.apply(out, th.teal, th.mantle, false, false, false, false, th.base)
-            push_str(out, " ")
-            (clipped, cw) := truncate_utf8_cols(hints[i].as_str(), inner_w - 1, 4)
-            push_str(out, clipped.as_str())
-            if 1 + cw < inner_w { push_spaces(out, inner_w - 1 - cw) }
+            render_which_key_cell(out, hints[i].as_str(), inner_w, th, pen)
         }
     }
     pen.reset(out)
+}
+
+fn render_which_key_cell(out: &mut []u8, hint: &str, width: i32, th: &theme.Theme, pen: &mut Pen) {
+    if width <= 1 { return }
+    mut sp := 0
+    while sp < hint.len && hint[sp] != b' ' { sp += 1 }
+    key_tok := &hint[0..sp]
+    mut ds := sp
+    while ds < hint.len && hint[ds] == b' ' { ds += 1 }
+    desc_tok := &hint[ds..hint.len]
+
+    pen.apply(out, th.peach, th.mantle, true, false, false, false, th.base)
+    push_str(out, " ")
+    (kc, kw) := truncate_utf8_cols(key_tok, width - 1, 4)
+    push_str(out, kc.as_str())
+    mut used := 1 + kw
+
+    pad_to := if kw < 4 { 4 - kw } else { 1 }
+    if used + pad_to < width {
+        pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+        push_spaces(out, pad_to)
+        used += pad_to
+    }
+    if used < width && desc_tok.len > 0 {
+        pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+        (dc, dw) := truncate_utf8_cols(desc_tok, width - used, 4)
+        push_str(out, dc.as_str())
+        used += dw
+    }
+    if used < width {
+        pen.apply(out, th.text, th.mantle, false, false, false, false, th.base)
+        push_spaces(out, width - used)
+    }
 }
 
 pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
@@ -2237,6 +2731,7 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
     }
     render_statusline(&mut out, ed, &th, &mut pen)
     render_command_bar(&mut out, ed, &th, &mut pen)
+    render_cmd_completions(&mut out, ed, &th, &mut pen)
 
     render_completion_popup(&mut out, ed, &th, &mut pen)
     render_hover_popup(&mut out, ed, &th, &mut pen)
@@ -2282,8 +2777,10 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
         cur_row1 = ed.term_rows
         prefix := prompt_prefix(ed)
         prefix_cols := str_cols(prefix.as_str())
-        vis_c := buf.visual_col(ed.cmd_input.as_str(), ed.cmd_cursor, 4)
-        cur_col1 = 1 + prefix_cols + vis_c
+        (badge, _) := prompt_badge_info(ed, prefix_cols)
+        max_in_w := prompt_max_input_width(ed, prefix_cols, str_cols(badge.as_str()))
+        (_, _, cur_off, _, _) := prompt_view_slice(ed.cmd_input.as_str(), ed.cmd_cursor, max_in_w)
+        cur_col1 = 1 + prefix_cols + cur_off
         if cur_col1 > ed.term_cols { cur_col1 = ed.term_cols }
         cstyle = resolve_cursor_style(ed.cursor_mode, true)
     } else {

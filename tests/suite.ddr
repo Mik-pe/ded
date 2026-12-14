@@ -1532,6 +1532,7 @@ fn send_enter(ed: &mut ed_mod.Editor) {
         after: "}",
         line_prefix: "    ",
         line_suffix: "",
+        diagnostics: "",
     }
 
     // 1. Built-in presets (agy, claude, codex, copilot, gemini) with model override
@@ -2616,4 +2617,327 @@ while True:
     // `:lsp stop all` stops everything cleanly
     ed.execute_command("lsp stop all")
     assert(ed.lsp_running_count() == 0)
+}
+
+@test fn ux_tightness_hover_scroll_completion_prompt_and_statusline() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 80
+    ed.term_rows = 24
+    ed.show_welcome = false
+    ed.buffers[0] = buf.Buffer::from_text(1, "ux.ddr", "fn main() {\n    x := 1\n    y := 2\n}")
+    ed.buffers[0].abs_path = "/tmp/ded_ux_test.ddr"
+
+    // 1. Multi-line diagnostics sanitize cleanly and show (+1) count without leaking raw newlines
+    assert(lsp.sanitize_single_line("first line\n  second\tline\r\n") == "first line second line")
+    ed.diagnostics.put("/tmp/ded_ux_test.ddr", [
+        lsp.Diagnostic {
+            start_line: 1, start_col: 4, end_line: 1, end_col: 5,
+            severity: .Error, message: "type mismatch\nexpected i32", code: "E01",
+        },
+        lsp.Diagnostic {
+            start_line: 1, start_col: 4, end_line: 1, end_col: 5,
+            severity: .Warning, message: "unused var", code: "W01",
+        },
+    ])
+    f80 := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f80.as_str(), "type mismatch expected i32"))
+    assert(text.contains(f80.as_str(), "(+1)"))
+    // Responsive 80-col statusline preserves cursor position and LSP status
+    assert(text.contains(f80.as_str(), "Ln 1:1"))
+    assert(text.contains(f80.as_str(), "LSP:off"))
+
+    // 2. Scrollable hover popup intercepts j/k when overflowing; short hover dismisses cleanly on j
+    mut long_hov := "### Long Doc\n```rust\nfn demo() -> i32\n```\n"
+    for i in 0..24 {
+        long_hov += f"Detail line {i + 1}\n"
+    }
+    ed.hover = ed_mod.HoverState {
+        active: true, text: long_hov, anchor_line: 0, anchor_col: 0, scroll_y: 0, max_scroll: 0,
+    }
+    hf1 := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(ed.hover.max_scroll > 0)
+    assert(text.contains(hf1.as_str(), "Hover (1-"))
+    assert(text.contains(hf1.as_str(), "scroll"))
+    send_chars(&mut ed, "j")
+    assert(ed.hover.active && ed.hover.scroll_y == 1)
+    assert(ed.buffers[0].cursor().line == 0)
+    hf2 := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(hf2.as_str(), "Hover (2-"))
+    send_esc(&mut ed)
+    assert(!ed.hover.active)
+
+    // Short hover does NOT block cursor movement on j
+    ed.hover = ed_mod.HoverState {
+        active: true, text: "fn main()", anchor_line: 0, anchor_col: 0, scroll_y: 0, max_scroll: 0,
+    }
+    _ := render.render_frame(&mut ed)
+    assert(ed.hover.max_scroll == 0)
+    send_chars(&mut ed, "j")
+    assert(!ed.hover.active)
+    assert(ed.buffers[0].cursor().line == 1)
+
+    // 3. Completion popup auto-dismisses on punctuation and backspacing past trigger_col
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 1, col: 5 })
+    send_chars(&mut ed, "i")
+    ed.completion.active = true
+    ed.completion.trigger_col = 4
+    ed.completion.items = [
+        lsp.CompletionItem {
+            label: "x_val", detail: "i32", documentation: "", insert_text: "x_val", kind: 6,
+            has_edit: false, edit: buf.TextEdit { start_line: 0, start_col: 0, end_line: 0, end_col: 0, new_text: "" },
+        },
+    ]
+    ed.completion.filtered = [0]
+    send_chars(&mut ed, " ")
+    assert(!ed.completion.active)
+    ed.completion.active = true
+    ed.completion.trigger_col = 6
+    ed.completion.filtered = [0]
+    send_key(&mut ed, term.key_plain(.Backspace))
+    assert(!ed.completion.active)
+    send_esc(&mut ed)
+
+    // 4. Visible Command Tab-completion strip & horizontal prompt scrolling
+    send_chars(&mut ed, ":lsp ")
+    send_key(&mut ed, term.key_plain(.Tab))
+    assert(ed.cmd_completions.len > 1)
+    cframe := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(cframe.as_str(), "Tab:"))
+    assert(text.contains(cframe.as_str(), "restart"))
+    send_esc(&mut ed)
+    assert(ed.cmd_completions.len == 0)
+
+    ed.start_prompt(.Command)
+    ed.cmd_input = "very_long_command_input_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_TAIL_END"
+    ed.cmd_cursor = ed.cmd_input.len
+    long_p := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(long_p.as_str(), "‹"))
+    assert(text.contains(long_p.as_str(), "TAIL_END"))
+    send_esc(&mut ed)
+
+    // 5. Picker fuzzy matches `detail` (e.g. "Space T"), shows empty state, Tab navigates, and special buffers dedup
+    ed.open_command_palette()
+    send_chars(&mut ed, "Space T")
+    match &ed.picker {
+        .Some(p) => { assert(p.filtered.len >= 1) },
+        .None => { assert(false) },
+    }
+    send_key(&mut ed, term.key_ctrl(`u`))
+    send_chars(&mut ed, "zzzz_no_such_command_xyz")
+    empty_pf := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(empty_pf.as_str(), "No matches"))
+    send_esc(&mut ed)
+
+    // Special buffer deduplication: running :lsp running twice reuses the same tab
+    before_tabs := ed.buffers.len
+    ed.execute_command("lsp running")
+    ed.execute_command("lsp running")
+    assert(ed.buffers.len == before_tabs + 1)
+
+    // Document symbols picker includes kind badges
+    ed.open_symbols_picker_with(&[lsp.DocumentSymbol { name: "render_frame", kind: 12, line: 0, col: 0 }])
+    sym_pf := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(sym_pf.as_str(), "fn "))
+    assert(text.contains(sym_pf.as_str(), "render_frame"))
+    send_esc(&mut ed)
+}
+
+@test fn agent_lsp_synergy_target_highlight_and_error_safety() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    defer { ed.agent_runner.cancel() }
+    ed.term_cols = 100
+    ed.term_rows = 24
+    ed.show_welcome = false
+    ed.buffers[0] = buf.Buffer::from_text(1, "fix.ddr", "fn main() {\n    bad := \"oops\"\n}")
+    ed.buffers[0].abs_path = "/tmp/ded_agent_fix.ddr"
+    ed.diagnostics.put("/tmp/ded_agent_fix.ddr", [
+        lsp.Diagnostic {
+            start_line: 1, start_col: 4, end_line: 1, end_col: 7,
+            severity: .Error, message: "type mismatch: expected i32", code: "E3001",
+        },
+    ])
+
+    // 1. Agent prompt shows target star ✦ in gutter
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 1, col: 4 })
+    send_chars(&mut ed, " a")
+    assert(ed.mode == .AgentPrompt)
+    af := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(af.as_str(), "✦"))
+    send_esc(&mut ed)
+
+    // 2. `:agent fix` feeds LSP diagnostic into prompt and fixes the line
+    ed.agent_cfg.provider = "custom"
+    ed.agent_cfg.command = "/bin/sh -c 'grep -q \"E3001\" && printf \"    good := 42\\n\"'"
+    ed.execute_command("agent fix")
+    assert(ed.agent_runner.is_running())
+    mut done := false
+    mut deadline := time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() { done = true; break }
+        sys.sleep_ms(10)
+    }
+    assert(done)
+    assert(ed.buffers[0].line_at(1) == "    good := 42")
+
+    // 3. Non-zero exit code with stdout error text does NOT corrupt buffer
+    ed.agent_cfg.command = "/bin/sh -c 'printf \"API rate limit exceeded\\n\"; exit 1'"
+    ed.execute_command("ai break nothing")
+    assert(ed.agent_runner.is_running())
+    done = false
+    deadline = time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() { done = true; break }
+        sys.sleep_ms(10)
+    }
+    assert(done)
+    assert(ed.status_is_err)
+    assert(text.contains(ed.status_msg.as_str(), "API rate limit exceeded"))
+    assert(ed.buffers[0].line_at(1) == "    good := 42")
+
+    // 4. Fallback [Agent] buffer inherits source buffer language
+    ed.agent_cfg.command = "/bin/sh -c 'sleep 0.12; printf \"fn helper() -> i32 { 1 }\\n\"'"
+    ed.execute_command("ai helper")
+    assert(ed.agent_runner.is_running())
+    send_chars(&mut ed, "i// edited\n")
+    send_esc(&mut ed)
+    done = false
+    deadline = time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() { done = true; break }
+        sys.sleep_ms(15)
+    }
+    assert(done)
+    assert(ed.buffers[ed.active_buf].path == "[Agent]")
+    assert(ed.buffers[ed.active_buf].lang == "dunder")
+}
+
+@test fn multi_editor_lsp_json_github_vscode_zed_claude() {
+    // 1. Parse GitHub Copilot / VS Code `.github/lsp.json` (`lspServers`, `fileExtensions`, `cwd`, `bash`)
+    gh_json := """{
+  // GitHub Copilot / VS Code workspace LSP config
+  "lspServers": {
+    "pyright": {
+      "command": "pyright-langserver",
+      "args": ["--stdio"],
+      "cwd": "backend",
+      "fileExtensions": {
+        ".py": "python",
+        ".pyi": "python",
+      },
+    },
+    "custom-go": {
+      "bash": "gopls serve",
+      "fileExtensions": {
+        ".go": "go"
+      }
+    }
+  }
+}"""
+    gh_specs := lsp.parse_lsp_json(gh_json.as_str(), ".github/lsp.json").unwrap()
+    assert(gh_specs.len == 2)
+    mut cfg_gh := lsp.LspConfig::defaults()
+    for sp in move gh_specs { cfg_gh.upsert_json_spec(move sp) }
+    py_sp := cfg_gh.find_json_spec("python").unwrap()
+    assert(py_sp.command == "pyright-langserver")
+    assert(py_sp.args.len == 1 && py_sp.args[0] == "--stdio")
+    assert(py_sp.cwd == "backend")
+    go_sp := cfg_gh.find_json_spec("go").unwrap()
+    assert(go_sp.command == "/bin/sh")
+    assert(go_sp.args.len == 2 && go_sp.args[0] == "-c" && go_sp.args[1] == "gopls serve")
+    desc_py := lsp.describe_lang_lsp("python", &cfg_gh, "")
+    assert(text.contains(desc_py.as_str(), ".github/lsp.json"))
+
+    // 2. Parse Zed `.zed/settings.json` (JSONC comments + binary.path/arguments/env + ignore non-LSP settings)
+    zed_json := """{
+  // Zed editor settings — unrelated keys must NOT become LSP specs
+  "theme": "One Dark",
+  "tab_size": 4,
+  /* LSP overrides */
+  "lsp": {
+    "rust-analyzer": {
+      "binary": {
+        "path": "/opt/bin/rust-analyzer",
+        "arguments": ["--log-file", "/tmp/ra.log"],
+        "env": { "RUST_LOG": "warn" },
+      },
+      "initialization_options": { "checkOnSave": true },
+    },
+  },
+}"""
+    zed_specs := lsp.parse_lsp_json(zed_json.as_str(), ".zed/settings.json").unwrap()
+    assert(zed_specs.len == 1)
+    assert(zed_specs[0].matches_lang("rust"))
+    assert(zed_specs[0].command == "/opt/bin/rust-analyzer")
+    assert(zed_specs[0].args.len == 2 && zed_specs[0].args[0] == "--log-file")
+    assert(zed_specs[0].env.len == 1 && zed_specs[0].env[0].key == "RUST_LOG")
+    assert(text.contains(zed_specs[0].init_options_json.as_str(), "checkOnSave"))
+
+    // Plain settings.json without `"lsp"` block yields 0 specs cleanly
+    plain_zed := lsp.parse_lsp_json("{\"theme\": \"Nord\", \"buffer_font_size\": 14}", ".zed/settings.json").unwrap()
+    assert(plain_zed.len == 0)
+
+    // 3. Parse Claude Code `.lsp.json` (`extensionToLanguage` flat map) & OpenCode `extensions` array
+    claude_json := """{
+  "ts-server": {
+    "command": "vtsls",
+    "args": ["--stdio"],
+    "extensionToLanguage": { ".ts": "typescript", ".tsx": "typescript", ".js": "javascript" }
+  },
+  "zig-lsp": {
+    "command": ["zls"],
+    "extensions": [".zig"]
+  }
+}"""
+    cl_specs := lsp.parse_lsp_json(claude_json.as_str(), ".lsp.json").unwrap()
+    assert(cl_specs.len == 2)
+    mut cfg_cl := lsp.LspConfig::defaults()
+    for sp in move cl_specs { cfg_cl.upsert_json_spec(move sp) }
+    assert(cfg_cl.find_json_spec("typescript").unwrap().command == "vtsls")
+    assert(cfg_cl.find_json_spec("javascript").unwrap().command == "vtsls")
+    assert(cfg_cl.find_json_spec("zig").unwrap().command == "zls")
+
+    // 4. End-to-end filesystem discovery from nested subdir finds repo `.github/lsp.json` & respects `.ded/lsp.json` priority
+    tmp_root := f"/tmp/ded_gh_lsp_{time.monotonic_ms()}"
+    sub_dir := f"{tmp_root}/packages/app"
+    _ := fs.mkdir_all(f"{tmp_root}/.git")
+    _ := fs.mkdir_all(f"{tmp_root}/.github")
+    _ := fs.mkdir_all(f"{tmp_root}/.vscode")
+    _ := fs.mkdir_all(f"{tmp_root}/.ded")
+    _ := fs.mkdir_all(sub_dir.clone())
+    assert(sys.write(f"{tmp_root}/.github/lsp.json", """{
+  "lspServers": {
+    "pyright": {
+      "command": "gh-pyright",
+      "args": ["--stdio"],
+      "fileExtensions": { ".py": "python" }
+    },
+    "gopls": {
+      "command": "gh-gopls",
+      "fileExtensions": { ".go": "go" }
+    }
+  }
+}""").is_ok())
+    assert(sys.write(f"{tmp_root}/.vscode/lsp.json", """{
+  "lspServers": {
+    "gopls": {
+      "command": "vscode-gopls",
+      "fileExtensions": { ".go": "go" }
+    }
+  }
+}""").is_ok())
+    assert(sys.write(f"{tmp_root}/.ded/lsp.json", """{
+  "servers": {
+    "rust": { "command": "ded-ra" }
+  }
+}""").is_ok())
+
+    mut disc := lsp.LspConfig::defaults()
+    loaded := disc.reload_json_files(sub_dir.as_str(), "")
+    assert(loaded >= 3)
+    // Discovered `.github/lsp.json` from parent repo root!
+    assert(disc.find_json_spec("python").unwrap().command == "gh-pyright")
+    // `.vscode/lsp.json` overrides `.github/lsp.json` for go
+    assert(disc.find_json_spec("go").unwrap().command == "vscode-gopls")
+    // `.ded/lsp.json` adds rust
+    assert(disc.find_json_spec("rust").unwrap().command == "ded-ra")
 }

@@ -117,6 +117,8 @@ pub struct HoverState {
     text: string,
     anchor_line: i32,
     anchor_col: i32,
+    scroll_y: i32,
+    max_scroll: i32,
 }
 
 pub struct TreeNode {
@@ -203,6 +205,7 @@ pub struct AgentTarget {
     is_replace: bool,
     keep_trailing_nl: bool,
     replace_lines: i32,
+    lang: string,
 }
 
 pub struct Editor {
@@ -246,6 +249,7 @@ pub struct Editor {
     saved_search_hl: bool,
     cmd_input: string,
     cmd_cursor: i32,
+    cmd_completions: []string,
     cmd_history: []string,
     search_history: []string,
     agent_history: []string,
@@ -262,6 +266,11 @@ pub struct Editor {
     lsp_cfg: lsp.LspConfig,
     lsp_mgr: lsp.LspManager,
     lsp_utf8_test_override: Option<bool>,
+    lsp_req_hover_uri: string,
+    lsp_req_completion_uri: string,
+    lsp_req_symbols_uri: string,
+    lsp_req_format_uri: string,
+    lsp_req_format_ver: i64,
     diagnostics: Map<string, []lsp.Diagnostic>,
     inlay_hints: cfg.InlayHintConfig,
     inlay_hint_cache: Map<string, InlayHintCache>,
@@ -598,6 +607,16 @@ fn collect_files_rec(root: &str, rel_prefix: &str, out: &mut []PickerEntry, limi
 
 impl Editor {
     pub fn new(keymap: KeymapMode, lsp_enabled: bool, lsp_override: string, files: &[]string) -> Editor {
+        Editor::new_with_startup_lsp(keymap, lsp_enabled, lsp_override, files, true)
+    }
+
+    pub fn new_with_startup_lsp(
+        keymap: KeymapMode,
+        lsp_enabled: bool,
+        lsp_override: string,
+        files: &[]string,
+        start_lsp_now: bool,
+    ) -> Editor {
         cwd_res := os_compat.current_dir()
         cwd := match cwd_res { .Ok(v) => v, .Err(_) => "." }
         locale := layout.detect_system_locale()
@@ -642,6 +661,7 @@ impl Editor {
             saved_search_hl: false,
             cmd_input: "",
             cmd_cursor: 0,
+            cmd_completions: [],
             cmd_history: [],
             search_history: [],
             agent_history: [],
@@ -658,6 +678,11 @@ impl Editor {
             lsp_cfg: lsp.LspConfig::defaults(),
             lsp_mgr: lsp.LspManager::new(),
             lsp_utf8_test_override: .None,
+            lsp_req_hover_uri: "",
+            lsp_req_completion_uri: "",
+            lsp_req_symbols_uri: "",
+            lsp_req_format_uri: "",
+            lsp_req_format_ver: -1,
             diagnostics: Map<string, []lsp.Diagnostic>::new(),
             inlay_hints: cfg.InlayHintConfig::defaults(),
             inlay_hint_cache: Map<string, InlayHintCache>::new(),
@@ -678,6 +703,7 @@ impl Editor {
                 is_replace: false,
                 keep_trailing_nl: false,
                 replace_lines: 0,
+                lang: "plain",
             },
             agent_last_label: "",
             git_branch: "",
@@ -711,6 +737,8 @@ impl Editor {
                 text: "",
                 anchor_line: 0,
                 anchor_col: 0,
+                scroll_y: 0,
+                max_scroll: 0,
             },
             picker: .None,
             jump_word: JumpWordState {
@@ -732,6 +760,8 @@ impl Editor {
             ed.show_welcome = true
         } else {
             mut opened_dir := false
+            saved_lsp := ed.lsp_enabled
+            if !start_lsp_now { ed.lsp_enabled = false }
             for f in files {
                 if fs.is_dir(f.as_str()) {
                     abs_d := buf.resolve_abs_path(f.as_str())
@@ -744,6 +774,7 @@ impl Editor {
                     ed.open_file_or_location(f.as_str(), false)
                 }
             }
+            ed.lsp_enabled = saved_lsp
             if ed.buffers.len == 0 {
                 ed.buffers.push(buf.Buffer::empty(1))
                 ed.next_buf_id = 2
@@ -761,7 +792,9 @@ impl Editor {
             }
         }
         _ := ed.lsp_cfg.reload_json_files(ed.cwd.as_str(), "")
-        ed.ensure_lsp_for_active()
+        if start_lsp_now {
+            ed.ensure_lsp_for_active()
+        }
         ed
     }
 
@@ -893,6 +926,18 @@ impl Editor {
     pub fn dismiss_popups(&mut self) {
         self.completion.active = false
         self.hover.active = false
+        self.hover.scroll_y = 0
+        self.hover.max_scroll = 0
+    }
+
+    pub fn scroll_hover(&mut self, delta: i32) {
+        if !self.hover.active { return }
+        mut ny := self.hover.scroll_y + delta
+        if ny < 0 { ny = 0 }
+        if self.hover.max_scroll > 0 && ny > self.hover.max_scroll {
+            ny = self.hover.max_scroll
+        }
+        self.hover.scroll_y = ny
     }
 
     pub fn toggle_keymap(&mut self) {
@@ -1143,10 +1188,10 @@ impl Editor {
                 self.show_welcome = false
                 self.dismiss_popups()
                 self.refresh_git_diff_active()
-                self.ensure_lsp_for_active()
                 self.ensure_cursor_visible()
                 name := self.buffers[self.active_buf].display_name()
                 self.set_status(f"Opened {name}", false)
+                self.ensure_lsp_for_active()
             },
             .Err(msg) => {
                 self.set_status(msg, true)
@@ -1649,8 +1694,8 @@ impl Editor {
   :new  :bn  :bp  :b#  :bd [N]  :bc [N]  :bco  :bca  :noh
   :tree  :grep [q]  :palette  :comment  :clip  :config save
   :keymap vim|helix   :theme [name]   :lang [name]   :syntax [on|off|toggle|reload|dump|info]
-  :fmt   :lsp [restart|stop|info]
-  :ai <prompt>   :agent [use|picker|cmd|model|stop|info|<prompt>]
+  :fmt   :lsp [info|running|servers|reload|init|set|restart|stop|stop all]
+  :ai <prompt>   :agent [use|picker|cmd|model|stop|info|<prompt>]   :update [check|force]
   :ih [on|off|toggle|refresh|info|style|types|params|other|insert|padding|maxlen]
   :diag   :sym   :set ligatures=font|unicode|off|cursor=block|auto|bar|underline|[no]indentguides|[no]autopairs
   :set [no]syntax|syntax=<lang>|ft=<lang>   :set [no]inlayhints|inlayhints=pill|ghost|plain|off|inlayhintmaxlen=N
@@ -1727,6 +1772,12 @@ impl Editor {
     }
 
     // --- Multi-LSP integration (concurrent per-language/workspace servers + lsp.json) ---
+    fn resolve_lsp_workdir(&self, root_dir: &str, spec_cwd: &str) -> string {
+        if spec_cwd.len == 0 { return root_dir.str() }
+        if spec_cwd[0] == b'/' { return spec_cwd.str() }
+        path.join(root_dir.str(), spec_cwd.str())
+    }
+
     pub fn lsp_idx_for_buf(&self, bi: i32) -> i32 {
         if bi < 0 || bi >= self.buffers.len { return -1 }
         b := &self.buffers[bi]
@@ -1735,7 +1786,8 @@ impl Editor {
         if by_uri >= 0 { return by_uri }
         custom_lsp := self.syntax.lsp_server(b.lang.as_str())
         if .Some(spec) := lsp.resolve_server_spec(b.lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
-            root_dir := self.detect_project_root_with(b.abs_path.as_str(), &spec.root_markers)
+            base_root := self.detect_project_root_with(b.abs_path.as_str(), &spec.root_markers)
+            root_dir := self.resolve_lsp_workdir(base_root.as_str(), spec.cwd.as_str())
             full_key := f"{spec.server_key}|{root_dir}"
             by_key := self.lsp_mgr.find_by_key(full_key.as_str())
             if by_key >= 0 { return by_key }
@@ -1788,16 +1840,28 @@ impl Editor {
         self.lsp_mgr.stdout_fds()
     }
 
+    fn clear_diagnostics_for_client(&mut self, ci: i32) {
+        if ci < 0 || ci >= self.lsp_mgr.clients.len { return }
+        for bi in 0..self.buffers.len {
+            u := self.buffers[bi].uri.clone()
+            abs := self.buffers[bi].abs_path.clone()
+            if abs.len > 0 && ((u.len > 0 && self.lsp_mgr.clients[ci].opened_uris.contains(u)) || self.lsp_idx_for_buf(bi) == ci) {
+                _ := self.diagnostics.take(abs.clone())
+                _ := self.inlay_hint_cache.take(abs)
+            }
+        }
+    }
+
     pub fn stop_all_lsp(&mut self) {
         self.lsp_mgr.stop_all()
+        self.diagnostics.clear()
         self.clear_inlay_hints()
     }
 
     pub fn reload_lsp_json(&mut self, restart_running: bool) {
         n := self.lsp_cfg.reload_json_files(self.cwd.as_str(), self.lsp_json_override.as_str())
         if restart_running {
-            self.lsp_mgr.stop_all()
-            self.clear_inlay_hints()
+            self.stop_all_lsp()
             self.ensure_lsp_for_active()
         }
         files_n := self.lsp_cfg.loaded_json_paths.len
@@ -1818,7 +1882,8 @@ impl Editor {
             .Some(s) => s,
             .None => { return },
         }
-        root_dir := self.detect_project_root_with(b_abs.as_str(), &spec.root_markers)
+        base_root := self.detect_project_root_with(b_abs.as_str(), &spec.root_markers)
+        root_dir := self.resolve_lsp_workdir(base_root.as_str(), spec.cwd.as_str())
         prog_name := spec.prog.clone()
         match self.lsp_mgr.ensure_started(b_lang.as_str(), root_dir.as_str(), &spec) {
             .Ok((ci, started_new)) => {
@@ -1848,7 +1913,10 @@ impl Editor {
                     return dir
                 }
             }
-            if fs.exists(f"{dir}/lsp.json") || fs.exists(f"{dir}/.ded/lsp.json") ||
+            if fs.exists(f"{dir}/lsp.json") || fs.exists(f"{dir}/.lsp.json") ||
+                fs.exists(f"{dir}/.ded/lsp.json") || fs.exists(f"{dir}/.github/lsp.json") ||
+                fs.exists(f"{dir}/.vscode/lsp.json") || fs.exists(f"{dir}/.cursor/lsp.json") ||
+                fs.exists(f"{dir}/.claude/lsp.json") || fs.exists(f"{dir}/.zed/settings.json") ||
                 fs.exists(f"{dir}/dunder.toml") || fs.exists(f"{dir}/Cargo.toml") ||
                 fs.exists(f"{dir}/package.json") || fs.exists(f"{dir}/tsconfig.json") ||
                 fs.exists(f"{dir}/go.mod") || fs.exists(f"{dir}/pyproject.toml") ||
@@ -1930,13 +1998,19 @@ impl Editor {
                     self.diagnostics.put(move key, move diags)
                 },
                 .Hover(txt) => {
-                    cur := self.buffers[self.active_buf].cursor()
-                    self.hover = HoverState {
-                        active: true,
-                        text: txt,
-                        anchor_line: cur.line,
-                        anchor_col: cur.col,
+                    act_uri := self.buffers[self.active_buf].uri.as_str()
+                    if self.lsp_req_hover_uri.len == 0 || self.lsp_req_hover_uri == act_uri {
+                        cur := self.buffers[self.active_buf].cursor()
+                        self.hover = HoverState {
+                            active: true,
+                            text: txt,
+                            anchor_line: cur.line,
+                            anchor_col: cur.col,
+                            scroll_y: 0,
+                            max_scroll: 0,
+                        }
                     }
+                    self.lsp_req_hover_uri = ""
                 },
                 .Definition(locs) => {
                     if locs.len == 0 {
@@ -1956,21 +2030,36 @@ impl Editor {
                     }
                 },
                 .Completion(items) => {
-                    if items.len == 0 {
+                    act_uri := self.buffers[self.active_buf].uri.as_str()
+                    if self.lsp_req_completion_uri.len > 0 && self.lsp_req_completion_uri != act_uri {
+                        // Ignore stale completion response from another buffer
+                    } else if items.len == 0 {
                         self.completion.active = false
                     } else if self.mode == .Insert {
                         self.open_completion_popup(move items)
                     }
                 },
                 .Symbols(syms) => {
-                    if syms.len == 0 {
+                    act_uri := self.buffers[self.active_buf].uri.as_str()
+                    if self.lsp_req_symbols_uri.len > 0 && self.lsp_req_symbols_uri != act_uri {
+                        // Ignore stale symbols response from another buffer
+                    } else if syms.len == 0 {
                         self.set_status("No symbols found", false)
                     } else {
                         self.open_symbols_picker_with(&syms)
                     }
+                    self.lsp_req_symbols_uri = ""
                 },
                 .Formatting(edits) => {
-                    if edits.len == 0 {
+                    act_uri := self.buffers[self.active_buf].uri.as_str()
+                    act_ver := self.buffers[self.active_buf].version
+                    stale_fmt := (self.lsp_req_format_uri.len > 0 && self.lsp_req_format_uri != act_uri) ||
+                        (self.lsp_req_format_ver >= 0 && self.lsp_req_format_ver != act_ver)
+                    self.lsp_req_format_uri = ""
+                    self.lsp_req_format_ver = -1
+                    if stale_fmt {
+                        self.set_status("Formatting skipped (buffer changed)", false)
+                    } else if edits.len == 0 {
                         self.set_status("Already formatted", false)
                     } else {
                         mut conv_edits := edits.clone()
@@ -1987,6 +2076,7 @@ impl Editor {
                         self.sync_active_to_lsp(true)
                         self.inlay_hint_req_dirty = true
                         self.maybe_request_inlay_hints(true)
+                        self.refresh_git_diff_active()
                         self.ensure_cursor_visible()
                         self.set_status(f"Formatted ({conv_edits.len} edits)", false)
                     }
@@ -2025,6 +2115,8 @@ impl Editor {
                     self.set_status(msg, false)
                 },
                 .Exited(msg) => {
+                    self.clear_diagnostics_for_client(cidx)
+                    self.lsp_mgr.clients[cidx].opened_uris.clear()
                     if self.active_lsp_idx() == cidx || self.lsp_mgr.running_count() == 0 {
                         self.clear_inlay_hints()
                     }
@@ -2085,20 +2177,39 @@ impl Editor {
         (b.uri.clone(), c.line, lsp_col)
     }
 
+    fn lsp_unavailable_msg(&self, ci: i32) -> string {
+        if ci >= 0 && self.lsp_mgr.clients[ci].is_running() && !self.lsp_mgr.clients[ci].initialized {
+            srv := self.lsp_mgr.clients[ci].server_name.clone()
+            return f"LSP ({srv}) is still starting…"
+        }
+        if !self.lsp_enabled {
+            return "LSP is disabled (use ':lsp restart' to enable)"
+        }
+        b := &self.buffers[self.active_buf]
+        if b.uri.len == 0 {
+            return "Save buffer to a file to activate LSP"
+        }
+        cur_l := b.lang.as_str()
+        custom_lsp := self.syntax.lsp_server(cur_l)
+        desc := lsp.describe_lang_lsp(cur_l, &self.lsp_cfg, custom_lsp.as_str())
+        f"No LSP active for {cur_l} — {desc}"
+    }
+
     pub fn request_hover(&mut self) {
         ci := self.active_lsp_idx()
         if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
-            self.set_status("LSP not running for active buffer", false)
+            self.set_status(self.lsp_unavailable_msg(ci), false)
             return
         }
         (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_req_hover_uri = uri.clone()
         self.lsp_mgr.clients[ci].hover(uri.as_str(), line, col)
     }
 
     pub fn request_definition(&mut self) {
         ci := self.active_lsp_idx()
         if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
-            self.set_status("LSP not running for active buffer", false)
+            self.set_status(self.lsp_unavailable_msg(ci), false)
             return
         }
         (uri, line, col) := self.lsp_cursor_pos(ci)
@@ -2108,7 +2219,7 @@ impl Editor {
     pub fn request_references(&mut self) {
         ci := self.active_lsp_idx()
         if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
-            self.set_status("LSP not running for active buffer", false)
+            self.set_status(self.lsp_unavailable_msg(ci), false)
             return
         }
         (uri, line, col) := self.lsp_cursor_pos(ci)
@@ -2121,28 +2232,32 @@ impl Editor {
             return
         }
         (uri, line, col) := self.lsp_cursor_pos(ci)
+        self.lsp_req_completion_uri = uri.clone()
         self.lsp_mgr.clients[ci].completion(uri.as_str(), line, col)
     }
 
     pub fn request_symbols(&mut self) {
         ci := self.active_lsp_idx()
         if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
-            self.set_status("LSP not running for active buffer", false)
+            self.set_status(self.lsp_unavailable_msg(ci), false)
             return
         }
         self.sync_active_to_lsp(true)
         uri := self.buffers[self.active_buf].uri.clone()
+        self.lsp_req_symbols_uri = uri.clone()
         self.lsp_mgr.clients[ci].document_symbols(uri.as_str())
     }
 
     pub fn request_formatting(&mut self) {
         ci := self.active_lsp_idx()
         if ci < 0 || !self.lsp_mgr.clients[ci].is_running() || !self.lsp_mgr.clients[ci].initialized {
-            self.set_status("LSP not running for active buffer", false)
+            self.set_status(self.lsp_unavailable_msg(ci), false)
             return
         }
         self.sync_active_to_lsp(true)
         uri := self.buffers[self.active_buf].uri.clone()
+        self.lsp_req_format_uri = uri.clone()
+        self.lsp_req_format_ver = self.buffers[self.active_buf].version
         self.lsp_mgr.clients[ci].formatting(uri.as_str(), self.tab_width)
     }
 
@@ -2567,6 +2682,7 @@ impl Editor {
             is_replace: is_rep,
             keep_trailing_nl: keep_nl,
             replace_lines: rep_lines,
+            lang: b.lang.clone(),
         }
         true
     }
@@ -2577,9 +2693,57 @@ impl Editor {
         self.start_prompt(.AgentPrompt)
     }
 
+    pub fn fix_diagnostics_with_agent(&mut self) {
+        if !self.capture_agent_target() { return }
+        start_l := self.agent_target.start.line
+        end_l := self.agent_target.end.line
+        diag_summary := self.collect_agent_diagnostics(start_l, end_l)
+        if diag_summary.len == 0 {
+            self.agent_target.active = false
+            self.set_status("No LSP diagnostics at cursor/selection", false)
+            return
+        }
+        // If no selection was active, target the current line for clean replacement
+        if !self.agent_target.is_replace {
+            b := &self.buffers[self.active_buf]
+            r := start_l
+            self.agent_target.start = buf.Pos { line: r, col: 0 }
+            self.agent_target.end = buf.Pos { line: r, col: b.line_at(r).len }
+            self.agent_target.is_replace = true
+            self.agent_target.keep_trailing_nl = false
+            self.agent_target.replace_lines = 1
+        }
+        self.run_agent_with_instruction("Fix the reported LSP diagnostic(s) in this code while preserving surrounding behavior and style.")
+    }
+
+    fn collect_agent_diagnostics(&self, start_line: i32, end_line: i32) -> string {
+        key := self.buffers[self.active_buf].abs_path.clone()
+        if key.len == 0 { return "" }
+        mut out := ""
+        mut count := 0
+        if .Some(list) := self.diagnostics.get_ref(key) {
+            for d in list {
+                if d.end_line < start_line || d.start_line > end_line { continue }
+                sev := match d.severity {
+                    .Error => "ERROR",
+                    .Warning => "WARN",
+                    .Info => "INFO",
+                    .Hint => "HINT",
+                }
+                code_s := if d.code.len > 0 { f" [{d.code}]" } else { "" }
+                msg := lsp.sanitize_single_line(d.message.as_str())
+                if out.len > 0 { out += "\n" }
+                out += f"- line {d.start_line + 1} ({sev}{code_s}): {msg}"
+                count += 1
+                if count >= 12 { break }
+            }
+        }
+        out
+    }
+
     fn build_agent_prompt_ctx(&self, instruction: &str) -> agent.AgentPromptCtx {
         b := &self.buffers[self.active_buf]
-        tgt := self.agent_target
+        tgt := &self.agent_target
         ctx_n := self.agent_cfg.context_lines
 
         mut before := ""
@@ -2608,6 +2772,7 @@ impl Editor {
         line_prefix := (&cur_line_s[0..c_snap]).str()
         line_suffix := (&cur_line_s[c_snap..cur_line_s.len]).str()
         sel_text := if tgt.is_replace { b.text_in_range(tgt.start, tgt.end) } else { "" }
+        diag_text := self.collect_agent_diagnostics(tgt.start.line, tgt.end.line)
 
         agent.AgentPromptCtx {
             instruction: instruction.str(),
@@ -2621,6 +2786,7 @@ impl Editor {
             after: move after,
             line_prefix: move line_prefix,
             line_suffix: move line_suffix,
+            diagnostics: move diag_text,
         }
     }
 
@@ -2696,15 +2862,19 @@ impl Editor {
         n
     }
 
-    fn open_agent_output_buffer(&mut self, txt: &str) {
+    fn open_agent_output_buffer(&mut self, txt: &str, lang: &str) {
+        eff_lang := if lang.len > 0 { lang } else { "plain" }
         for i in 0..self.buffers.len {
             if self.buffers[i].path == "[Agent]" {
-                self.buffers[i] = buf.Buffer::from_text(self.buffers[i].id, "[Agent]", txt)
+                mut nb := buf.Buffer::from_text(self.buffers[i].id, "[Agent]", txt)
+                nb.set_lang(eff_lang.str())
+                self.buffers[i] = move nb
                 self.switch_buffer(i)
                 return
             }
         }
-        nb := buf.Buffer::from_text(self.next_buf_id, "[Agent]", txt)
+        mut nb := buf.Buffer::from_text(self.next_buf_id, "[Agent]", txt)
+        nb.set_lang(eff_lang.str())
         self.next_buf_id += 1
         self.buffers.push(move nb)
         self.switch_buffer(self.buffers.len - 1)
@@ -2715,12 +2885,21 @@ impl Editor {
             .Idle => false,
             .Running => false,
             .Completed(ok, exit_code, raw_out, raw_err) => {
-                tgt := self.agent_target
+                tgt_active := self.agent_target.active
+                tgt_buf_id := self.agent_target.buf_id
+                tgt_buf_ver := self.agent_target.buf_version
+                tgt_start := self.agent_target.start
+                tgt_end := self.agent_target.end
+                tgt_is_replace := self.agent_target.is_replace
+                tgt_keep_nl := self.agent_target.keep_trailing_nl
+                tgt_lang := self.agent_target.lang.clone()
                 self.agent_target.active = false
                 lbl := if self.agent_last_label.len > 0 { self.agent_last_label.clone() } else { "agent" }
-                cleaned := agent.clean_generated_output(raw_out.as_str(), self.agent_cfg.strip_fences, tgt.keep_trailing_nl)
-                if !ok && cleaned.len == 0 {
-                    eline := Editor::first_error_line(raw_err.as_str())
+                if !ok {
+                    mut eline := Editor::first_error_line(raw_err.as_str())
+                    if eline.len == 0 {
+                        eline = Editor::first_error_line(raw_out.as_str())
+                    }
                     msg := if eline.len > 0 {
                         f"Agent ({lbl}) failed: {eline}"
                     } else {
@@ -2729,42 +2908,45 @@ impl Editor {
                     self.set_status(msg, true)
                     return true
                 }
+                cleaned := agent.clean_generated_output(raw_out.as_str(), self.agent_cfg.strip_fences, tgt_keep_nl)
                 if cleaned.len == 0 {
                     self.set_status(f"Agent ({lbl}) returned empty output", true)
                     return true
                 }
 
                 mut target_idx := -1
-                if tgt.active {
+                if tgt_active {
                     for i in 0..self.buffers.len {
-                        if self.buffers[i].id == tgt.buf_id {
+                        if self.buffers[i].id == tgt_buf_id {
                             target_idx = i
                             break
                         }
                     }
                 }
-                if target_idx >= 0 && !self.buffers[target_idx].read_only && self.buffers[target_idx].version == tgt.buf_version {
+                if target_idx >= 0 && !self.buffers[target_idx].read_only && self.buffers[target_idx].version == tgt_buf_ver {
                     b := &mut self.buffers[target_idx]
                     b.snapshot_undo()
-                    end_p := b.replace_range(tgt.start, tgt.end, cleaned.as_str())
+                    end_p := b.replace_range(tgt_start, tgt_end, cleaned.as_str())
                     if self.keymap == .Helix {
-                        b.selections = [buf.Selection { anchor: tgt.start, head: end_p }]
+                        b.selections = [buf.Selection { anchor: tgt_start, head: end_p }]
                         b.primary = 0
                     } else {
-                        b.set_primary_cursor(b.clamp_pos(tgt.start, false))
+                        b.set_primary_cursor(b.clamp_pos(tgt_start, false))
                     }
                     if target_idx == self.active_buf {
                         self.show_welcome = false
                         self.ensure_cursor_visible()
                         self.sync_active_to_lsp(true)
                         self.inlay_hint_req_dirty = true
+                        self.maybe_request_inlay_hints(true)
+                        self.refresh_git_diff_active()
                     }
                     nlines := Editor::count_lines_in_text(cleaned.as_str())
-                    verb := if tgt.is_replace { "replaced" } else { "inserted" }
+                    verb := if tgt_is_replace { "replaced" } else { "inserted" }
                     self.set_status(f"Agent ({lbl}): {verb} {nlines}L (u to undo)", false)
                 } else {
                     self.yank_text = cleaned.clone()
-                    self.open_agent_output_buffer(cleaned.as_str())
+                    self.open_agent_output_buffer(cleaned.as_str(), tgt_lang.as_str())
                     self.set_status(f"Agent ({lbl}): target changed — opened in [Agent] & yanked", false)
                 }
                 true
@@ -2861,6 +3043,8 @@ impl Editor {
 
         if sub == "picker" || sub == "list" || sub == "select" {
             self.open_agent_picker()
+        } else if sub == "fix" || sub == "fix-diag" {
+            self.fix_diagnostics_with_agent()
         } else if sub == "stop" || sub == "cancel" || sub == "abort" {
             self.cancel_agent()
         } else if sub == "info" || sub == "status" {
@@ -2967,7 +3151,7 @@ impl Editor {
             pos := b.clamp_pos(buf.Pos { line: target_line, col: byte_c }, true)
             b.set_primary_cursor(pos)
             self.ensure_cursor_visible()
-            self.set_status(target_msg, false)
+            self.set_status(lsp.sanitize_single_line(target_msg.as_str()), false)
         }
     }
 
@@ -3120,12 +3304,17 @@ impl Editor {
                 p.filtered.clear()
                 mut scores: []i32 = []
                 for i in 0..p.items.len {
-                    match fuzzy_score(p.query.as_str(), p.items[i].label.as_str()) {
-                        .Some(sc) => {
-                            p.filtered.push(i)
-                            scores.push(sc)
-                        },
-                        .None => {},
+                    mut best_sc: Option<i32> = .None
+                    if .Some(sc) := fuzzy_score(p.query.as_str(), p.items[i].label.as_str()) {
+                        best_sc = .Some(sc + 30)
+                    } else if p.query.len > 0 && p.items[i].detail.len > 0 {
+                        if .Some(sc2) := fuzzy_score(p.query.as_str(), p.items[i].detail.as_str()) {
+                            best_sc = .Some(sc2)
+                        }
+                    }
+                    if .Some(sc) := best_sc {
+                        p.filtered.push(i)
+                        scores.push(sc)
                     }
                 }
                 if p.query.len > 0 {
@@ -3297,6 +3486,7 @@ impl Editor {
             PickerEntry { label: "LSP: Toggle Inlay Hints in Insert Mode", detail: ":ih insert toggle", path: "", line: 0, col: 0, buf_idx: 34 },
             PickerEntry { label: "LSP: Refresh Inlay Hints", detail: ":ih refresh", path: "", line: 0, col: 0, buf_idx: 35 },
             PickerEntry { label: "Agent: Ask CLI Agent (Generate / Replace)", detail: "Space a / :ai", path: "", line: 0, col: 0, buf_idx: 36 },
+            PickerEntry { label: "Agent: Fix LSP Diagnostics at Cursor", detail: ":agent fix", path: "", line: 0, col: 0, buf_idx: 50 },
             PickerEntry { label: "Agent: Switch CLI Agent Preset", detail: "Space A / :agent picker", path: "", line: 0, col: 0, buf_idx: 37 },
             PickerEntry { label: "Agent: Cancel Running Generation", detail: ":agent stop", path: "", line: 0, col: 0, buf_idx: 38 },
             PickerEntry { label: "Agent: Show Active CLI Agent Info", detail: ":agent info", path: "", line: 0, col: 0, buf_idx: 39 },
@@ -3366,7 +3556,10 @@ impl Editor {
             16 => { self.save_config() },
             17 => {
                 ci := self.active_lsp_idx()
-                if ci >= 0 { self.lsp_mgr.stop_client(ci) }
+                if ci >= 0 {
+                    self.clear_diagnostics_for_client(ci)
+                    self.lsp_mgr.stop_client(ci)
+                }
                 self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
@@ -3421,6 +3614,7 @@ impl Editor {
             47 => { self.open_lsp_running_buffer() },
             48 => { self.reload_lsp_json(true) },
             49 => { self.open_lsp_json_template() },
+            50 => { self.fix_diagnostics_with_agent() },
             _ => {},
         }
     }
@@ -3592,9 +3786,36 @@ impl Editor {
         }
     }
 
+    fn open_or_replace_special_buffer(&mut self, title: &str, body: &str, lang: &str, read_only: bool) {
+        for i in 0..self.buffers.len {
+            if self.buffers[i].path == title {
+                mut nb := buf.Buffer::from_text(self.buffers[i].id, title.str(), body)
+                nb.read_only = read_only
+                nb.set_lang(lang.str())
+                self.buffers[i] = move nb
+                self.switch_buffer(i)
+                return
+            }
+        }
+        mut b := buf.Buffer::from_text(self.next_buf_id, title.str(), body)
+        b.read_only = read_only
+        b.set_lang(lang.str())
+        self.next_buf_id += 1
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.show_welcome = false
+        self.mode = .Normal
+        self.pending = .None
+        self.dismiss_popups()
+        self.ensure_cursor_visible()
+    }
+
     pub fn open_lsp_servers_buffer(&mut self) {
         mut report := "# ded — Language Server (LSP) Matrix\n\n"
-        report += "Configure servers in `lsp.json` (`~/.config/ded/lsp.json`, `.ded/lsp.json`, or `./lsp.json`), `~/.config/ded/config.toml` (`[lsp.servers]`), or `:lsp set <lang> <cmd>`.\n"
+        report += "Configure servers in `.github/lsp.json`, `.vscode/lsp.json`, `.cursor/lsp.json`, `.claude/lsp.json`, `.zed/settings.json`, `.lsp.json`, `.ded/lsp.json`, `~/.config/ded/lsp.json`, `~/.copilot/lsp-config.json`, or `:lsp set <lang> <cmd>`.\n"
         if self.lsp_cfg.loaded_json_paths.len > 0 {
             report += "\nLoaded `lsp.json` files:\n"
             for lp in &self.lsp_cfg.loaded_json_paths {
@@ -3619,17 +3840,7 @@ impl Editor {
             report += f"- {mark} **{m.name}** (`{m.id}`) — {desc}{run_note}\n"
         }
         report += f"\nSummary: {installed_n}/{supported_n} language servers available ({self.lsp_mgr.running_count()} running).\n"
-        mut b := buf.Buffer::from_text(self.next_buf_id, "[LSP Servers]", report.as_str())
-        b.read_only = true
-        b.set_lang("markdown")
-        self.next_buf_id += 1
-        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
-            self.last_buf_id = self.buffers[self.active_buf].id
-        }
-        self.buffers.push(move b)
-        self.active_buf = self.buffers.len - 1
-        self.show_welcome = false
-        self.mode = .Normal
+        self.open_or_replace_special_buffer("[LSP Servers]", report.as_str(), "markdown", true)
         self.set_status(f"LSP servers: {installed_n}/{supported_n} available ({self.lsp_mgr.running_count()} running)", false)
     }
 
@@ -3655,32 +3866,13 @@ impl Editor {
         if count == 0 {
             report += "_No LSP servers are currently running._\n"
         }
-        mut b := buf.Buffer::from_text(self.next_buf_id, "[LSP Running]", report.as_str())
-        b.read_only = true
-        b.set_lang("markdown")
-        self.next_buf_id += 1
-        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
-            self.last_buf_id = self.buffers[self.active_buf].id
-        }
-        self.buffers.push(move b)
-        self.active_buf = self.buffers.len - 1
-        self.show_welcome = false
-        self.mode = .Normal
+        self.open_or_replace_special_buffer("[LSP Running]", report.as_str(), "markdown", true)
         self.set_status(f"Active LSP servers: {count}", false)
     }
 
     pub fn open_lsp_json_template(&mut self) {
         tmpl := lsp.starter_lsp_json()
-        mut b := buf.Buffer::from_text(self.next_buf_id, "[lsp.json template]", tmpl.as_str())
-        b.set_lang("json")
-        self.next_buf_id += 1
-        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
-            self.last_buf_id = self.buffers[self.active_buf].id
-        }
-        self.buffers.push(move b)
-        self.active_buf = self.buffers.len - 1
-        self.show_welcome = false
-        self.mode = .Normal
+        self.open_or_replace_special_buffer("[lsp.json template]", tmpl.as_str(), "json", false)
         self.set_status("Starter lsp.json opened (save with ':w lsp.json' or ':w ~/.config/ded/lsp.json')", false)
     }
 
@@ -3743,17 +3935,7 @@ impl Editor {
             self.buffers[self.active_buf].lang.clone()
         }
         toml_body := self.syntax.dump_lang_toml(target_id.as_str())
-        mut b := buf.Buffer::from_text(self.next_buf_id, f"[syntax:{target_id}.toml]", toml_body.as_str())
-        b.read_only = true
-        b.set_lang("toml")
-        self.next_buf_id += 1
-        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
-            self.last_buf_id = self.buffers[self.active_buf].id
-        }
-        self.buffers.push(move b)
-        self.active_buf = self.buffers.len - 1
-        self.show_welcome = false
-        self.mode = .Normal
+        self.open_or_replace_special_buffer(f"[syntax:{target_id}.toml]".as_str(), toml_body.as_str(), "toml", true)
         self.set_status(f"Syntax TOML for '{target_id}' (save to ~/.config/ded/syntaxes/{target_id}.toml)", false)
     }
 
@@ -3904,8 +4086,9 @@ impl Editor {
                     .Info => "INFO",
                     .Hint => "HINT",
                 }
+                clean_msg := lsp.sanitize_single_line(d.message.as_str())
                 items.push(PickerEntry {
-                    label: f"[{tag}] {fname}:{d.start_line + 1}: {d.message}",
+                    label: f"[{tag}] {fname}:{d.start_line + 1}: {clean_msg}",
                     detail: d.code.clone(),
                     path: fpath.clone(),
                     line: d.start_line,
@@ -3941,8 +4124,9 @@ impl Editor {
         cur_p := self.buffers[self.active_buf].abs_path.clone()
         mut items: []PickerEntry = []
         for s in syms {
+            badge := lsp.symbol_kind_badge(s.kind)
             items.push(PickerEntry {
-                label: s.name.clone(),
+                label: f"{badge}  {s.name}",
                 detail: f"L{s.line + 1}",
                 path: cur_p.clone(),
                 line: s.line,
@@ -4214,6 +4398,7 @@ impl Editor {
                 ci := self.active_lsp_idx()
                 if ci >= 0 {
                     srv := self.lsp_mgr.clients[ci].server_name.clone()
+                    self.clear_diagnostics_for_client(ci)
                     self.lsp_mgr.stop_client(ci)
                     self.clear_inlay_hints()
                     self.set_status(f"LSP stopped: {srv} ({self.lsp_mgr.running_count()} remaining)", false)
@@ -4225,7 +4410,10 @@ impl Editor {
                 self.set_status("All LSP servers stopped", false)
             } else if arg == "restart" {
                 ci := self.active_lsp_idx()
-                if ci >= 0 { self.lsp_mgr.stop_client(ci) }
+                if ci >= 0 {
+                    self.clear_diagnostics_for_client(ci)
+                    self.lsp_mgr.stop_client(ci)
+                }
                 self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
@@ -4253,7 +4441,10 @@ impl Editor {
                     self.set_status(f"LSP for {resolved}: {c_tok} (use ':config save' to persist)", false)
                     if self.buffers[self.active_buf].lang == resolved {
                         ci := self.active_lsp_idx()
-                        if ci >= 0 { self.lsp_mgr.stop_client(ci) }
+                        if ci >= 0 {
+                            self.clear_diagnostics_for_client(ci)
+                            self.lsp_mgr.stop_client(ci)
+                        }
                         self.clear_inlay_hints()
                         self.ensure_lsp_for_active()
                     }
@@ -5122,6 +5313,7 @@ impl Editor {
                 idx -= 1
             }
             b.clamp_selections(true)
+            self.completion.active = false
             return
         }
 
@@ -5186,12 +5378,19 @@ impl Editor {
                     if p.col > 0 && p.col < ls.len && is_empty_pair(ls[p.col - 1], ls[p.col]) {
                         _ := b.delete_range(buf.Pos { line: p.line, col: p.col - 1 }, buf.Pos { line: p.line, col: p.col + 1 })
                         b.set_primary_cursor(buf.Pos { line: p.line, col: p.col - 1 })
-                        self.filter_completion()
+                        self.completion.active = false
                         return
                     }
                 }
                 b.backspace_all()
-                self.filter_completion()
+                if self.completion.active {
+                    cur_col := self.buffers[self.active_buf].cursor().col
+                    if cur_col < self.completion.trigger_col {
+                        self.completion.active = false
+                    } else {
+                        self.filter_completion()
+                    }
+                }
             },
             .Delete => {
                 if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
@@ -5293,14 +5492,19 @@ impl Editor {
                 if !ev.ctrl && !ev.alt {
                     if !b.insert_grouping { b.snapshot_undo(); b.insert_grouping = true }
                     if self.auto_pairs && try_auto_pair(b, ch) {
-                        if self.completion.active { self.filter_completion() }
+                        self.completion.active = false
                     } else {
                         b.insert_char_all(ch)
                         is_id := (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_`
+                        is_id_cont := is_id || (ch >= `0` && ch <= `9`)
                         if ch == `.` || ch == `:` {
                             self.request_completion()
                         } else if self.completion.active {
-                            self.filter_completion()
+                            if is_id_cont {
+                                self.filter_completion()
+                            } else {
+                                self.completion.active = false
+                            }
                         } else if is_id && self.active_lsp_running() && self.active_lsp_initialized() {
                             (_, pref) := self.word_prefix_at_cursor()
                             if pref.len >= 2 {
@@ -5320,6 +5524,7 @@ impl Editor {
         self.mode = mode
         self.cmd_input = ""
         self.cmd_cursor = 0
+        self.cmd_completions.clear()
         self.history_idx = -1
         self.history_draft = ""
         self.dismiss_popups()
@@ -5529,7 +5734,7 @@ impl Editor {
                 }
             } else if cmd_tok == "agent" {
                 opts: []string = [
-                    "picker", "use auto", "use agy", "use claude", "use codex", "use copilot", "use gemini", "use custom",
+                    "picker", "fix", "use auto", "use agy", "use claude", "use codex", "use copilot", "use gemini", "use custom",
                     "cmd ", "model ", "stop", "info",
                 ]
                 for o in &opts {
@@ -5586,10 +5791,14 @@ impl Editor {
             }
         }
 
-        if candidates.len == 0 { return }
+        if candidates.len == 0 {
+            self.cmd_completions.clear()
+            return
+        }
         if candidates.len == 1 {
             self.cmd_input = if is_arg { f"{base_prefix}{candidates[0]}" } else { candidates[0].clone() }
             self.cmd_cursor = self.cmd_input.len
+            self.cmd_completions.clear()
             return
         }
         lcp := Editor::longest_common_prefix(&candidates)
@@ -5597,16 +5806,21 @@ impl Editor {
             self.cmd_input = if is_arg { f"{base_prefix}{lcp}" } else { lcp }
             self.cmd_cursor = self.cmd_input.len
         }
+        self.cmd_completions.clear()
         mut hint := "Completions:"
-        lim := if candidates.len > 6 { 6 } else { candidates.len }
+        lim := if candidates.len > 8 { 8 } else { candidates.len }
         for i in 0..lim {
-            hint += f" {candidates[i]}"
+            self.cmd_completions.push(candidates[i].clone())
+            if i < 6 { hint += f" {candidates[i]}" }
         }
         if candidates.len > 6 { hint += " …" }
         self.set_status(hint, false)
     }
 
     pub fn handle_prompt_key(&mut self, ev: term.KeyEvent) {
+        if ev.key != .Tab {
+            self.cmd_completions.clear()
+        }
         if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
             if self.mode == .SearchForward || self.mode == .SearchBackward {
                 self.search_query = self.saved_search_query.clone()
@@ -5867,7 +6081,7 @@ impl Editor {
             self.update_picker_preview()
             return
         }
-        if ev.key == .Down || (ev.ctrl && ev.key == .Char(`n`)) || (ev.ctrl && ev.key == .Char(`j`)) {
+        if ev.key == .Down || ev.key == .Tab || (ev.ctrl && ev.key == .Char(`n`)) || (ev.ctrl && ev.key == .Char(`j`)) {
             match &mut self.picker {
                 .Some(p) => {
                     if p.filtered.len > 0 {
@@ -5880,7 +6094,7 @@ impl Editor {
             self.update_picker_preview()
             return
         }
-        if ev.key == .Up || (ev.ctrl && ev.key == .Char(`p`)) || (ev.ctrl && ev.key == .Char(`k`)) {
+        if ev.key == .Up || ev.key == .BackTab || (ev.ctrl && ev.key == .Char(`p`)) || (ev.ctrl && ev.key == .Char(`k`)) {
             match &mut self.picker {
                 .Some(p) => {
                     if p.filtered.len > 0 {
@@ -6224,6 +6438,41 @@ impl Editor {
         .Some(b.clamp_pos(buf.Pos { line: line_idx, col: col_idx }, self.mode == .Insert || self.keymap == .Helix))
     }
 
+    pub fn picker_has_split_preview(&self, p: &PickerState) -> bool {
+        is_preview_kind := p.kind == .Files || p.kind == .Buffers || p.kind == .Grep || p.kind == .Diagnostics || p.kind == .Symbols || p.kind == .References
+        is_preview_kind && self.term_cols >= 90 && self.preview.lines.len > 0
+    }
+
+    pub fn picker_bounds(&self, kind: PickerKind, split: bool) -> (i32, i32, i32, i32) {
+        if (kind == .Themes || kind == .Languages) && self.term_cols >= 72 {
+            w := if kind == .Languages { 46 } else { 42 }
+            mut h := if kind == .Languages { 18 } else { 14 }
+            if h > self.term_rows - 4 { h = self.term_rows - 4 }
+            top_r := 2
+            left_c := self.term_cols - w
+            return (top_r, left_c, w, h)
+        }
+        if split {
+            mut w := 130
+            if w > self.term_cols - 6 { w = self.term_cols - 6 }
+            mut h := (self.term_rows * 72) / 100
+            if h < 16 { h = 16 }
+            if h > self.term_rows - 4 { h = self.term_rows - 4 }
+            top_r := (self.term_rows - h) / 2 + 1
+            left_c := (self.term_cols - w) / 2 + 1
+            return (top_r, left_c, w, h)
+        }
+        mut w := (self.term_cols * 72) / 100
+        if w < 36 { w = self.term_cols - 4 }
+        if w > self.term_cols - 2 { w = self.term_cols - 2 }
+        mut h := (self.term_rows * 65) / 100
+        if h < 10 { h = self.term_rows - 4 }
+        if h > self.term_rows - 3 { h = self.term_rows - 3 }
+        top_r := (self.term_rows - h) / 2 + 1
+        left_c := (self.term_cols - w) / 2 + 1
+        (top_r, left_c, w, h)
+    }
+
     pub fn handle_mouse(&mut self, ev: term.MouseEvent) {
         if self.mode == .JumpWord {
             self.cancel_jump_word()
@@ -6251,7 +6500,58 @@ impl Editor {
                 }
                 self.apply_picker_live_preview()
                 self.update_picker_preview()
+            } else if ev.kind == .LeftDown {
+                row1 := ev.row + 1
+                col1 := ev.col + 1
+                mut action := 0 // 0=none, 1=outside, 2=select, 3=confirm
+                mut new_sel := 0
+                match &self.picker {
+                    .Some(p) => {
+                        split := self.picker_has_split_preview(p)
+                        (tr, lc, w, h) := self.picker_bounds(p.kind, split)
+                        if row1 < tr || row1 >= tr + h || col1 < lc || col1 >= lc + w {
+                            action = 1
+                        } else {
+                            inner_w := w - 2
+                            left_w := if split {
+                                mut lw := (inner_w * 44) / 100
+                                if lw < 20 { lw = 20 }
+                                if inner_w - 1 - lw >= 16 { lw } else { inner_w }
+                            } else { inner_w }
+                            list_h := h - 4
+                            if list_h > 0 && row1 >= tr + 3 && row1 < tr + 3 + list_h && col1 >= lc + 1 && col1 < lc + 1 + left_w {
+                                start_idx := if p.selected >= list_h { p.selected - list_h + 1 } else { 0 }
+                                fi := start_idx + (row1 - (tr + 3))
+                                if fi >= 0 && fi < p.filtered.len {
+                                    if fi == p.selected {
+                                        action = 3
+                                    } else {
+                                        action = 2
+                                        new_sel = fi
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                if action == 1 {
+                    self.handle_picker_key(term.key_plain(.Escape))
+                } else if action == 2 {
+                    match &mut self.picker {
+                        .Some(p) => { p.selected = new_sel },
+                        .None => {},
+                    }
+                    self.apply_picker_live_preview()
+                    self.update_picker_preview()
+                } else if action == 3 {
+                    self.confirm_picker()
+                }
             }
+            return
+        }
+        if self.hover.active && (ev.kind == .ScrollUp || ev.kind == .ScrollDown) {
+            self.scroll_hover(if ev.kind == .ScrollUp { -2 } else { 2 })
             return
         }
         sw := self.sidebar_width()
