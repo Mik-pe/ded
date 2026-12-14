@@ -16,6 +16,10 @@ pub fn handle_event(ed: &mut ed_mod.Editor, ev: term.InputEvent) -> bool {
             ed.handle_mouse(mev)
             true
         },
+        .Paste(txt) => {
+            ed.handle_paste(txt.as_str())
+            true
+        },
         .Key(kev) => {
             // Any key dismisses hover popup unless scrolling? Dismiss hover cleanly on keypress
             if ed.hover.active && !(kev.key == .Char(`K`) && !kev.ctrl && !kev.alt) {
@@ -27,7 +31,7 @@ pub fn handle_event(ed: &mut ed_mod.Editor, ev: term.InputEvent) -> bool {
                 ed.handle_tree_key(kev)
             } else if ed.mode == .Picker {
                 ed.handle_picker_key(kev)
-            } else if ed.mode == .Command || ed.mode == .SearchForward || ed.mode == .SearchBackward || ed.mode == .SelectMatches || ed.mode == .SplitSelection {
+            } else if ed.mode == .Command || ed.mode == .SearchForward || ed.mode == .SearchBackward || ed.mode == .SelectMatches || ed.mode == .SplitSelection || ed.mode == .AgentPrompt {
                 ed.handle_prompt_key(kev)
             } else if ed.mode == .Insert {
                 ed.handle_insert_key(kev)

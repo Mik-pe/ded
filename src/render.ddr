@@ -316,6 +316,120 @@ fn diag_color(th: &theme.Theme, sev: lsp.DiagSeverity) -> theme.Rgb {
     else { th.blue }
 }
 
+fn mix_rgb(a: theme.Rgb, b: theme.Rgb, pct_b: i32) -> theme.Rgb {
+    pct_a := 100 - pct_b
+    r := u8((i32(a.r) * pct_a + i32(b.r) * pct_b) / 100)
+    g := u8((i32(a.g) * pct_a + i32(b.g) * pct_b) / 100)
+    bl := u8((i32(a.b) * pct_a + i32(b.b) * pct_b) / 100)
+    theme.Rgb { r: r, g: g, b: bl }
+}
+
+fn inlay_hint_colors(
+    th: &theme.Theme,
+    style: cfg.InlayHintStyle,
+    kind: lsp.InlayHintKind,
+    line_bg: theme.Rgb,
+    is_cur_line: bool,
+) -> (theme.Rgb, theme.Rgb, bool) {
+    match style {
+        .Pill => {
+            bg := if is_cur_line { mix_rgb(th.surface0, th.surface1, 35) } else { th.surface0 }
+            base_fg := mix_rgb(th.syn_comment, th.subtext, 55)
+            fg := match kind {
+                .Type => mix_rgb(base_fg, th.teal, 20),
+                .Parameter => mix_rgb(base_fg, th.lavender, 20),
+                .Other => base_fg,
+            }
+            (fg, bg, true)
+        },
+        .Ghost => {
+            fg := match kind {
+                .Type => mix_rgb(th.syn_comment, th.teal, 18),
+                .Parameter => mix_rgb(th.syn_comment, th.lavender, 18),
+                .Other => th.syn_comment,
+            }
+            (fg, line_bg, true)
+        },
+        .Plain => {
+            (th.syn_comment, line_bg, false)
+        },
+    }
+}
+
+fn emit_inlay_hint(
+    out: &mut []u8,
+    hint: &ed_mod.RenderedInlayHint,
+    th: &theme.Theme,
+    style: cfg.InlayHintStyle,
+    line_bg: theme.Rgb,
+    is_cur_line: bool,
+    scroll_x: i32,
+    cc: i32,
+    cur_vis: i32,
+    cur_drawn: i32,
+    pen: &mut Pen,
+) -> (i32, i32) {
+    mut vis := cur_vis
+    mut drawn := cur_drawn
+    (fg, bg, italic) := inlay_hint_colors(th, style, hint.kind, line_bg, is_cur_line)
+    if hint.pad_left {
+        if vis >= scroll_x && drawn < cc {
+            pen.apply(out, fg, line_bg, false, false, false, false, th.base)
+            out.push(b' ')
+            drawn += 1
+        }
+        vis += 1
+    }
+    s := hint.text.as_str()
+    mut i := 0
+    while i < s.len {
+        nxt := buf.next_char_col(s, i)
+        cw := buf.char_display_width(s, i, nxt, vis, 4)
+        if vis + cw <= scroll_x {
+            vis += cw
+            i = nxt
+            continue
+        }
+        if vis < scroll_x {
+            // Wide character straddling left scroll edge: pad visible remainder
+            rem_w := (vis + cw) - scroll_x
+            if drawn + rem_w <= cc {
+                pen.apply(out, fg, bg, false, italic, false, false, th.base)
+                push_spaces(out, rem_w)
+                drawn += rem_w
+            }
+            vis += cw
+            i = nxt
+            continue
+        }
+        if drawn + cw > cc {
+            vis += cw
+            i = nxt
+            continue
+        }
+        pen.apply(out, fg, bg, false, italic, false, false, th.base)
+        if s[i] == b'\t' {
+            push_spaces(out, cw)
+        } else if s[i] < 32 {
+            out.push(b' ')
+        } else {
+            push_str(out, &s[i..nxt])
+        }
+        vis += cw
+        drawn += cw
+        i = nxt
+    }
+    if hint.pad_right {
+        if vis >= scroll_x && drawn < cc {
+            pen.apply(out, fg, line_bg, false, false, false, false, th.base)
+            out.push(b' ')
+            drawn += 1
+        }
+        vis += 1
+    }
+    (vis, drawn)
+}
+
 fn should_show_welcome(ed: &ed_mod.Editor) -> bool {
     if !ed.show_welcome || ed.buffers.len != 1 { return false }
     b := &ed.buffers[0]
@@ -727,6 +841,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
     ed_mode := ed.mode
     lig_mode := ed.ligatures
     show_guides := ed.indent_guides
+    ih_style := ed.inlay_hints.style
 
     mut buf_diags: []lsp.Diagnostic = []
     mut buf_diffs: []git.DiffKind = []
@@ -754,7 +869,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
 
     scroll_y := ed.buffers[ed.active_buf].scroll_y
     scroll_x := ed.buffers[ed.active_buf].scroll_x
-    ed.buffers[ed.active_buf].ensure_hl_states(scroll_y + vh - 1)
+    ed.buffers[ed.active_buf].ensure_hl_states_with(&ed.syntax, scroll_y + vh - 1)
 
     b := &ed.buffers[ed.active_buf]
     cur := b.cursor()
@@ -762,7 +877,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
         b.find_matching_bracket(cur)
     } else { .None }
     search_matches := if ed.search_hl_active && ed.search_query.len > 0 {
-        b.find_search_matches(ed.search_query.as_str())
+        b.find_search_matches_in_range(ed.search_query.as_str(), scroll_y, scroll_y + vh)
     } else { [] }
 
     num_w := gw - 3
@@ -828,7 +943,7 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
 
         line_s := b.line_at(row_idx)
         hl_state := if row_idx < b.hl_states.len { b.hl_states[row_idx] } else { hl.LineState.Normal }
-        (tokens, _) := hl.tokenize_line(b.lang, line_s, hl_state)
+        (tokens, _) := ed.syntax.tokenize_line(b.lang.as_str(), line_s, hl_state)
 
         mut indent_end := 0
         if show_guides {
@@ -837,10 +952,19 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
             }
         }
 
+        row_hints := ed.line_inlay_hints(row_idx)
+        mut hi := 0
         mut vis := 0
         mut drawn := 0
         mut bi := 0
         while bi < line_s.len && drawn < cc {
+            while hi < row_hints.len && row_hints[hi].byte_col <= bi {
+                (nv, nd) := emit_inlay_hint(out, &row_hints[hi], th, ih_style, line_bg, is_cur_line, scroll_x, cc, vis, drawn, pen)
+                vis = nv
+                drawn = nd
+                hi += 1
+            }
+            if drawn >= cc { break }
             nxt := buf.next_char_col(line_s, bi)
             cw := buf.char_display_width(line_s, bi, nxt, vis, tw)
             if vis + cw <= scroll_x {
@@ -848,10 +972,25 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
                 bi = nxt
                 continue
             }
+            if vis < scroll_x {
+                rem_w := (vis + cw) - scroll_x
+                pad_w := if drawn + rem_w <= cc { rem_w } else { cc - drawn }
+                if pad_w > 0 {
+                    (is_sel_p, is_sec_p, _) := byte_in_selection(b, row_idx, bi, is_vline, ed_mode)
+                    is_search_p := byte_in_search(&search_matches, row_idx, bi)
+                    bg_p := if is_sec_p { th.sec_cursor_bg } else if is_sel_p { th.sel_bg } else if is_search_p { th.search_bg } else { line_bg }
+                    pen.apply(out, th.text, bg_p, false, false, false, false, th.base)
+                    push_spaces(out, pad_w)
+                    drawn += pad_w
+                }
+                vis += cw
+                bi = nxt
+                continue
+            }
             if drawn + cw > cc { break }
 
             kind := token_kind_at(&tokens, bi)
-            st := hl.token_style_for(th, kind)
+            st := ed.syntax.token_style(th, kind)
             (is_sel, is_sec_cur, is_any_cur) := byte_in_selection(b, row_idx, bi, is_vline, ed_mode)
             is_search := byte_in_search(&search_matches, row_idx, bi)
             is_bmatch := match bracket_match {
@@ -861,7 +1000,8 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
             d_sev := diag_at_col(&buf_diags, row_idx, bi, use_utf8, line_s)
 
             // Optional Unicode operator ligatures (keeps 2-column alignment exact)
-            if lig_mode == .Unicode && nxt == bi + 1 && bi + 1 < line_s.len && drawn + 2 <= cc && !is_any_cur {
+            has_hint_inside_lig := hi < row_hints.len && row_hints[hi].byte_col <= bi + 1
+            if lig_mode == .Unicode && !has_hint_inside_lig && nxt == bi + 1 && bi + 1 < line_s.len && drawn + 2 <= cc && !is_any_cur {
                 lig := unicode_ligature_at(line_s, bi)
                 if lig.len > 0 {
                     (is_sel2, is_sec2, is_any2) := byte_in_selection(b, row_idx, bi + 1, is_vline, ed_mode)
@@ -928,14 +1068,26 @@ fn render_viewport(out: &mut []u8, ed: &mut ed_mod.Editor, th: &theme.Theme, pen
         }
 
         (eol_sel, eol_sec, _) := byte_in_selection(b, row_idx, line_s.len, is_vline, ed_mode)
-        if drawn < cc && (eol_sec || eol_sel) {
-            if eol_sec {
-                pen.apply(out, th.sec_cursor_fg, th.sec_cursor_bg, false, false, false, false, th.base)
-            } else {
-                pen.apply(out, th.text, th.sel_bg, false, false, false, false, th.base)
+        if bi >= line_s.len && drawn < cc && (eol_sec || eol_sel) {
+            if vis >= scroll_x {
+                if eol_sec {
+                    pen.apply(out, th.sec_cursor_fg, th.sec_cursor_bg, false, false, false, false, th.base)
+                } else {
+                    pen.apply(out, th.text, th.sel_bg, false, false, false, false, th.base)
+                }
+                out.push(b' ')
+                drawn += 1
             }
-            out.push(b' ')
-            drawn += 1
+            vis += 1
+        }
+
+        if bi >= line_s.len {
+            while hi < row_hints.len && drawn < cc {
+                (nv, nd) := emit_inlay_hint(out, &row_hints[hi], th, ih_style, line_bg, is_cur_line, scroll_x, cc, vis, drawn, pen)
+                vis = nv
+                drawn = nd
+                hi += 1
+            }
         }
 
         if drawn + 4 < cc {
@@ -979,6 +1131,7 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         .Picker => (" PICKER ", th.lavender),
         .Tree => (" TREE ", th.teal),
         .JumpWord => (" JUMP ", th.peach),
+        .AgentPrompt => (" AGENT ", th.mauve),
     }
 
     pen.apply(out, th.base, mode_bg, true, false, false, false, th.base)
@@ -1010,6 +1163,17 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
     push_str(out, left_info.as_str())
     used_left += str_cols(left_info.as_str())
 
+    if ed.agent_runner.is_running() {
+        spin := ed.agent_runner.spinner_glyph()
+        albl := ed.agent_runner.active_label()
+        esecs := ed.agent_runner.elapsed_secs()
+        ag_s := f" {spin} {albl} {esecs}s "
+        pen.apply(out, th.base, th.mauve, true, false, false, false, th.base)
+        push_str(out, ag_s.as_str())
+        used_left += str_cols(ag_s.as_str())
+        pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
+    }
+
     (errs, warns) := ed.active_diagnostics_count()
     lsp_running := ed.lsp_client.is_running()
     lsp_head := if lsp_running {
@@ -1036,7 +1200,7 @@ fn render_statusline(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: 
         p := ((cur.line + 1) * 100) / total_l
         f"{p}%"
     }
-    lname := hl.lang_name(b.lang)
+    lname := ed.syntax.lang_name(b.lang.as_str())
     tname := theme.theme_name(ed.theme_id)
     lig_badge := match ed.ligatures {
         .Font => "LIG",
@@ -1134,19 +1298,20 @@ fn pending_label(p: ed_mod.PendingOp, count: i32) -> string {
     f"{cnt_s}{op_s}"
 }
 
-fn prompt_prefix(mode: ed_mod.EditorMode) -> string {
-    match mode {
+fn prompt_prefix(ed: &ed_mod.Editor) -> string {
+    match ed.mode {
         .Command => ":",
         .SearchForward => "/",
         .SearchBackward => "?",
         .SelectMatches => "select: ",
         .SplitSelection => "split: ",
+        .AgentPrompt => ed.agent_prompt_prefix(),
         _ => "",
     }
 }
 
 fn is_prompt_mode(mode: ed_mod.EditorMode) -> bool {
-    mode == .Command || mode == .SearchForward || mode == .SearchBackward || mode == .SelectMatches || mode == .SplitSelection
+    mode == .Command || mode == .SearchForward || mode == .SearchBackward || mode == .SelectMatches || mode == .SplitSelection || mode == .AgentPrompt
 }
 
 fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mut Pen) {
@@ -1155,7 +1320,8 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
     push_move(out, row, 1)
 
     if is_prompt_mode(ed.mode) {
-        prefix := prompt_prefix(ed.mode)
+        prefix := prompt_prefix(ed)
+        pref_cols := str_cols(prefix.as_str())
         mut badge := ""
         mut badge_ok := false
         if (ed.mode == .SearchForward || ed.mode == .SearchBackward) && ed.cmd_input.len > 0 {
@@ -1168,23 +1334,27 @@ fn render_command_bar(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
             } else {
                 f" {matches.len} matches "
             }
+        } else if ed.mode == .AgentPrompt && ed.term_cols >= pref_cols + 34 {
+            badge_ok = true
+            badge = " Enter: run · Esc: cancel "
         }
         badge_cols := str_cols(badge.as_str())
-        max_input_w := if badge_cols > 0 && ed.term_cols > prefix.len + badge_cols + 4 {
-            ed.term_cols - prefix.len - badge_cols - 1
+        max_input_w := if badge_cols > 0 && ed.term_cols > pref_cols + badge_cols + 4 {
+            ed.term_cols - pref_cols - badge_cols - 1
         } else {
-            ed.term_cols - prefix.len
+            ed.term_cols - pref_cols
         }
-        pen.apply(out, th.peach, th.base, false, false, false, false, th.base)
+        pref_fg := if ed.mode == .AgentPrompt { th.mauve } else { th.peach }
+        pen.apply(out, pref_fg, th.base, ed.mode == .AgentPrompt, false, false, false, th.base)
         push_str(out, prefix.as_str())
         pen.apply(out, th.text, th.base, false, false, false, false, th.base)
         (clipped, cw) := truncate_utf8_cols(ed.cmd_input.as_str(), max_input_w, 4)
         push_str(out, clipped.as_str())
-        used_w := prefix.len + cw
+        used_w := pref_cols + cw
         if badge_cols > 0 && used_w + badge_cols < ed.term_cols {
             push_spaces(out, ed.term_cols - used_w - badge_cols)
-            badge_fg := if badge_ok { th.teal } else { th.red }
-            pen.apply(out, badge_fg, th.surface0, true, false, false, false, th.base)
+            badge_fg := if ed.mode == .AgentPrompt { th.overlay } else if badge_ok { th.teal } else { th.red }
+            pen.apply(out, badge_fg, th.surface0, ed.mode != .AgentPrompt, false, false, false, th.base)
             push_str(out, badge.as_str())
         } else if used_w < ed.term_cols {
             push_spaces(out, ed.term_cols - used_w)
@@ -1279,7 +1449,7 @@ fn cursor_screen_pos(ed: &ed_mod.Editor) -> (i32, i32) {
     gw := ed.gutter_width()
     b := &ed.buffers[ed.active_buf]
     cur := b.cursor()
-    vis_x := buf.visual_col(b.line_at(cur.line), cur.col, ed.tab_width)
+    vis_x := ed.screen_visual_col(cur.line, cur.col)
     sr := (cur.line - b.scroll_y) + 2
     sc := sw + (vis_x - b.scroll_x) + gw + 1
     (sr, sc)
@@ -1577,7 +1747,7 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
 
     draw_box(out, top_r, left_c, box_w, box_h, "Hover", th, pen)
     inner_w := box_w - 2
-    lang := ed.buffers[ed.active_buf].lang
+    lang := ed.buffers[ed.active_buf].lang.as_str()
     mut code_state := hl.LineState.Normal
 
     for i in 0..max_lines {
@@ -1592,7 +1762,7 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
             pen.apply(out, th.text, th.surface0, false, false, false, false, th.base)
             push_str(out, " ")
             ls := hl_item.text.as_str()
-            (tokens, next_st) := hl.tokenize_line(lang, ls, code_state)
+            (tokens, next_st) := ed.syntax.tokenize_line(lang, ls, code_state)
             code_state = next_st
             mut drawn := 1
             mut bi := 0
@@ -1601,7 +1771,7 @@ fn render_hover_popup(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen:
                 nxt := buf.next_char_col(ls, bi)
                 cw := buf.char_display_width(ls, bi, nxt, vis, 4)
                 if drawn + cw > inner_w - 1 { break }
-                st := hl.token_style_for(th, token_kind_at(&tokens, bi))
+                st := ed.syntax.token_style(th, token_kind_at(&tokens, bi))
                 pen.apply(out, st.fg, th.surface0, st.bold, st.italic, false, false, th.base)
                 if ls[bi] == b'\t' { push_spaces(out, cw) }
                 else if ls[bi] < 32 { out.push(b' ') }
@@ -1639,9 +1809,9 @@ fn has_split_preview(ed: &ed_mod.Editor, p: &ed_mod.PickerState) -> bool {
 }
 
 fn picker_geometry(ed: &ed_mod.Editor, kind: ed_mod.PickerKind, split: bool) -> (i32, i32, i32, i32) {
-    if kind == .Themes && ed.term_cols >= 72 {
-        w := 42
-        mut h := 14
+    if (kind == .Themes || kind == .Languages) && ed.term_cols >= 72 {
+        w := if kind == .Languages { 46 } else { 42 }
+        mut h := if kind == .Languages { 18 } else { 14 }
         if h > ed.term_rows - 4 { h = ed.term_rows - 4 }
         top_r := 2
         left_c := ed.term_cols - w
@@ -1671,7 +1841,8 @@ fn picker_geometry(ed: &ed_mod.Editor, kind: ed_mod.PickerKind, split: bool) -> 
 fn render_preview_line(
     out: &mut []u8,
     line_s: &str,
-    lang: hl.Lang,
+    lang: &str,
+    syntax: &hl.SyntaxRegistry,
     line_no1: i32,
     is_focus: bool,
     width: i32,
@@ -1687,7 +1858,7 @@ fn render_preview_line(
 
     mut drawn := 5
     avail := width - 5
-    (tokens, next_state) := hl.tokenize_line(lang, line_s, hl_state)
+    (tokens, next_state) := syntax.tokenize_line(lang, line_s, hl_state)
     mut bi := 0
     mut vis := 0
     while bi < line_s.len && drawn < width {
@@ -1695,7 +1866,7 @@ fn render_preview_line(
         cw := buf.char_display_width(line_s, bi, nxt, vis, 4)
         if drawn + cw > width { break }
         kind := token_kind_at(&tokens, bi)
-        st := hl.token_style_for(th, kind)
+        st := syntax.token_style(th, kind)
         pen.apply(out, st.fg, bg, st.bold, st.italic, false, false, th.base)
         if line_s[bi] == b'\t' {
             push_spaces(out, cw)
@@ -1808,7 +1979,8 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                         pv_state = render_preview_line(
                             out,
                             ed.preview.lines[row_off].as_str(),
-                            ed.preview.lang,
+                            ed.preview.lang.as_str(),
+                            &ed.syntax,
                             abs_l + 1,
                             abs_l == ed.preview.focus_line,
                             right_w,
@@ -1826,6 +1998,7 @@ fn render_picker_modal(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen
                 hint_s := match p.kind {
                     .Buffers => " Enter: open · Ctrl+d: close · Esc: cancel ",
                     .Themes => " ↑↓: preview · Enter: apply · Esc: revert ",
+                    .Languages => " ↑↓: preview · Enter: apply · Esc: revert ",
                     _ => " ↑↓: move · Enter: open · Ctrl+u: clear · Esc: cancel ",
                 }
                 if str_cols(hint_s) + 4 <= w {
@@ -1908,6 +2081,9 @@ fn render_which_key(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &
                 "d  Diagnostics",
                 "s  Symbols",
                 "k  Hover",
+                "i  Inlay hints",
+                "a  Ask CLI agent",
+                "A  Select agent",
                 "=  Format",
                 "/  Search",
                 "w  Save file",
@@ -2064,6 +2240,7 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
     mut cur_row1 := 2
     mut cur_col1 := 1
     mut cstyle := term.CursorStyle.Block
+    mut cursor_in_viewport := true
 
     if ed.mode == .Picker {
         match &ed.picker {
@@ -2087,27 +2264,34 @@ pub fn render_frame(ed: &mut ed_mod.Editor) -> []u8 {
         }
     } else if ed.mode == .Tree {
         vh := ed.viewport_height()
-        mut rel := ed.tree.selected - ed.tree.scroll_y
-        if rel < 0 { rel = 0 }
-        if rel >= vh - 1 { rel = vh - 2 }
-        cur_row1 = 3 + rel
-        cur_col1 = 2
+        rel := ed.tree.selected - ed.tree.scroll_y
+        if vh < 2 || rel < 0 || rel >= vh - 1 {
+            cursor_in_viewport = false
+        } else {
+            cur_row1 = 3 + rel
+            cur_col1 = 2
+        }
         cstyle = resolve_cursor_style(ed.cursor_mode, false)
     } else if is_prompt_mode(ed.mode) {
         cur_row1 = ed.term_rows
-        prefix_len := prompt_prefix(ed.mode).len
+        prefix := prompt_prefix(ed)
+        prefix_cols := str_cols(prefix.as_str())
         vis_c := buf.visual_col(ed.cmd_input.as_str(), ed.cmd_cursor, 4)
-        cur_col1 = 1 + prefix_len + vis_c
+        cur_col1 = 1 + prefix_cols + vis_c
         if cur_col1 > ed.term_cols { cur_col1 = ed.term_cols }
         cstyle = resolve_cursor_style(ed.cursor_mode, true)
     } else {
         (sr, sc) := cursor_screen_pos(ed)
+        sw := ed.sidebar_width()
+        gw := ed.gutter_width()
+        vh := ed.viewport_height()
+        cursor_in_viewport = sr >= 2 && sr <= 1 + vh && sc >= sw + gw + 1 && sc <= ed.term_cols
         cur_row1 = sr
         cur_col1 = sc
         cstyle = resolve_cursor_style(ed.cursor_mode, ed.mode == .Insert)
     }
 
-    hide_cursor := ((is_welcome || is_img) && ed.mode == .Normal) || ed.mode == .JumpWord
+    hide_cursor := ((is_welcome || is_img) && ed.mode == .Normal) || ed.mode == .JumpWord || !cursor_in_viewport
     if !hide_cursor {
         push_move(&mut out, cur_row1, cur_col1)
         match cstyle {

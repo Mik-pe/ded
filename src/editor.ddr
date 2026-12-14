@@ -1,5 +1,6 @@
 capability filesystem, process, unsafe
 
+import .agent as agent
 import .buffer as buf
 import .config as cfg
 import .git as git
@@ -7,8 +8,11 @@ import .highlight as hl
 import .image as img
 import .layout as layout
 import .lsp as lsp
+import .os_compat as os_compat
 import .term as term
 import .theme as theme
+import .updater as updater
+import std.bytes as bytes
 import std.fs as fs
 import std.parse as parse
 import std.path as path
@@ -38,6 +42,7 @@ pub enum EditorMode {
     Picker,
     Tree,
     JumpWord,
+    AgentPrompt,
 }
 
 @derive(Eq)
@@ -76,6 +81,8 @@ pub enum PickerKind {
     Commands,
     Grep,
     Layouts,
+    Agents,
+    Languages,
 }
 
 pub struct PickerEntry {
@@ -131,7 +138,7 @@ pub struct TreeState {
 
 pub struct PreviewState {
     path: string,
-    lang: hl.Lang,
+    lang: string,
     start_line: i32,
     focus_line: i32,
     lines: []string,
@@ -171,6 +178,33 @@ pub struct JumpWordState {
     return_mode: EditorMode,
 }
 
+pub struct InlayHintCache {
+    version: i64,
+    range_start: i32,
+    range_end: i32,
+    hints: []lsp.InlayHint,
+}
+
+pub struct RenderedInlayHint {
+    byte_col: i32,
+    text: string,
+    pad_left: bool,
+    pad_right: bool,
+    width: i32,
+    kind: lsp.InlayHintKind,
+}
+
+pub struct AgentTarget {
+    active: bool,
+    buf_id: i32,
+    buf_version: i64,
+    start: buf.Pos,
+    end: buf.Pos,
+    is_replace: bool,
+    keep_trailing_nl: bool,
+    replace_lines: i32,
+}
+
 pub struct Editor {
     keymap: KeymapMode,
     mode: EditorMode,
@@ -201,6 +235,9 @@ pub struct Editor {
     yank_linewise: bool,
     theme_id: theme.ThemeId,
     prev_theme_id: theme.ThemeId,
+    syntax_cfg: hl.SyntaxConfig,
+    syntax: hl.SyntaxRegistry,
+    prev_lang: string,
     last_find: Option<(rune, bool, bool)>,
     search_query: string,
     search_forward: bool,
@@ -211,6 +248,7 @@ pub struct Editor {
     cmd_cursor: i32,
     cmd_history: []string,
     search_history: []string,
+    agent_history: []string,
     history_idx: i32,
     history_draft: string,
     status_msg: string,
@@ -220,8 +258,21 @@ pub struct Editor {
     jump_idx: i32,
     lsp_enabled: bool,
     lsp_override: string,
+    lsp_cfg: lsp.LspConfig,
     lsp_client: lsp.LspClient,
     diagnostics: Map<string, []lsp.Diagnostic>,
+    inlay_hints: cfg.InlayHintConfig,
+    inlay_hint_cache: Map<string, InlayHintCache>,
+    inlay_hint_req_path: string,
+    inlay_hint_req_version: i64,
+    inlay_hint_req_start: i32,
+    inlay_hint_req_end: i32,
+    inlay_hint_req_dirty: bool,
+    inlay_hint_last_req_ms: i64,
+    agent_cfg: agent.AgentConfig,
+    agent_runner: agent.AgentRunner,
+    agent_target: AgentTarget,
+    agent_last_label: string,
     git_branch: string,
     git_diffs: Map<string, []git.DiffKind>,
     tree: TreeState,
@@ -231,6 +282,9 @@ pub struct Editor {
     hover: HoverState,
     picker: Option<PickerState>,
     jump_word: JumpWordState,
+    mouse_dragging: bool,
+    last_click_ms: i64,
+    last_click_pos: buf.Pos,
     should_quit: bool,
     term_cols: i32,
     term_rows: i32,
@@ -359,6 +413,38 @@ fn ascii_lower_str(s: &str) -> string {
     out
 }
 
+fn truncate_hint_label(s: &str, max_len: i32) -> (string, i32) {
+    if s.len == 0 { return ("", 0) }
+    mut total_w := 0
+    mut i := 0
+    while i < s.len {
+        nxt := buf.next_char_col(s, i)
+        total_w += buf.char_display_width(s, i, nxt, total_w, 4)
+        i = nxt
+    }
+    if max_len <= 0 || total_w <= max_len {
+        return (s.str(), total_w)
+    }
+    budget := if max_len > 1 { max_len - 1 } else { 0 }
+    mut vis := 0
+    mut cut := 0
+    while cut < s.len {
+        nxt := buf.next_char_col(s, cut)
+        w := buf.char_display_width(s, cut, nxt, vis, 4)
+        if vis + w > budget { break }
+        vis += w
+        cut = nxt
+    }
+    (f"{&s[0..cut]}…", vis + 1)
+}
+
+fn parse_bool_toggle(val: &str, current: bool) -> Option<bool> {
+    if val == "on" || val == "true" || val == "1" || val == "yes" { return .Some(true) }
+    if val == "off" || val == "false" || val == "0" || val == "no" { return .Some(false) }
+    if val == "toggle" || val.len == 0 { return .Some(!current) }
+    .None
+}
+
 fn is_clean_welcome_scratch(b: &buf.Buffer) -> bool {
     !b.dirty && b.path == "[scratch]" && b.line_count() == 1 && b.line_at(0).len == 0
 }
@@ -430,7 +516,7 @@ fn sort_strings(xs: &mut []string) {
 
 fn collect_tree_nodes(dir: &str, depth: i32, expanded_dirs: &Set<string>, out: &mut []TreeNode, limit: i32) {
     if out.len >= limit || depth > 8 { return }
-    entries := match fs.list_dir(dir.str()) {
+    entries := match os_compat.list_dir_names(dir.str()) {
         .Ok(list) => list,
         .Err(_) => { return },
     }
@@ -477,7 +563,7 @@ fn collect_tree_nodes(dir: &str, depth: i32, expanded_dirs: &Set<string>, out: &
 
 fn collect_files_rec(root: &str, rel_prefix: &str, out: &mut []PickerEntry, limit: i32) {
     if out.len >= limit { return }
-    entries := match fs.list_dir(root.str()) {
+    entries := match os_compat.list_dir_names(root.str()) {
         .Ok(list) => list,
         .Err(_) => { return },
     }
@@ -510,8 +596,8 @@ fn collect_files_rec(root: &str, rel_prefix: &str, out: &mut []PickerEntry, limi
 
 impl Editor {
     pub fn new(keymap: KeymapMode, lsp_enabled: bool, lsp_override: string, files: &[]string) -> Editor {
-        cwd_res := fs.cwd()
-        cwd := if cwd_res.ok { cwd_res.value } else { "." }
+        cwd_res := os_compat.current_dir()
+        cwd := match cwd_res { .Ok(v) => v, .Err(_) => "." }
         locale := layout.detect_system_locale()
         mut ed := Editor {
             keymap: keymap,
@@ -543,6 +629,9 @@ impl Editor {
             yank_linewise: false,
             theme_id: .CatppuccinMocha,
             prev_theme_id: .CatppuccinMocha,
+            syntax_cfg: hl.SyntaxConfig::defaults(),
+            syntax: hl.SyntaxRegistry::defaults(),
+            prev_lang: "plain",
             last_find: .None,
             search_query: "",
             search_forward: true,
@@ -553,6 +642,7 @@ impl Editor {
             cmd_cursor: 0,
             cmd_history: [],
             search_history: [],
+            agent_history: [],
             history_idx: -1,
             history_draft: "",
             status_msg: "",
@@ -562,8 +652,30 @@ impl Editor {
             jump_idx: -1,
             lsp_enabled: lsp_enabled,
             lsp_override: lsp_override.clone(),
+            lsp_cfg: lsp.LspConfig::defaults(),
             lsp_client: lsp.LspClient::new(),
             diagnostics: Map<string, []lsp.Diagnostic>::new(),
+            inlay_hints: cfg.InlayHintConfig::defaults(),
+            inlay_hint_cache: Map<string, InlayHintCache>::new(),
+            inlay_hint_req_path: "",
+            inlay_hint_req_version: -1,
+            inlay_hint_req_start: 0,
+            inlay_hint_req_end: -1,
+            inlay_hint_req_dirty: true,
+            inlay_hint_last_req_ms: 0,
+            agent_cfg: agent.AgentConfig::defaults(),
+            agent_runner: agent.AgentRunner::new(),
+            agent_target: AgentTarget {
+                active: false,
+                buf_id: 0,
+                buf_version: 0,
+                start: buf.Pos { line: 0, col: 0 },
+                end: buf.Pos { line: 0, col: 0 },
+                is_replace: false,
+                keep_trailing_nl: false,
+                replace_lines: 0,
+            },
+            agent_last_label: "",
             git_branch: "",
             git_diffs: Map<string, []git.DiffKind>::new(),
             tree: TreeState {
@@ -576,7 +688,7 @@ impl Editor {
             },
             preview: PreviewState {
                 path: "",
-                lang: .Plain,
+                lang: "plain",
                 start_line: 0,
                 focus_line: 0,
                 lines: [],
@@ -602,6 +714,9 @@ impl Editor {
                 prefix: "",
                 return_mode: .Normal,
             },
+            mouse_dragging: false,
+            last_click_ms: 0,
+            last_click_pos: buf.Pos { line: -1, col: -1 },
             should_quit: false,
             term_cols: 80,
             term_rows: 24,
@@ -667,6 +782,30 @@ impl Editor {
         self.indent_guides = c.indent_guides
         self.auto_pairs = c.auto_pairs
         self.lsp_enabled = c.lsp
+        self.lsp_cfg = lsp.LspConfig {
+            enabled: c.lsp,
+            servers: {
+                mut svs: []lsp.LspServerOverride = []
+                for s in &c.lsp_servers {
+                    svs.push(lsp.LspServerOverride { lang: s.lang.clone(), command: s.command.clone() })
+                }
+                move svs
+            },
+        }
+        self.inlay_hints = c.inlay_hints
+        self.inlay_hint_req_dirty = true
+        self.agent_cfg = c.agent.clone_cfg()
+        self.syntax_cfg = c.syntax.clone_cfg()
+        self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+        for i in 0..self.buffers.len {
+            if self.buffers[i].path.len > 0 && self.buffers[i].path[0] != b'[' {
+                first_l := self.buffers[i].line_at(0).str()
+                det := self.syntax.detect_lang(self.buffers[i].path.as_str(), first_l.as_str())
+                self.buffers[i].set_lang(det)
+            } else {
+                self.buffers[i].hl_dirty_from = 0
+            }
+        }
     }
 
     pub fn effective_layout(&self) -> layout.KeyboardLayout {
@@ -693,6 +832,10 @@ impl Editor {
             indent_guides: self.indent_guides,
             auto_pairs: self.auto_pairs,
             lsp: self.lsp_enabled,
+            lsp_servers: self.lsp_cfg.clone_cfg().servers,
+            inlay_hints: self.inlay_hints,
+            agent: self.agent_cfg.clone_cfg(),
+            syntax: self.syntax_cfg.clone_cfg(),
         }
     }
 
@@ -774,31 +917,48 @@ impl Editor {
         }
     }
 
+    fn ensure_cursor_x_visible(&mut self) {
+        cc := self.code_cols()
+        cur := self.buffers[self.active_buf].cursor()
+        vis_x := self.screen_visual_col(cur.line, cur.col)
+        hmargin := if cc > 10 { 4 } else { 0 }
+        mut sx := self.buffers[self.active_buf].scroll_x
+        if vis_x < sx + hmargin {
+            sx = vis_x - hmargin
+        } else if vis_x >= sx + cc - hmargin {
+            sx = vis_x - cc + 1 + hmargin
+        }
+        if sx < 0 { sx = 0 }
+        self.buffers[self.active_buf].scroll_x = sx
+    }
+
     pub fn ensure_cursor_visible(&mut self) {
         vh := self.viewport_height()
-        cc := self.code_cols()
-        tw := self.tab_width
-        b := &mut self.buffers[self.active_buf]
-        cur := b.cursor()
+        cur := self.buffers[self.active_buf].cursor()
         scrolloff := if vh > 8 { 3 } else { 0 }
 
-        if cur.line < b.scroll_y + scrolloff {
-            b.scroll_y = cur.line - scrolloff
-        } else if cur.line >= b.scroll_y + vh - scrolloff {
-            b.scroll_y = cur.line - vh + 1 + scrolloff
+        mut sy := self.buffers[self.active_buf].scroll_y
+        if cur.line < sy + scrolloff {
+            sy = cur.line - scrolloff
+        } else if cur.line >= sy + vh - scrolloff {
+            sy = cur.line - vh + 1 + scrolloff
         }
-        if b.scroll_y < 0 { b.scroll_y = 0 }
-        max_sy := if b.line_count() > 1 { b.line_count() - 1 } else { 0 }
-        if b.scroll_y > max_sy { b.scroll_y = max_sy }
+        if sy < 0 { sy = 0 }
+        max_sy := if self.buffers[self.active_buf].line_count() > 1 { self.buffers[self.active_buf].line_count() - 1 } else { 0 }
+        if sy > max_sy { sy = max_sy }
+        self.buffers[self.active_buf].scroll_y = sy
 
-        vis_x := buf.visual_col(b.line_at(cur.line), cur.col, tw)
-        hmargin := if cc > 10 { 4 } else { 0 }
-        if vis_x < b.scroll_x + hmargin {
-            b.scroll_x = vis_x - hmargin
-        } else if vis_x >= b.scroll_x + cc - hmargin {
-            b.scroll_x = vis_x - cc + 1 + hmargin
+        self.ensure_cursor_x_visible()
+    }
+
+    pub fn ensure_cursor_x_visible_if_in_view(&mut self) {
+        vh := self.viewport_height()
+        sy := self.buffers[self.active_buf].scroll_y
+        cur := self.buffers[self.active_buf].cursor()
+        if cur.line < sy || cur.line >= sy + vh {
+            return
         }
-        if b.scroll_x < 0 { b.scroll_x = 0 }
+        self.ensure_cursor_x_visible()
     }
 
     pub fn push_jump(&mut self, loc: lsp.Location) {
@@ -960,7 +1120,10 @@ impl Editor {
             }
         }
         match buf.Buffer::open_file(self.next_buf_id, file_path) {
-            .Ok(new_buf) => {
+            .Ok(mut new_buf) => {
+                first_l := new_buf.line_at(0).str()
+                det_lang := self.syntax.detect_lang(file_path, first_l.as_str())
+                new_buf.set_lang(det_lang)
                 self.next_buf_id += 1
                 // If only buffer is an unmodified empty scratch buffer, replace it
                 if self.buffers.len == 1 && is_clean_welcome_scratch(&self.buffers[0]) {
@@ -1185,6 +1348,13 @@ impl Editor {
             if uri.len > 0 {
                 self.lsp_client.did_close(uri.as_str())
             }
+            if img_key.len > 0 {
+                _ := self.inlay_hint_cache.take(img_key.clone())
+                if self.inlay_hint_req_path == img_key {
+                    self.inlay_hint_req_path = ""
+                    self.inlay_hint_req_dirty = true
+                }
+            }
             if img_key.len > 0 && self.kitty_uploaded_path == img_key {
                 self.kitty_uploaded_path = ""
             }
@@ -1212,13 +1382,22 @@ impl Editor {
         }
         _ := self.buffers.remove(idx)
 
-        if img_key.len > 0 && self.kitty_uploaded_path == img_key {
+        if img_key.len > 0 {
             mut still_used := false
             for b in &self.buffers {
                 bk := if b.abs_path.len > 0 { b.abs_path.as_str() } else { b.path.as_str() }
                 if bk == img_key { still_used = true; break }
             }
-            if !still_used { self.kitty_uploaded_path = "" }
+            if !still_used {
+                _ := self.inlay_hint_cache.take(img_key.clone())
+                if self.inlay_hint_req_path == img_key {
+                    self.inlay_hint_req_path = ""
+                    self.inlay_hint_req_dirty = true
+                }
+                if self.kitty_uploaded_path == img_key {
+                    self.kitty_uploaded_path = ""
+                }
+            }
         }
 
         if !was_active {
@@ -1326,7 +1505,7 @@ impl Editor {
                     uri := self.buffers[i].uri.clone()
                     if uri.len > 0 && self.lsp_client.is_running() && self.lsp_client.initialized {
                         if !self.lsp_client.opened_uris.contains(uri.clone()) {
-                            lang_id := hl.lsp_language_id(self.buffers[i].lang)
+                            lang_id := self.syntax.lsp_language_id(self.buffers[i].lang.as_str())
                             body := self.buffers[i].full_text()
                             self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), self.buffers[i].version, body.as_str())
                             self.buffers[i].lsp_synced_version = self.buffers[i].version
@@ -1364,11 +1543,18 @@ impl Editor {
         res := self.buffers[self.active_buf].save(override_path)
         match res {
             .Ok => {
+                if override_path.len > 0 {
+                    p := self.buffers[self.active_buf].path.clone()
+                    fl := self.buffers[self.active_buf].line_at(0).str()
+                    det := self.syntax.detect_lang(p.as_str(), fl.as_str())
+                    self.buffers[self.active_buf].set_lang(det)
+                }
                 self.sync_active_to_lsp(true)
                 uri := self.buffers[self.active_buf].uri.clone()
                 if uri.len > 0 {
                     self.lsp_client.did_save(uri.as_str())
                 }
+                self.inlay_hint_req_dirty = true
                 name := self.buffers[self.active_buf].display_name()
                 lines := self.buffers[self.active_buf].line_count()
                 self.refresh_git_diff_active()
@@ -1416,6 +1602,9 @@ impl Editor {
   Space c / gcc      Toggle line comment(s) (language-aware)
   Space y / Space p  Copy to / paste from system clipboard
   Space k            LSP hover info
+  Space i            Toggle LSP inlay hints
+  Space a            Ask CLI agent (headless generate/replace in editor)
+  Space A            Switch CLI agent preset (agy/claude/codex/copilot/gemini/custom)
   Space =            Format document (LSP)
   Space /            Search forward
   Space w            Save buffer
@@ -1453,12 +1642,17 @@ impl Editor {
   :w [path]  :wa  :q  :q!  :qa  :wq  :wqa  :x  :e <path[:line[:col]]>
   :new  :bn  :bp  :b#  :bd [N]  :bc [N]  :bco  :bca  :noh
   :tree  :grep [q]  :palette  :comment  :clip  :config save
-  :keymap vim|helix   :theme [name]   :fmt   :lsp [restart|stop|info]
+  :keymap vim|helix   :theme [name]   :lang [name]   :syntax [on|off|toggle|reload|dump|info]
+  :fmt   :lsp [restart|stop|info]
+  :ai <prompt>   :agent [use|picker|cmd|model|stop|info|<prompt>]
+  :ih [on|off|toggle|refresh|info|style|types|params|other|insert|padding|maxlen]
   :diag   :sym   :set ligatures=font|unicode|off|cursor=block|auto|bar|underline|[no]indentguides|[no]autopairs
+  :set [no]syntax|syntax=<lang>|ft=<lang>   :set [no]inlayhints|inlayhints=pill|ghost|plain|off|inlayhintmaxlen=N
   :set [no]number|[no]relativenumber|tabwidth=N   :help
 """
         mut b := buf.Buffer::from_text(self.next_buf_id, "[Help]", help_text.as_str())
         b.read_only = true
+        b.set_lang("markdown")
         self.next_buf_id += 1
         self.buffers.push(move b)
         self.active_buf = self.buffers.len - 1
@@ -1531,22 +1725,24 @@ impl Editor {
         if !self.lsp_enabled || self.is_active_image() { return }
         b := &self.buffers[self.active_buf]
         if b.uri.len == 0 || b.read_only { return }
-        b_lang := b.lang
+        b_lang := b.lang.clone()
         b_abs := b.abs_path.clone()
+        custom_lsp := self.syntax.lsp_server(b_lang.as_str())
         if self.lsp_client.is_running() && self.lsp_client.active_lang != b_lang {
-            if .Some((next_prog, _)) := lsp.server_command_for_lang(b_lang, self.lsp_override.as_str()) {
+            if .Some((next_prog, _)) := lsp.resolve_server_command(b_lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
                 if next_prog != self.lsp_client.server_name {
                     self.lsp_client.stop()
+                    self.clear_inlay_hints()
                 }
             }
         }
         if !self.lsp_client.is_running() {
-            match lsp.server_command_for_lang(b_lang, self.lsp_override.as_str()) {
+            match lsp.resolve_server_command(b_lang.as_str(), self.lsp_override.as_str(), &self.lsp_cfg, custom_lsp.as_str()) {
                 .Some((prog, args)) => {
                     root_dir := self.detect_project_root(b_abs.as_str())
                     match self.lsp_client.start(prog.clone(), move args, root_dir) {
                         .Ok => {
-                            self.lsp_client.active_lang = b_lang
+                            self.lsp_client.active_lang = b_lang.clone()
                             self.set_status(f"Starting LSP ({prog})...", false)
                         },
                         .Err(err) => {
@@ -1561,6 +1757,7 @@ impl Editor {
         }
         if self.lsp_client.is_running() && self.lsp_client.initialized {
             self.sync_active_to_lsp(true)
+            self.maybe_request_inlay_hints(true)
         }
     }
 
@@ -1570,8 +1767,18 @@ impl Editor {
         for _ in 0..16 {
             if dir.len == 0 { break }
             if fs.exists(f"{dir}/dunder.toml") || fs.exists(f"{dir}/Cargo.toml") ||
-                fs.exists(f"{dir}/package.json") || fs.exists(f"{dir}/go.mod") ||
-                fs.exists(f"{dir}/pyproject.toml") || fs.exists(f"{dir}/.git") {
+                fs.exists(f"{dir}/package.json") || fs.exists(f"{dir}/tsconfig.json") ||
+                fs.exists(f"{dir}/go.mod") || fs.exists(f"{dir}/pyproject.toml") ||
+                fs.exists(f"{dir}/build.zig") || fs.exists(f"{dir}/CMakeLists.txt") ||
+                fs.exists(f"{dir}/compile_commands.json") || fs.exists(f"{dir}/Makefile") ||
+                fs.exists(f"{dir}/pom.xml") || fs.exists(f"{dir}/build.gradle") ||
+                fs.exists(f"{dir}/build.gradle.kts") || fs.exists(f"{dir}/Package.swift") ||
+                fs.exists(f"{dir}/Gemfile") || fs.exists(f"{dir}/composer.json") ||
+                fs.exists(f"{dir}/mix.exs") || fs.exists(f"{dir}/flake.nix") ||
+                fs.exists(f"{dir}/pubspec.yaml") || fs.exists(f"{dir}/dune-project") ||
+                fs.exists(f"{dir}/stack.yaml") || fs.exists(f"{dir}/cabal.project") ||
+                fs.exists(f"{dir}/deps.edn") || fs.exists(f"{dir}/build.sbt") ||
+                fs.exists(f"{dir}/.git") {
                 return dir
             }
             parent := path.dirname(dir.clone())
@@ -1587,7 +1794,7 @@ impl Editor {
         if b.uri.len == 0 || b.read_only { return }
         uri := b.uri.clone()
         if !self.lsp_client.opened_uris.contains(uri.clone()) {
-            lang_id := hl.lsp_language_id(b.lang)
+            lang_id := self.syntax.lsp_language_id(b.lang.as_str())
             body := b.full_text()
             self.lsp_client.did_open(uri.as_str(), lang_id.as_str(), b.version, body.as_str())
             b.lsp_synced_version = b.version
@@ -1606,6 +1813,7 @@ impl Editor {
     pub fn tick_lsp(&mut self) -> bool {
         if !self.lsp_client.is_running() { return false }
         self.sync_active_to_lsp(false)
+        self.maybe_request_inlay_hints(false)
         events := self.lsp_client.poll_events()
         if events.len == 0 { return false }
         for ev in move events {
@@ -1614,12 +1822,14 @@ impl Editor {
                     for i in 0..self.buffers.len {
                         b := &mut self.buffers[i]
                         if b.uri.len > 0 && !b.read_only {
-                            lang_id := hl.lsp_language_id(b.lang)
+                            lang_id := self.syntax.lsp_language_id(b.lang.as_str())
                             body := b.full_text()
                             self.lsp_client.did_open(b.uri.as_str(), lang_id.as_str(), b.version, body.as_str())
                             b.lsp_synced_version = b.version
                         }
                     }
+                    self.inlay_hint_req_dirty = true
+                    self.maybe_request_inlay_hints(true)
                     srv := self.lsp_client.server_name.clone()
                     self.set_status(f"LSP ready: {srv}", false)
                 },
@@ -1684,14 +1894,45 @@ impl Editor {
                         }
                         self.buffers[self.active_buf].apply_text_edits(&conv_edits)
                         self.sync_active_to_lsp(true)
+                        self.inlay_hint_req_dirty = true
+                        self.maybe_request_inlay_hints(true)
                         self.ensure_cursor_visible()
                         self.set_status(f"Formatted ({conv_edits.len} edits)", false)
                     }
+                },
+                .InlayHints(fpath, doc_ver, s_line, e_line, hints) => {
+                    norm := buf.resolve_abs_path(fpath.as_str())
+                    key := if norm.len > 0 { norm } else { fpath }
+                    mut is_stale := false
+                    for bi in 0..self.buffers.len {
+                        bk := if self.buffers[bi].abs_path.len > 0 { self.buffers[bi].abs_path.as_str() } else { self.buffers[bi].path.as_str() }
+                        if bk == key && self.buffers[bi].version > doc_ver {
+                            is_stale = true
+                            break
+                        }
+                    }
+                    if !is_stale {
+                        is_active := key == self.active_inlay_key()
+                        self.inlay_hint_cache.put(move key, InlayHintCache {
+                            version: doc_ver,
+                            range_start: s_line,
+                            range_end: e_line,
+                            hints: move hints,
+                        })
+                        if is_active {
+                            self.ensure_cursor_x_visible_if_in_view()
+                        }
+                    }
+                },
+                .InlayHintRefresh => {
+                    self.inlay_hint_req_dirty = true
+                    self.maybe_request_inlay_hints(true)
                 },
                 .Status(msg) => {
                     self.set_status(msg, false)
                 },
                 .Exited(msg) => {
+                    self.clear_inlay_hints()
                     self.set_status(msg, true)
                 },
             }
@@ -1802,6 +2043,754 @@ impl Editor {
         self.sync_active_to_lsp(true)
         uri := self.buffers[self.active_buf].uri.clone()
         self.lsp_client.formatting(uri.as_str(), self.tab_width)
+    }
+
+    // --- Inlay Hints ---
+    fn active_inlay_key(&self) -> string {
+        b := &self.buffers[self.active_buf]
+        if b.abs_path.len > 0 { b.abs_path.clone() } else { b.path.clone() }
+    }
+
+    pub fn inlay_hints_visible(&self) -> bool {
+        if !self.inlay_hints.enabled { return false }
+        if self.mode == .Insert && !self.inlay_hints.in_insert { return false }
+        if self.show_welcome || self.is_active_image() { return false }
+        true
+    }
+
+    pub fn clear_inlay_hints(&mut self) {
+        self.inlay_hint_cache.clear()
+        self.inlay_hint_req_path = ""
+        self.inlay_hint_req_version = -1
+        self.inlay_hint_req_start = 0
+        self.inlay_hint_req_end = -1
+        self.inlay_hint_req_dirty = true
+    }
+
+    pub fn line_inlay_hints(&self, row_idx: i32) -> []RenderedInlayHint {
+        mut out: []RenderedInlayHint = []
+        if !self.inlay_hints_visible() { return out }
+        b := &self.buffers[self.active_buf]
+        if row_idx < 0 || row_idx >= b.line_count() { return out }
+        key := self.active_inlay_key()
+        if key.len == 0 { return out }
+        match self.inlay_hint_cache.get_ref(key) {
+            .None => out,
+            .Some(cache) => {
+                line_s := b.line_at(row_idx)
+                use_utf8 := self.lsp_client.use_utf8
+                ih_cfg := self.inlay_hints
+                for h in &cache.hints {
+                    if h.line < row_idx { continue }
+                    if h.line > row_idx { break }
+                    allow := match h.kind {
+                        .Type => ih_cfg.types,
+                        .Parameter => ih_cfg.parameters,
+                        .Other => ih_cfg.other,
+                    }
+                    if !allow { continue }
+                    (txt, txt_w) := truncate_hint_label(h.label.as_str(), ih_cfg.max_length)
+                    if txt_w <= 0 { continue }
+                    raw_bc := if use_utf8 {
+                        buf.snap_utf8_col(line_s, h.col)
+                    } else {
+                        buf.byte_col_from_utf16(line_s, h.col)
+                    }
+                    bc := if raw_bc < 0 { 0 } else if raw_bc > line_s.len { line_s.len } else { raw_bc }
+                    pl := ih_cfg.padding && h.padding_left
+                    pr := ih_cfg.padding && h.padding_right
+                    total_w := txt_w + (if pl { 1 } else { 0 }) + (if pr { 1 } else { 0 })
+                    out.push(RenderedInlayHint {
+                        byte_col: bc,
+                        text: move txt,
+                        pad_left: pl,
+                        pad_right: pr,
+                        width: total_w,
+                        kind: h.kind,
+                    })
+                }
+                out
+            },
+        }
+    }
+
+    pub fn screen_visual_col(&self, row_idx: i32, byte_col: i32) -> i32 {
+        b := &self.buffers[self.active_buf]
+        if row_idx < 0 || row_idx >= b.line_count() { return 0 }
+        line_s := b.line_at(row_idx)
+        hints := self.line_inlay_hints(row_idx)
+        if hints.len == 0 {
+            return buf.visual_col(line_s, byte_col, self.tab_width)
+        }
+        target := buf.snap_utf8_col(line_s, byte_col)
+        mut vis := 0
+        mut hi := 0
+        mut bi := 0
+        while bi < line_s.len {
+            while hi < hints.len && hints[hi].byte_col <= bi {
+                vis += hints[hi].width
+                hi += 1
+            }
+            if bi >= target { return vis }
+            nxt := buf.next_char_col(line_s, bi)
+            vis += buf.char_display_width(line_s, bi, nxt, vis, self.tab_width)
+            bi = nxt
+        }
+        vis
+    }
+
+    pub fn byte_col_from_screen_visual(&self, row_idx: i32, target_vis: i32) -> i32 {
+        if target_vis <= 0 { return 0 }
+        b := &self.buffers[self.active_buf]
+        if row_idx < 0 || row_idx >= b.line_count() { return 0 }
+        line_s := b.line_at(row_idx)
+        hints := self.line_inlay_hints(row_idx)
+        if hints.len == 0 {
+            return buf.byte_col_from_visual(line_s, target_vis, self.tab_width)
+        }
+        mut vis := 0
+        mut hi := 0
+        mut bi := 0
+        while bi < line_s.len {
+            while hi < hints.len && hints[hi].byte_col <= bi {
+                if target_vis < vis + hints[hi].width {
+                    return bi
+                }
+                vis += hints[hi].width
+                hi += 1
+            }
+            nxt := buf.next_char_col(line_s, bi)
+            w := buf.char_display_width(line_s, bi, nxt, vis, self.tab_width)
+            if vis + w > target_vis {
+                return bi
+            }
+            vis += w
+            bi = nxt
+        }
+        line_s.len
+    }
+
+    pub fn maybe_request_inlay_hints(&mut self, force: bool) {
+        if !self.inlay_hints.enabled { return }
+        if !self.lsp_client.is_running() || !self.lsp_client.initialized || !self.lsp_client.supports_inlay_hints {
+            return
+        }
+        if self.is_active_image() { return }
+        uri := self.buffers[self.active_buf].uri.clone()
+        if uri.len == 0 || self.buffers[self.active_buf].read_only { return }
+        if !self.lsp_client.opened_uris.contains(uri.clone()) { return }
+        ver := self.buffers[self.active_buf].version
+        if self.buffers[self.active_buf].lsp_synced_version != ver { return }
+
+        key := self.active_inlay_key()
+        total_lines := self.buffers[self.active_buf].line_count()
+        if total_lines <= 0 { return }
+        vh := self.viewport_height()
+        sy := self.buffers[self.active_buf].scroll_y
+        vis_end := if sy + vh - 1 < total_lines { sy + vh - 1 } else { total_lines - 1 }
+
+        mut want_start := sy - 30
+        if want_start < 0 { want_start = 0 }
+        mut want_end := vis_end + 30
+        if want_end >= total_lines { want_end = total_lines - 1 }
+
+        same_doc := self.inlay_hint_req_path == key && self.inlay_hint_req_version == ver
+        covers_viewport := same_doc &&
+            (self.inlay_hint_req_start <= sy || self.inlay_hint_req_start == 0) &&
+            (self.inlay_hint_req_end >= vis_end || self.inlay_hint_req_end >= total_lines - 1)
+
+        if !force && !self.inlay_hint_req_dirty && covers_viewport {
+            return
+        }
+        now := time.monotonic_ms()
+        last_edit := self.buffers[self.active_buf].last_edit_ms
+        if !force && last_edit > 0 && (now - last_edit < 180) {
+            return
+        }
+        if !force && same_doc && !self.inlay_hint_req_dirty && (now - self.inlay_hint_last_req_ms < 120) {
+            return
+        }
+
+        end_line_s := self.buffers[self.active_buf].line_at(want_end)
+        end_lsp_col := self.lsp_client.char_col_to_lsp(end_line_s, end_line_s.len)
+        if self.lsp_client.inlay_hints(uri.as_str(), key.as_str(), ver, want_start, want_end, end_lsp_col) {
+            self.inlay_hint_req_path = key
+            self.inlay_hint_req_version = ver
+            self.inlay_hint_req_start = want_start
+            self.inlay_hint_req_end = want_end
+            self.inlay_hint_req_dirty = false
+            self.inlay_hint_last_req_ms = now
+        }
+    }
+
+    pub fn set_inlay_hints_enabled(&mut self, enabled: bool) {
+        self.inlay_hints.enabled = enabled
+        if enabled {
+            self.inlay_hint_req_dirty = true
+            self.maybe_request_inlay_hints(true)
+            st := cfg.inlay_hint_style_name(self.inlay_hints.style)
+            if self.lsp_client.is_running() && self.lsp_client.initialized && !self.lsp_client.supports_inlay_hints {
+                srv := self.lsp_client.server_name.clone()
+                self.set_status(f"Inlay hints: on ({st}, {srv} has no inlayHintProvider)", false)
+            } else {
+                self.set_status(f"Inlay hints: on ({st})", false)
+            }
+        } else {
+            self.set_status("Inlay hints: off", false)
+        }
+        self.ensure_cursor_visible()
+    }
+
+    pub fn toggle_inlay_hints(&mut self) {
+        self.set_inlay_hints_enabled(!self.inlay_hints.enabled)
+    }
+
+    pub fn cycle_inlay_hint_style(&mut self) {
+        self.inlay_hints.style = match self.inlay_hints.style {
+            .Pill => .Ghost,
+            .Ghost => .Plain,
+            .Plain => .Pill,
+        }
+        self.inlay_hints.enabled = true
+        self.inlay_hint_req_dirty = true
+        self.maybe_request_inlay_hints(true)
+        st := cfg.inlay_hint_style_name(self.inlay_hints.style)
+        self.set_status(f"Inlay hints: {st}", false)
+    }
+
+    pub fn inlay_hints_summary(&self) -> string {
+        ih := self.inlay_hints
+        en := if ih.enabled { "on" } else { "off" }
+        st := cfg.inlay_hint_style_name(ih.style)
+        ty := if ih.types { "on" } else { "off" }
+        pa := if ih.parameters { "on" } else { "off" }
+        ot := if ih.other { "on" } else { "off" }
+        ins := if ih.in_insert { "on" } else { "off" }
+        pad := if ih.padding { "on" } else { "off" }
+        ml := if ih.max_length == 0 { "unlimited" } else { ih.max_length.str() }
+        srv_s := if !self.lsp_client.is_running() {
+            "off"
+        } else if !self.lsp_client.initialized {
+            "starting"
+        } else if self.lsp_client.supports_inlay_hints {
+            "supported"
+        } else {
+            "unsupported"
+        }
+        key := self.active_inlay_key()
+        cached_cnt := match self.inlay_hint_cache.get_ref(key) {
+            .Some(c) => c.hints.len,
+            .None => 0,
+        }
+        f"Inlay hints: {en} | style={st} types={ty} params={pa} other={ot} insert={ins} pad={pad} max={ml} | lsp={srv_s} ({cached_cnt})"
+    }
+
+    fn execute_inlay_hints_cmd(&mut self, arg: &str) {
+        trimmed := trim_str(arg)
+        if trimmed.len == 0 || trimmed == "toggle" {
+            self.toggle_inlay_hints()
+            return
+        }
+        if trimmed == "on" || trimmed == "true" {
+            self.set_inlay_hints_enabled(true)
+            return
+        }
+        if trimmed == "off" || trimmed == "false" {
+            self.set_inlay_hints_enabled(false)
+            return
+        }
+        if trimmed == "refresh" {
+            self.inlay_hint_req_dirty = true
+            self.sync_active_to_lsp(true)
+            self.maybe_request_inlay_hints(true)
+            if self.lsp_client.is_running() && self.lsp_client.initialized && !self.lsp_client.supports_inlay_hints {
+                srv := self.lsp_client.server_name.clone()
+                self.set_status(f"Inlay hints unsupported by {srv}", false)
+            } else {
+                self.set_status("Refreshing inlay hints...", false)
+            }
+            return
+        }
+        if trimmed == "info" || trimmed == "status" {
+            self.set_status(self.inlay_hints_summary(), false)
+            return
+        }
+        if .Some(st) := cfg.parse_inlay_hint_style(trimmed.as_str()) {
+            self.inlay_hints.style = st
+            self.set_inlay_hints_enabled(true)
+            return
+        }
+
+        mut sp := 0
+        while sp < trimmed.len && trimmed[sp] != b' ' && trimmed[sp] != b'\t' && trimmed[sp] != b'=' {
+            sp += 1
+        }
+        sub := &trimmed[0..sp]
+        rest := if sp < trimmed.len {
+            if trimmed[sp] == b'=' { trim_str(&trimmed[(sp + 1)..trimmed.len]) }
+            else { trim_str(&trimmed[sp..trimmed.len]) }
+        } else { "" }
+
+        if sub == "style" {
+            match cfg.parse_inlay_hint_style(rest.as_str()) {
+                .Some(st) => {
+                    self.inlay_hints.style = st
+                    self.set_status(f"Inlay hint style: {cfg.inlay_hint_style_name(st)}", false)
+                },
+                .None => { self.set_status("Use style pill, ghost, or plain", true) },
+            }
+        } else if sub == "types" {
+            match parse_bool_toggle(rest.as_str(), self.inlay_hints.types) {
+                .Some(v) => {
+                    self.inlay_hints.types = v
+                    self.ensure_cursor_visible()
+                    self.set_status(f"Inlay type hints: {if v { "on" } else { "off" }}", false)
+                },
+                .None => { self.set_status("Use types on|off|toggle", true) },
+            }
+        } else if sub == "params" || sub == "parameters" {
+            match parse_bool_toggle(rest.as_str(), self.inlay_hints.parameters) {
+                .Some(v) => {
+                    self.inlay_hints.parameters = v
+                    self.ensure_cursor_visible()
+                    self.set_status(f"Inlay parameter hints: {if v { "on" } else { "off" }}", false)
+                },
+                .None => { self.set_status("Use params on|off|toggle", true) },
+            }
+        } else if sub == "other" {
+            match parse_bool_toggle(rest.as_str(), self.inlay_hints.other) {
+                .Some(v) => {
+                    self.inlay_hints.other = v
+                    self.ensure_cursor_visible()
+                    self.set_status(f"Inlay other hints: {if v { "on" } else { "off" }}", false)
+                },
+                .None => { self.set_status("Use other on|off|toggle", true) },
+            }
+        } else if sub == "insert" || sub == "in_insert" {
+            match parse_bool_toggle(rest.as_str(), self.inlay_hints.in_insert) {
+                .Some(v) => {
+                    self.inlay_hints.in_insert = v
+                    self.ensure_cursor_visible()
+                    self.set_status(f"Inlay hints in Insert mode: {if v { "on" } else { "off" }}", false)
+                },
+                .None => { self.set_status("Use insert on|off|toggle", true) },
+            }
+        } else if sub == "padding" {
+            match parse_bool_toggle(rest.as_str(), self.inlay_hints.padding) {
+                .Some(v) => {
+                    self.inlay_hints.padding = v
+                    self.ensure_cursor_visible()
+                    self.set_status(f"Inlay hint padding: {if v { "on" } else { "off" }}", false)
+                },
+                .None => { self.set_status("Use padding on|off|toggle", true) },
+            }
+        } else if sub == "maxlen" || sub == "max_length" || sub == "max_len" {
+            n := parse.integer(rest)
+            if n.ok && n.value >= 0 && n.value <= 200 {
+                self.inlay_hints.max_length = i32(n.value)
+                self.ensure_cursor_visible()
+                ml := if self.inlay_hints.max_length == 0 { "unlimited" } else { self.inlay_hints.max_length.str() }
+                self.set_status(f"Inlay hint max length: {ml}", false)
+            } else {
+                self.set_status("Use maxlen 0..200 (0 = unlimited)", true)
+            }
+        } else {
+            self.set_status(f"Unknown inlayhints option: {trimmed}", true)
+        }
+    }
+
+    // --- Headless CLI Agent Generation ---
+    pub fn agent_prompt_prefix(&self) -> string {
+        lbl := agent.active_agent_label(&self.agent_cfg)
+        if self.agent_target.active && self.agent_target.is_replace {
+            f"ai[{lbl} · replace {self.agent_target.replace_lines}L]: "
+        } else {
+            f"ai[{lbl}]: "
+        }
+    }
+
+    fn capture_agent_target(&mut self) -> bool {
+        if self.is_active_image() {
+            self.set_status("Cannot generate into an image buffer", true)
+            return false
+        }
+        b := &self.buffers[self.active_buf]
+        if b.read_only {
+            self.set_status("Buffer is read-only", true)
+            return false
+        }
+        if self.agent_runner.is_running() {
+            lbl := self.agent_runner.active_label()
+            self.set_status(f"Agent ({lbl}) already running — press Esc or :agent stop to cancel", true)
+            return false
+        }
+        sel := b.primary_sel()
+        mut start_p := b.cursor()
+        mut end_p := start_p
+        mut is_rep := false
+        mut keep_nl := false
+        mut rep_lines := 0
+        if self.mode == .VisualLine {
+            (s, e) := sel.ordered()
+            start_p = buf.Pos { line: s.line, col: 0 }
+            end_p = buf.Pos { line: e.line, col: b.line_at(e.line).len }
+            is_rep = true
+            keep_nl = false
+            rep_lines = e.line - s.line + 1
+        } else if self.mode == .Visual {
+            (s, e) := sel.ordered()
+            el := b.line_at(e.line)
+            ec := if e.col < el.len { buf.next_char_col(el, e.col) } else { e.col }
+            start_p = s
+            end_p = buf.Pos { line: e.line, col: ec }
+            is_rep = true
+            keep_nl = false
+            rep_lines = e.line - s.line + 1
+        } else if !sel.is_collapsed() {
+            (s, e) := sel.ordered()
+            start_p = s
+            end_p = e
+            is_rep = true
+            keep_nl = e.col == 0 && e.line > s.line
+            last_l := if keep_nl { e.line - 1 } else { e.line }
+            rep_lines = last_l - s.line + 1
+            if rep_lines < 1 { rep_lines = 1 }
+        }
+        self.agent_target = AgentTarget {
+            active: true,
+            buf_id: b.id,
+            buf_version: b.version,
+            start: start_p,
+            end: end_p,
+            is_replace: is_rep,
+            keep_trailing_nl: keep_nl,
+            replace_lines: rep_lines,
+        }
+        true
+    }
+
+    pub fn start_agent_prompt(&mut self) {
+        if !self.capture_agent_target() { return }
+        self.show_welcome = false
+        self.start_prompt(.AgentPrompt)
+    }
+
+    fn build_agent_prompt_ctx(&self, instruction: &str) -> agent.AgentPromptCtx {
+        b := &self.buffers[self.active_buf]
+        tgt := self.agent_target
+        ctx_n := self.agent_cfg.context_lines
+
+        mut before := ""
+        if ctx_n > 0 {
+            mut bs := tgt.start.line - ctx_n
+            if bs < 0 { bs = 0 }
+            for r in bs..tgt.start.line {
+                if before.len > 0 { before += "\n" }
+                before += b.lines[r].clone()
+            }
+        }
+
+        mut after := ""
+        if ctx_n > 0 {
+            after_start := tgt.end.line + 1
+            mut ae := after_start + ctx_n
+            if ae > b.line_count() { ae = b.line_count() }
+            for r in after_start..ae {
+                if after.len > 0 { after += "\n" }
+                after += b.lines[r].clone()
+            }
+        }
+
+        cur_line_s := b.line_at(tgt.start.line)
+        c_snap := buf.snap_utf8_col(cur_line_s, tgt.start.col)
+        line_prefix := (&cur_line_s[0..c_snap]).str()
+        line_suffix := (&cur_line_s[c_snap..cur_line_s.len]).str()
+        sel_text := if tgt.is_replace { b.text_in_range(tgt.start, tgt.end) } else { "" }
+
+        agent.AgentPromptCtx {
+            instruction: instruction.str(),
+            file_path: b.path.clone(),
+            lang: self.syntax.lang_name(b.lang.as_str()),
+            line1: tgt.start.line + 1,
+            col1: buf.visual_col(cur_line_s, tgt.start.col, self.tab_width) + 1,
+            is_replace: tgt.is_replace,
+            before: move before,
+            selection: move sel_text,
+            after: move after,
+            line_prefix: move line_prefix,
+            line_suffix: move line_suffix,
+        }
+    }
+
+    pub fn run_agent_with_instruction(&mut self, raw_instruction: &str) {
+        inst := trim_str(raw_instruction)
+        if inst.len == 0 {
+            self.agent_target.active = false
+            return
+        }
+        if !self.agent_target.active {
+            if !self.capture_agent_target() { return }
+        }
+        ctx := self.build_agent_prompt_ctx(inst.as_str())
+        match agent.resolve_command(&self.agent_cfg, &ctx) {
+            .Err(err) => {
+                self.agent_target.active = false
+                self.set_status(err, true)
+            },
+            .Ok(resolved) => {
+                lbl := resolved.label.clone()
+                match self.agent_runner.start(&resolved, self.cwd.as_str(), self.agent_cfg.timeout_secs) {
+                    .Ok => {
+                        self.agent_last_label = lbl.clone()
+                        self.set_status(f"Agent ({lbl}) generating… (Esc or :agent stop to cancel)", false)
+                    },
+                    .Err(err) => {
+                        self.agent_target.active = false
+                        self.set_status(f"Agent ({lbl}): {err}", true)
+                    },
+                }
+            },
+        }
+    }
+
+    pub fn cancel_agent(&mut self) {
+        if !self.agent_runner.is_running() {
+            self.set_status("No agent generation running", false)
+            return
+        }
+        lbl := self.agent_runner.active_label()
+        self.agent_runner.cancel()
+        self.agent_target.active = false
+        self.set_status(f"Cancelled agent ({lbl})", false)
+    }
+
+    fn first_error_line(raw_err: &str) -> string {
+        clean := agent.strip_ansi_sequences(raw_err)
+        mut start := 0
+        mut i := 0
+        while i <= clean.len {
+            if i == clean.len || clean[i] == b'\n' {
+                mut end := i
+                if end > start && clean[end - 1] == b'\r' { end -= 1 }
+                trimmed := trim_str(&clean[start..end])
+                if trimmed.len > 0 { return trimmed }
+                start = i + 1
+            }
+            i += 1
+        }
+        ""
+    }
+
+    fn count_lines_in_text(s: &str) -> i32 {
+        if s.len == 0 { return 0 }
+        mut n := 1
+        mut i := 0
+        while i < s.len {
+            if s[i] == b'\n' && i + 1 < s.len {
+                n += 1
+            }
+            i += 1
+        }
+        n
+    }
+
+    fn open_agent_output_buffer(&mut self, txt: &str) {
+        for i in 0..self.buffers.len {
+            if self.buffers[i].path == "[Agent]" {
+                self.buffers[i] = buf.Buffer::from_text(self.buffers[i].id, "[Agent]", txt)
+                self.switch_buffer(i)
+                return
+            }
+        }
+        nb := buf.Buffer::from_text(self.next_buf_id, "[Agent]", txt)
+        self.next_buf_id += 1
+        self.buffers.push(move nb)
+        self.switch_buffer(self.buffers.len - 1)
+    }
+
+    pub fn poll_agent(&mut self) -> bool {
+        match self.agent_runner.poll() {
+            .Idle => false,
+            .Running => false,
+            .Completed(ok, exit_code, raw_out, raw_err) => {
+                tgt := self.agent_target
+                self.agent_target.active = false
+                lbl := if self.agent_last_label.len > 0 { self.agent_last_label.clone() } else { "agent" }
+                cleaned := agent.clean_generated_output(raw_out.as_str(), self.agent_cfg.strip_fences, tgt.keep_trailing_nl)
+                if !ok && cleaned.len == 0 {
+                    eline := Editor::first_error_line(raw_err.as_str())
+                    msg := if eline.len > 0 {
+                        f"Agent ({lbl}) failed: {eline}"
+                    } else {
+                        f"Agent ({lbl}) exited with code {exit_code}"
+                    }
+                    self.set_status(msg, true)
+                    return true
+                }
+                if cleaned.len == 0 {
+                    self.set_status(f"Agent ({lbl}) returned empty output", true)
+                    return true
+                }
+
+                mut target_idx := -1
+                if tgt.active {
+                    for i in 0..self.buffers.len {
+                        if self.buffers[i].id == tgt.buf_id {
+                            target_idx = i
+                            break
+                        }
+                    }
+                }
+                if target_idx >= 0 && !self.buffers[target_idx].read_only && self.buffers[target_idx].version == tgt.buf_version {
+                    b := &mut self.buffers[target_idx]
+                    b.snapshot_undo()
+                    end_p := b.replace_range(tgt.start, tgt.end, cleaned.as_str())
+                    if self.keymap == .Helix {
+                        b.selections = [buf.Selection { anchor: tgt.start, head: end_p }]
+                        b.primary = 0
+                    } else {
+                        b.set_primary_cursor(b.clamp_pos(tgt.start, false))
+                    }
+                    if target_idx == self.active_buf {
+                        self.show_welcome = false
+                        self.ensure_cursor_visible()
+                        self.sync_active_to_lsp(true)
+                        self.inlay_hint_req_dirty = true
+                    }
+                    nlines := Editor::count_lines_in_text(cleaned.as_str())
+                    verb := if tgt.is_replace { "replaced" } else { "inserted" }
+                    self.set_status(f"Agent ({lbl}): {verb} {nlines}L (u to undo)", false)
+                } else {
+                    self.yank_text = cleaned.clone()
+                    self.open_agent_output_buffer(cleaned.as_str())
+                    self.set_status(f"Agent ({lbl}): target changed — opened in [Agent] & yanked", false)
+                }
+                true
+            },
+        }
+    }
+
+    pub fn open_agent_picker(&mut self) {
+        mut items: []PickerEntry = []
+        presets := agent.builtin_presets()
+        det_opt := agent.detect_installed_preset()
+        cur_prov := self.agent_cfg.provider.as_str()
+
+        for p in &presets {
+            is_act := cur_prov == p.name
+            act_mark := if is_act { "● " } else { "" }
+            detail := if p.name == "auto" {
+                match &det_opt {
+                    .Some(found) => f"detected: {found} · {p.desc}",
+                    .None => f"none in PATH · {p.desc}",
+                }
+            } else {
+                has_custom := self.agent_cfg.find_custom_preset(p.name.as_str()).is_some()
+                inst := if agent.find_in_path(p.binary.as_str()) { "installed" } else { "not in PATH" }
+                if has_custom {
+                    f"{inst} · custom override"
+                } else {
+                    f"{inst} · {p.desc}"
+                }
+            }
+            items.push(PickerEntry {
+                label: f"{act_mark}{p.name}",
+                detail: detail,
+                path: p.name.clone(),
+                line: 0,
+                col: 0,
+                buf_idx: 0,
+            })
+        }
+
+        // User-defined custom presets not already listed as built-ins
+        for cp in &self.agent_cfg.presets {
+            mut is_builtin := false
+            for bp in &presets {
+                if bp.name == cp.name { is_builtin = true; break }
+            }
+            if !is_builtin {
+                act_mark := if cur_prov == cp.name { "● " } else { "" }
+                items.push(PickerEntry {
+                    label: f"{act_mark}{cp.name}",
+                    detail: f"preset · {cp.command}",
+                    path: cp.name.clone(),
+                    line: 0,
+                    col: 0,
+                    buf_idx: 1,
+                })
+            }
+        }
+
+        if self.agent_cfg.command.len > 0 {
+            act_mark := if cur_prov == "custom" { "● " } else { "" }
+            items.push(PickerEntry {
+                label: f"{act_mark}custom",
+                detail: self.agent_cfg.command.clone(),
+                path: "custom",
+                line: 0,
+                col: 0,
+                buf_idx: 2,
+            })
+        }
+
+        active_lbl := agent.active_agent_label(&self.agent_cfg)
+        self.start_picker(.Agents, f"CLI Agent (active: {active_lbl})", move items)
+    }
+
+    pub fn agent_info_summary(&self) -> string {
+        lbl := agent.active_agent_label(&self.agent_cfg)
+        mod_s := if self.agent_cfg.model.len > 0 { f" model={self.agent_cfg.model}" } else { "" }
+        cmd_s := if self.agent_cfg.command.len > 0 { f" cmd='{self.agent_cfg.command}'" } else { "" }
+        st := if self.agent_runner.is_running() { f" running ({self.agent_runner.elapsed_secs()}s)" } else { " idle" }
+        f"Agent: {self.agent_cfg.provider} ({lbl}){mod_s}{cmd_s} | ctx={self.agent_cfg.context_lines}L timeout={self.agent_cfg.timeout_secs}s |{st}"
+    }
+
+    fn execute_agent_cmd(&mut self, arg: &str) {
+        trimmed := trim_str(arg)
+        if trimmed.len == 0 {
+            self.start_agent_prompt()
+            return
+        }
+        mut sp := 0
+        while sp < trimmed.len && trimmed[sp] != b' ' && trimmed[sp] != b'\t' { sp += 1 }
+        sub := &trimmed[0..sp]
+        rest := if sp < trimmed.len { trim_str(&trimmed[sp..trimmed.len]) } else { "" }
+
+        if sub == "picker" || sub == "list" || sub == "select" {
+            self.open_agent_picker()
+        } else if sub == "stop" || sub == "cancel" || sub == "abort" {
+            self.cancel_agent()
+        } else if sub == "info" || sub == "status" {
+            self.set_status(self.agent_info_summary(), false)
+        } else if sub == "use" || sub == "provider" {
+            if rest.len == 0 {
+                self.open_agent_picker()
+            } else {
+                self.agent_cfg.provider = rest.clone()
+                lbl := agent.active_agent_label(&self.agent_cfg)
+                self.set_status(f"CLI Agent: {rest} (active: {lbl})", false)
+            }
+        } else if sub == "cmd" || sub == "command" {
+            self.agent_cfg.command = rest.clone()
+            if rest.len > 0 {
+                self.agent_cfg.provider = "custom"
+                self.set_status(f"Agent command: {rest}", false)
+            } else {
+                self.agent_cfg.provider = "auto"
+                self.set_status("Cleared custom agent command (provider: auto)", false)
+            }
+        } else if sub == "model" {
+            self.agent_cfg.model = rest.clone()
+            if rest.len > 0 {
+                self.set_status(f"Agent model: {rest}", false)
+            } else {
+                self.set_status("Agent model: default", false)
+            }
+        } else {
+            // Treat anything else as direct headless prompt instruction
+            self.run_agent_with_instruction(trimmed.as_str())
+        }
     }
 
     pub fn jump_diagnostic(&mut self, forward: bool) {
@@ -2060,17 +3049,25 @@ impl Editor {
 
     fn apply_picker_live_preview(&mut self) {
         mut preview_id: Option<theme.ThemeId> = .None
+        mut preview_lang := ""
         match &self.picker {
             .Some(p) => {
                 if p.kind == .Themes && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
                     idx := p.items[p.filtered[p.selected]].buf_idx
                     preview_id = .Some(theme.theme_from_index(idx))
+                } else if p.kind == .Languages && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                    preview_lang = p.items[p.filtered[p.selected]].path.clone()
                 }
             },
             .None => {},
         }
         if .Some(tid) := preview_id {
             self.theme_id = tid
+        }
+        if preview_lang.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            if self.buffers[self.active_buf].lang != preview_lang {
+                self.buffers[self.active_buf].set_lang(preview_lang)
+            }
         }
     }
 
@@ -2080,7 +3077,7 @@ impl Editor {
         mut want_preview := false
         match &self.picker {
             .Some(p) => {
-                if p.kind != .Themes && p.kind != .Commands && p.kind != .Layouts && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
+                if p.kind != .Themes && p.kind != .Commands && p.kind != .Layouts && p.kind != .Agents && p.kind != .Languages && p.filtered.len > 0 && p.selected >= 0 && p.selected < p.filtered.len {
                     it := &p.items[p.filtered[p.selected]]
                     if it.path.len > 0 && it.path[0] != b'[' {
                         target_path = it.path.clone()
@@ -2115,7 +3112,7 @@ impl Editor {
                 }
                 self.preview = PreviewState {
                     path: target_path,
-                    lang: b.lang,
+                    lang: b.lang.clone(),
                     start_line: start_l,
                     focus_line: target_line,
                     lines: move slice_lines,
@@ -2131,7 +3128,10 @@ impl Editor {
         }
         match sys.read_limit(target_path.clone(), 262144) {
             .Ok(content) => {
-                lang := hl.detect_lang(target_path.as_str())
+                mut first_nl := 0
+                while first_nl < content.len && content[first_nl] != b'\n' && content[first_nl] != b'\r' { first_nl += 1 }
+                first_l := &content[0..first_nl]
+                lang := self.syntax.detect_lang(target_path.as_str(), first_l)
                 mut all: []string = []
                 mut s := 0
                 mut idx := 0
@@ -2165,6 +3165,10 @@ impl Editor {
     pub fn open_command_palette(&mut self) {
         mut items: []PickerEntry = [
             PickerEntry { label: "Theme: Switch Color Theme", detail: "Space T", path: "", line: 0, col: 0, buf_idx: 0 },
+            PickerEntry { label: "Syntax: Switch Buffer Language (Live Preview)", detail: ":lang / :ft", path: "", line: 0, col: 0, buf_idx: 40 },
+            PickerEntry { label: "Syntax: Toggle Syntax Highlighting", detail: ":syntax toggle", path: "", line: 0, col: 0, buf_idx: 41 },
+            PickerEntry { label: "Syntax: Reload User Syntax Definitions", detail: ":syntax reload", path: "", line: 0, col: 0, buf_idx: 42 },
+            PickerEntry { label: "Syntax: Inspect Current Language TOML", detail: ":syntax dump", path: "", line: 0, col: 0, buf_idx: 43 },
             PickerEntry { label: "Keymap: Toggle Vim <-> Helix", detail: ":keymap vim|helix", path: "", line: 0, col: 0, buf_idx: 1 },
             PickerEntry { label: "Explorer: Toggle File Sidebar", detail: "Space e / Ctrl+b", path: "", line: 0, col: 0, buf_idx: 2 },
             PickerEntry { label: "Files: Find File in Workspace", detail: "Space f", path: "", line: 0, col: 0, buf_idx: 3 },
@@ -2179,6 +3183,16 @@ impl Editor {
             PickerEntry { label: "LSP: Document Symbols", detail: "Space s", path: "", line: 0, col: 0, buf_idx: 6 },
             PickerEntry { label: "LSP: Workspace Diagnostics", detail: "Space d", path: "", line: 0, col: 0, buf_idx: 7 },
             PickerEntry { label: "LSP: Format Document", detail: "Space =", path: "", line: 0, col: 0, buf_idx: 8 },
+            PickerEntry { label: "LSP: Toggle Inlay Hints", detail: "Space i / :ih", path: "", line: 0, col: 0, buf_idx: 30 },
+            PickerEntry { label: "LSP: Cycle Inlay Hint Style (Pill / Ghost / Plain)", detail: ":ih style ...", path: "", line: 0, col: 0, buf_idx: 31 },
+            PickerEntry { label: "LSP: Toggle Type Inlay Hints", detail: ":ih types toggle", path: "", line: 0, col: 0, buf_idx: 32 },
+            PickerEntry { label: "LSP: Toggle Parameter Inlay Hints", detail: ":ih params toggle", path: "", line: 0, col: 0, buf_idx: 33 },
+            PickerEntry { label: "LSP: Toggle Inlay Hints in Insert Mode", detail: ":ih insert toggle", path: "", line: 0, col: 0, buf_idx: 34 },
+            PickerEntry { label: "LSP: Refresh Inlay Hints", detail: ":ih refresh", path: "", line: 0, col: 0, buf_idx: 35 },
+            PickerEntry { label: "Agent: Ask CLI Agent (Generate / Replace)", detail: "Space a / :ai", path: "", line: 0, col: 0, buf_idx: 36 },
+            PickerEntry { label: "Agent: Switch CLI Agent Preset", detail: "Space A / :agent picker", path: "", line: 0, col: 0, buf_idx: 37 },
+            PickerEntry { label: "Agent: Cancel Running Generation", detail: ":agent stop", path: "", line: 0, col: 0, buf_idx: 38 },
+            PickerEntry { label: "Agent: Show Active CLI Agent Info", detail: ":agent info", path: "", line: 0, col: 0, buf_idx: 39 },
             PickerEntry { label: "Edit: Toggle Line Comment", detail: "Space c / gcc", path: "", line: 0, col: 0, buf_idx: 9 },
             PickerEntry { label: "View: Cycle Ligatures (Font / Unicode / Off)", detail: ":set ligatures=...", path: "", line: 0, col: 0, buf_idx: 10 },
             PickerEntry { label: "View: Cycle Cursor Style (Block / Auto / Bar / Underline)", detail: ":set cursor=...", path: "", line: 0, col: 0, buf_idx: 19 },
@@ -2189,6 +3203,9 @@ impl Editor {
             PickerEntry { label: "Clipboard: Paste from OS Clipboard", detail: "Space p", path: "", line: 0, col: 0, buf_idx: 15 },
             PickerEntry { label: "Config: Save Settings to ~/.config/ded/config.toml", detail: ":config save", path: "", line: 0, col: 0, buf_idx: 16 },
             PickerEntry { label: "LSP: Restart Language Server", detail: ":lsp restart", path: "", line: 0, col: 0, buf_idx: 17 },
+            PickerEntry { label: "LSP: Show Supported & Installed Servers", detail: ":lsp servers", path: "", line: 0, col: 0, buf_idx: 44 },
+            PickerEntry { label: "Editor: Check for Updates (GitHub Releases)", detail: ":update check", path: "", line: 0, col: 0, buf_idx: 45 },
+            PickerEntry { label: "Editor: Self-Update ded to Latest Release", detail: ":update", path: "", line: 0, col: 0, buf_idx: 46 },
             PickerEntry { label: "Keyboard: Layout & System Locale", detail: "Space L / :layout", path: "", line: 0, col: 0, buf_idx: 20 },
             PickerEntry { label: "View: Cycle Image Mode (Auto / Kitty / Blocks / Off)", detail: ":set images=...", path: "", line: 0, col: 0, buf_idx: 21 },
             PickerEntry { label: "Jump: Goto Word (gw)", detail: "gw", path: "", line: 0, col: 0, buf_idx: 29 },
@@ -2239,6 +3256,7 @@ impl Editor {
             16 => { self.save_config() },
             17 => {
                 self.lsp_client.stop()
+                self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
             },
@@ -2272,6 +3290,23 @@ impl Editor {
             27 => { _ := self.save_all() },
             28 => { self.execute_command("q") },
             29 => { self.start_jump_word() },
+            30 => { self.toggle_inlay_hints() },
+            31 => { self.cycle_inlay_hint_style() },
+            32 => { self.execute_inlay_hints_cmd("types toggle") },
+            33 => { self.execute_inlay_hints_cmd("params toggle") },
+            34 => { self.execute_inlay_hints_cmd("insert toggle") },
+            35 => { self.execute_inlay_hints_cmd("refresh") },
+            36 => { self.start_agent_prompt() },
+            37 => { self.open_agent_picker() },
+            38 => { self.cancel_agent() },
+            39 => { self.set_status(self.agent_info_summary(), false) },
+            40 => { self.open_lang_picker() },
+            41 => { self.execute_syntax_cmd("toggle") },
+            42 => { self.reload_syntax() },
+            43 => { self.open_syntax_dump("") },
+            44 => { self.open_lsp_servers_buffer() },
+            45 => { self.execute_update_cmd("check") },
+            46 => { self.execute_update_cmd("") },
             _ => {},
         }
     }
@@ -2394,6 +3429,223 @@ impl Editor {
             .None => {},
         }
         self.apply_picker_live_preview()
+    }
+
+    pub fn open_lang_picker(&mut self) {
+        cur_lang := self.buffers[self.active_buf].lang.clone()
+        self.prev_lang = cur_lang.clone()
+        langs := self.syntax.all_languages()
+        mut items: []PickerEntry = []
+        mut cur_idx := 0
+        for i in 0..langs.len {
+            m := &langs[i]
+            if m.id == cur_lang { cur_idx = i }
+            custom_tag := if m.is_custom { " ★" } else { "" }
+            ext_info := if m.extensions.len > 0 { f" · {m.extensions}" } else { "" }
+            items.push(PickerEntry {
+                label: f"{m.name} ({m.id}){custom_tag}",
+                detail: f"{m.lexer}{ext_info}",
+                path: m.id.clone(),
+                line: 0,
+                col: 0,
+                buf_idx: i,
+            })
+        }
+        self.start_picker(.Languages, "Languages · Live Preview", move items)
+        match &mut self.picker {
+            .Some(p) => {
+                if cur_idx >= 0 && cur_idx < p.filtered.len {
+                    p.selected = cur_idx
+                }
+            },
+            .None => {},
+        }
+        self.apply_picker_live_preview()
+    }
+
+    pub fn set_buffer_lang(&mut self, query: &str) {
+        match self.syntax.resolve_lang(query) {
+            .Some(lang_id) => {
+                self.buffers[self.active_buf].set_lang(lang_id.clone())
+                self.prev_lang = lang_id.clone()
+                nm := self.syntax.lang_name(lang_id.as_str())
+                self.set_status(f"Syntax: {nm} ({lang_id})", false)
+                self.ensure_lsp_for_active()
+            },
+            .None => {
+                self.set_status(f"Unknown language '{query}' (try :lang)", true)
+            },
+        }
+    }
+
+    pub fn open_lsp_servers_buffer(&mut self) {
+        mut report := "# ded — Language Server (LSP) Matrix\n\n"
+        report += "Configure custom overrides in `~/.config/ded/config.toml` under `[lsp.servers]` or run `:lsp set <lang> <cmd>`.\n\n"
+        langs := self.syntax.all_languages()
+        mut installed_n := 0
+        mut supported_n := 0
+        for m in &langs {
+            if m.id == "plain" { continue }
+            custom_lsp := self.syntax.lsp_server(m.id.as_str())
+            desc := lsp.describe_lang_lsp(m.id.as_str(), &self.lsp_cfg, custom_lsp.as_str())
+            if desc == "no built-in LSP server" { continue }
+            supported_n += 1
+            is_inst := text.starts_with(desc.as_str(), "installed:") || text.starts_with(desc.as_str(), "config:") || text.starts_with(desc.as_str(), "syntax:")
+            if is_inst { installed_n += 1 }
+            mark := if is_inst { "[✓]" } else { "[ ]" }
+            report += f"- {mark} **{m.name}** (`{m.id}`) — {desc}\n"
+        }
+        report += f"\nSummary: {installed_n}/{supported_n} language servers available.\n"
+        mut b := buf.Buffer::from_text(self.next_buf_id, "[LSP Servers]", report.as_str())
+        b.read_only = true
+        b.set_lang("markdown")
+        self.next_buf_id += 1
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.show_welcome = false
+        self.mode = .Normal
+        self.set_status(f"LSP servers: {installed_n}/{supported_n} available", false)
+    }
+
+    pub fn execute_update_cmd(&mut self, raw_arg: &str) {
+        arg := ascii_lower_str(trim_str(raw_arg).as_str())
+        repo := updater.default_repo()
+        if arg == "check" || arg == "status" {
+            match updater.check_for_update(repo.as_str()) {
+                .Ok(chk) => {
+                    if chk.update_available {
+                        self.set_status(f"Update available: v{chk.current_version} -> v{chk.latest_version} (run :update to install)", false)
+                    } else {
+                        self.set_status(f"ded v{chk.current_version} is up to date (latest: v{chk.latest_version})", false)
+                    }
+                },
+                .Err(e) => { self.set_status(f"Update check failed: {e}", true) },
+            }
+            return
+        }
+        force := arg == "force" || arg == "--force"
+        match updater.perform_self_update(repo.as_str(), force, "") {
+            .Ok(res) => {
+                if res.updated {
+                    sha := if res.sha256_verified { " (SHA-256 ✓)" } else { "" }
+                    self.set_status(f"Updated ded v{res.old_version} -> v{res.new_version}{sha}. Restart ded to apply!", false)
+                } else {
+                    self.set_status(f"ded v{res.old_version} is already up to date (use ':update force' to reinstall)", false)
+                }
+            },
+            .Err(e) => { self.set_status(f"Update failed: {e}", true) },
+        }
+    }
+
+    pub fn reload_syntax(&mut self) {
+        self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+        for i in 0..self.buffers.len {
+            if self.buffers[i].path.len > 0 && self.buffers[i].path[0] != b'[' {
+                fl := self.buffers[i].line_at(0).str()
+                det := self.syntax.detect_lang(self.buffers[i].path.as_str(), fl.as_str())
+                self.buffers[i].set_lang(det)
+            } else {
+                self.buffers[i].hl_dirty_from = 0
+            }
+        }
+        total := self.syntax.lang_count()
+        custom := self.syntax.custom_count()
+        self.set_status(f"Syntax reloaded: {total} languages ({custom} custom)", false)
+    }
+
+    pub fn open_syntax_dump(&mut self, lang_query: &str) {
+        target_id := if lang_query.len > 0 {
+            match self.syntax.resolve_lang(lang_query) {
+                .Some(id) => id,
+                .None => {
+                    self.set_status(f"Unknown language '{lang_query}'", true)
+                    return
+                },
+            }
+        } else {
+            self.buffers[self.active_buf].lang.clone()
+        }
+        toml_body := self.syntax.dump_lang_toml(target_id.as_str())
+        mut b := buf.Buffer::from_text(self.next_buf_id, f"[syntax:{target_id}.toml]", toml_body.as_str())
+        b.read_only = true
+        b.set_lang("toml")
+        self.next_buf_id += 1
+        if self.buffers.len > 0 && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+            self.last_buf_id = self.buffers[self.active_buf].id
+        }
+        self.buffers.push(move b)
+        self.active_buf = self.buffers.len - 1
+        self.show_welcome = false
+        self.mode = .Normal
+        self.set_status(f"Syntax TOML for '{target_id}' (save to ~/.config/ded/syntaxes/{target_id}.toml)", false)
+    }
+
+    pub fn execute_syntax_cmd(&mut self, raw_arg: &str) {
+        arg := trim_str(raw_arg)
+        if arg.len == 0 || arg == "list" || arg == "picker" {
+            self.open_lang_picker()
+            return
+        }
+        mut sp := 0
+        while sp < arg.len && arg[sp] != b' ' && arg[sp] != b'\t' { sp += 1 }
+        sub := ascii_lower_str(&arg[0..sp])
+        rest := if sp < arg.len { trim_str(&arg[sp..arg.len]) } else { "" }
+
+        if sub == "on" || sub == "enable" {
+            self.syntax_cfg.enabled = true
+            self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+            self.buffers[self.active_buf].hl_dirty_from = 0
+            self.set_status("Syntax highlighting: on", false)
+        } else if sub == "off" || sub == "disable" {
+            self.syntax_cfg.enabled = false
+            self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+            self.set_status("Syntax highlighting: off", false)
+        } else if sub == "toggle" {
+            self.syntax_cfg.enabled = !self.syntax_cfg.enabled
+            self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+            self.buffers[self.active_buf].hl_dirty_from = 0
+            st := if self.syntax_cfg.enabled { "on" } else { "off" }
+            self.set_status(f"Syntax highlighting: {st}", false)
+        } else if sub == "reload" {
+            self.reload_syntax()
+        } else if sub == "dump" || sub == "export" || sub == "show" {
+            self.open_syntax_dump(rest.as_str())
+        } else if sub == "bold-keywords" || sub == "boldkeywords" {
+            if .Some(v) := parse_bool_toggle(rest.as_str(), self.syntax_cfg.bold_keywords) {
+                self.syntax_cfg.bold_keywords = v
+                self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+                st := if v { "on" } else { "off" }
+                self.set_status(f"Syntax bold_keywords: {st}", false)
+            }
+        } else if sub == "italic-comments" || sub == "italiccomments" {
+            if .Some(v) := parse_bool_toggle(rest.as_str(), self.syntax_cfg.italic_comments) {
+                self.syntax_cfg.italic_comments = v
+                self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+                st := if v { "on" } else { "off" }
+                self.set_status(f"Syntax italic_comments: {st}", false)
+            }
+        } else if sub == "italic-keywords" || sub == "italickeywords" {
+            if .Some(v) := parse_bool_toggle(rest.as_str(), self.syntax_cfg.italic_keywords) {
+                self.syntax_cfg.italic_keywords = v
+                self.syntax = hl.SyntaxRegistry::from_config(&self.syntax_cfg, self.cwd.as_str())
+                st := if v { "on" } else { "off" }
+                self.set_status(f"Syntax italic_keywords: {st}", false)
+            }
+        } else if sub == "info" {
+            cur := self.buffers[self.active_buf].lang.clone()
+            nm := self.syntax.lang_name(cur.as_str())
+            en := if self.syntax_cfg.enabled { "on" } else { "off" }
+            tot := self.syntax.lang_count()
+            cust := self.syntax.custom_count()
+            sdir := hl.syntax_dir_for(&self.syntax_cfg).unwrap_or("~/.config/ded/syntaxes")
+            self.set_status(f"Syntax {en} | {nm} ({cur}) | {tot} langs ({cust} custom) | dir: {sdir}", false)
+        } else {
+            // Treat `:syntax <lang>` as switching buffer language
+            self.set_buffer_lang(arg.as_str())
+        }
     }
 
     pub fn open_file_picker(&mut self) {
@@ -2565,6 +3817,16 @@ impl Editor {
                         lname := layout.layout_name(self.keyboard_layout)
                         self.set_status(f"Keyboard layout: {lname} (active: {eff})", false)
                     }
+                } else if kind == .Languages {
+                    if e.path.len > 0 {
+                        self.set_buffer_lang(e.path.as_str())
+                    }
+                } else if kind == .Agents {
+                    if e.path.len > 0 {
+                        self.agent_cfg.provider = e.path.clone()
+                        lbl := agent.active_agent_label(&self.agent_cfg)
+                        self.set_status(f"CLI Agent: {e.path} (active: {lbl})", false)
+                    }
                 } else if kind == .Buffers && e.buf_idx >= 0 {
                     self.switch_buffer(e.buf_idx)
                 } else if kind == .Files {
@@ -2711,6 +3973,14 @@ impl Editor {
                     .None => { self.set_status(f"Unknown theme: {arg}", true) },
                 }
             }
+        } else if cmd == "lang" || cmd == "language" || cmd == "ft" || cmd == "filetype" {
+            if arg.len == 0 {
+                self.open_lang_picker()
+            } else {
+                self.set_buffer_lang(arg.as_str())
+            }
+        } else if cmd == "syntax" || cmd == "syn" {
+            self.execute_syntax_cmd(arg.as_str())
         } else if cmd == "fmt" || cmd == "format" {
             self.request_formatting()
         } else if cmd == "diag" || cmd == "diagnostics" {
@@ -2753,21 +4023,59 @@ impl Editor {
             self.set_status(f"{self.locale_info.os_name} | LANG={self.locale_info.lang} | Input={self.locale_info.input_source} | Detected={det} | Active={eff}", false)
         } else if cmd == "help" || cmd == "h" {
             self.open_help_buffer()
+        } else if cmd == "inlayhints" || cmd == "ih" || cmd == "inlay-hints" {
+            self.execute_inlay_hints_cmd(arg.as_str())
+        } else if cmd == "ai" {
+            if arg.len == 0 {
+                self.start_agent_prompt()
+            } else {
+                self.run_agent_with_instruction(arg.as_str())
+            }
+        } else if cmd == "agent" {
+            self.execute_agent_cmd(arg.as_str())
+        } else if cmd == "update" || cmd == "self-update" {
+            self.execute_update_cmd(arg.as_str())
         } else if cmd == "lsp" {
             if arg == "stop" {
                 self.lsp_client.stop()
+                self.clear_inlay_hints()
                 self.set_status("LSP stopped", false)
             } else if arg == "restart" {
                 self.lsp_client.stop()
+                self.clear_inlay_hints()
                 self.lsp_enabled = true
                 self.ensure_lsp_for_active()
+            } else if arg == "servers" || arg == "list" {
+                self.open_lsp_servers_buffer()
+            } else if text.starts_with(arg.as_str(), "set ") {
+                rest := trim_str(&arg[4..arg.len])
+                mut sp2 := 0
+                while sp2 < rest.len && rest[sp2] != b' ' && rest[sp2] != b'\t' { sp2 += 1 }
+                l_tok := (&rest[0..sp2]).str()
+                c_tok := if sp2 < rest.len { trim_str(&rest[sp2..rest.len]) } else { "" }
+                if l_tok.len > 0 && c_tok.len > 0 {
+                    resolved := self.syntax.resolve_lang(l_tok.as_str()).unwrap_or(ascii_lower_str(l_tok.as_str()))
+                    self.lsp_cfg.set_server(resolved.clone(), c_tok.clone())
+                    self.set_status(f"LSP for {resolved}: {c_tok} (use ':config save' to persist)", false)
+                    if self.buffers[self.active_buf].lang == resolved {
+                        self.lsp_client.stop()
+                        self.clear_inlay_hints()
+                        self.ensure_lsp_for_active()
+                    }
+                } else {
+                    self.set_status("Usage: :lsp set <lang> <command|off>", true)
+                }
             } else {
+                cur_l := self.buffers[self.active_buf].lang.clone()
+                custom_lsp := self.syntax.lsp_server(cur_l.as_str())
                 if self.lsp_client.is_running() {
                     srv := self.lsp_client.server_name.clone()
                     state := if self.lsp_client.initialized { "ready" } else { "starting" }
-                    self.set_status(f"LSP {srv} ({state})", false)
+                    ih_s := if self.lsp_client.supports_inlay_hints { "yes" } else { "no" }
+                    self.set_status(f"LSP {srv} ({cur_l}, {state}, inlayHints:{ih_s})", false)
                 } else {
-                    self.set_status("LSP inactive", false)
+                    desc := lsp.describe_lang_lsp(cur_l.as_str(), &self.lsp_cfg, custom_lsp.as_str())
+                    self.set_status(f"LSP inactive for {cur_l} — {desc}", false)
                 }
             }
         } else if cmd == "set" {
@@ -2829,6 +4137,114 @@ impl Editor {
                 self.auto_pairs = true
             } else if arg == "noautopairs" {
                 self.auto_pairs = false
+            } else if arg == "syntax" {
+                self.execute_syntax_cmd("on")
+            } else if arg == "nosyntax" {
+                self.execute_syntax_cmd("off")
+            } else if text.starts_with(arg.as_str(), "syntax=") {
+                val := &arg[7..arg.len]
+                self.execute_syntax_cmd(val)
+            } else if text.starts_with(arg.as_str(), "ft=") {
+                val := &arg[3..arg.len]
+                self.set_buffer_lang(val)
+            } else if text.starts_with(arg.as_str(), "filetype=") {
+                val := &arg[9..arg.len]
+                self.set_buffer_lang(val)
+            } else if arg == "inlayhints" || arg == "ih" {
+                self.set_inlay_hints_enabled(true)
+            } else if arg == "noinlayhints" || arg == "noih" {
+                self.set_inlay_hints_enabled(false)
+            } else if text.starts_with(arg.as_str(), "inlayhints=") {
+                val := &arg[11..arg.len]
+                if val == "on" || val == "true" {
+                    self.set_inlay_hints_enabled(true)
+                } else if val == "off" || val == "false" || val == "none" {
+                    self.set_inlay_hints_enabled(false)
+                } else if val == "toggle" {
+                    self.toggle_inlay_hints()
+                } else if .Some(st) := cfg.parse_inlay_hint_style(val) {
+                    self.inlay_hints.style = st
+                    self.set_inlay_hints_enabled(true)
+                } else {
+                    self.set_status("Use on, off, toggle, pill, ghost, or plain", true)
+                }
+            } else if text.starts_with(arg.as_str(), "inlayhintstyle=") {
+                val := &arg[15..arg.len]
+                match cfg.parse_inlay_hint_style(val) {
+                    .Some(st) => {
+                        self.inlay_hints.style = st
+                        self.set_status(f"Inlay hint style: {cfg.inlay_hint_style_name(st)}", false)
+                    },
+                    .None => { self.set_status("Use pill, ghost, or plain", true) },
+                }
+            } else if text.starts_with(arg.as_str(), "inlayhintmaxlen=") {
+                val := &arg[16..arg.len]
+                n := parse.integer(val.str())
+                if n.ok && n.value >= 0 && n.value <= 200 {
+                    self.inlay_hints.max_length = i32(n.value)
+                    self.ensure_cursor_visible()
+                    ml := if self.inlay_hints.max_length == 0 { "unlimited" } else { self.inlay_hints.max_length.str() }
+                    self.set_status(f"Inlay hint max length: {ml}", false)
+                } else {
+                    self.set_status("Use inlayhintmaxlen=0..200 (0 = unlimited)", true)
+                }
+            } else if arg == "inlayhinttypes" {
+                self.execute_inlay_hints_cmd("types on")
+            } else if arg == "noinlayhinttypes" {
+                self.execute_inlay_hints_cmd("types off")
+            } else if arg == "inlayhintparams" {
+                self.execute_inlay_hints_cmd("params on")
+            } else if arg == "noinlayhintparams" {
+                self.execute_inlay_hints_cmd("params off")
+            } else if arg == "inlayhintother" {
+                self.execute_inlay_hints_cmd("other on")
+            } else if arg == "noinlayhintother" {
+                self.execute_inlay_hints_cmd("other off")
+            } else if arg == "inlayhintsinsert" {
+                self.execute_inlay_hints_cmd("insert on")
+            } else if arg == "noinlayhintsinsert" {
+                self.execute_inlay_hints_cmd("insert off")
+            } else if arg == "inlayhintpadding" {
+                self.execute_inlay_hints_cmd("padding on")
+            } else if arg == "noinlayhintpadding" {
+                self.execute_inlay_hints_cmd("padding off")
+            } else if text.starts_with(arg.as_str(), "agent=") {
+                val := &arg[6..arg.len]
+                if val.len > 0 {
+                    self.agent_cfg.provider = val.str()
+                    lbl := agent.active_agent_label(&self.agent_cfg)
+                    self.set_status(f"CLI Agent: {val} (active: {lbl})", false)
+                }
+            } else if text.starts_with(arg.as_str(), "agentcmd=") {
+                val := &arg[9..arg.len]
+                self.execute_agent_cmd(f"cmd {val}".as_str())
+            } else if text.starts_with(arg.as_str(), "agentmodel=") {
+                val := &arg[11..arg.len]
+                self.execute_agent_cmd(f"model {val}".as_str())
+            } else if text.starts_with(arg.as_str(), "agenttimeout=") {
+                val := &arg[13..arg.len]
+                n := parse.integer(val.str())
+                if n.ok && n.value >= 0 && n.value <= 600 {
+                    self.agent_cfg.timeout_secs = i32(n.value)
+                    self.set_status(f"Agent timeout: {self.agent_cfg.timeout_secs}s", false)
+                } else {
+                    self.set_status("Use agenttimeout=0..600", true)
+                }
+            } else if text.starts_with(arg.as_str(), "agentcontext=") {
+                val := &arg[13..arg.len]
+                n := parse.integer(val.str())
+                if n.ok && n.value >= 0 && n.value <= 500 {
+                    self.agent_cfg.context_lines = i32(n.value)
+                    self.set_status(f"Agent context lines: {self.agent_cfg.context_lines}", false)
+                } else {
+                    self.set_status("Use agentcontext=0..500", true)
+                }
+            } else if arg == "agentstripfences" {
+                self.agent_cfg.strip_fences = true
+                self.set_status("Agent strip markdown fences: on", false)
+            } else if arg == "noagentstripfences" {
+                self.agent_cfg.strip_fences = false
+                self.set_status("Agent strip markdown fences: off", false)
             } else {
                 self.set_status(f"Unknown option: {arg}", true)
             }
@@ -3304,10 +4720,10 @@ impl Editor {
             self.set_status("Buffer is read-only", true)
             return
         }
-        prefix := match b.lang {
-            .Python | .Toml | .Shell => "#",
-            _ => "//",
-        }
+        raw_prefix := self.syntax.comment_prefix(b.lang.as_str())
+        (blk_start, blk_end) := self.syntax.block_comment(b.lang.as_str())
+        use_block := raw_prefix.len == 0 && blk_start.len > 0 && blk_end.len > 0
+        prefix := if raw_prefix.len > 0 { raw_prefix } else if use_block { blk_start.clone() } else { "//" }
 
         // Collect unique sorted lines covered by selections
         b.dedup_sort_selections()
@@ -3349,9 +4765,19 @@ impl Editor {
                 mut ws := 0
                 while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
                 if ws == ls.len { continue }
-                if text.starts_with(&ls[ws..ls.len], prefix) {
+                if use_block {
+                    mut tr := ls.len
+                    while tr > ws && (ls[tr - 1] == b' ' || ls[tr - 1] == b'\t') { tr -= 1 }
+                    if tr >= ws + blk_end.len && text.ends_with(&ls[ws..tr], blk_end.as_str()) {
+                        mut end_del := tr - blk_end.len
+                        if end_del > ws && ls[end_del - 1] == b' ' { end_del -= 1 }
+                        _ := b.delete_range(buf.Pos { line: r, col: end_del }, buf.Pos { line: r, col: tr })
+                    }
+                }
+                ls2 := b.line_at(r)
+                if ws < ls2.len && text.starts_with(&ls2[ws..ls2.len], prefix) {
                     mut del_end := ws + prefix.len
-                    if del_end < ls.len && ls[del_end] == b' ' {
+                    if del_end < ls2.len && ls2[del_end] == b' ' {
                         del_end += 1
                     }
                     _ := b.delete_range(buf.Pos { line: r, col: ws }, buf.Pos { line: r, col: del_end })
@@ -3359,12 +4785,19 @@ impl Editor {
             }
         } else {
             ins := f"{prefix} "
+            suf := f" {blk_end}"
             for r in &rows {
-                ls := b.line_at(r)
+                ls_len := b.line_at(r).len
                 mut ws := 0
-                while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
-                if ws == ls.len { continue }
-                col := if min_indent <= ls.len { min_indent } else { ws }
+                {
+                    ls := b.line_at(r)
+                    while ws < ls.len && (ls[ws] == b' ' || ls[ws] == b'\t') { ws += 1 }
+                }
+                if ws == ls_len { continue }
+                col := if min_indent <= ls_len { min_indent } else { ws }
+                if use_block {
+                    _ := b.insert_text_at(buf.Pos { line: r, col: ls_len }, suf.as_str())
+                }
                 _ := b.insert_text_at(buf.Pos { line: r, col: col }, ins.as_str())
             }
         }
@@ -3385,14 +4818,26 @@ impl Editor {
         }
         if txt.len == 0 { return }
         self.yank_text = txt.clone()
-        prog := if target_is("macos") { "pbcopy" } else { "xclip" }
-        mut args: []string = if target_is("macos") { [] } else { ["-selection", "clipboard"] }
-        mut cmd := proc.Command::new(prog, move args)
-        cmd.set_stdin_text(txt)
-        cmd.set_stdio(.Pipe, .Null, .Null)
-        cmd.set_timeout(500)
-        out := cmd.exec()
-        if out.succeeded() {
+        is_mac := target_is("darwin") || target_is("macos")
+        mut copied := false
+        if !proc.env("DUNDERDOS").is_some() {
+            prog := if is_mac { "pbcopy" } else { "xclip" }
+            mut args: []string = if is_mac { [] } else { ["-selection", "clipboard"] }
+            mut cmd := proc.Command::new(prog, move args)
+            cmd.set_stdin_text(txt.clone())
+            cmd.set_stdio(.Pipe, .Null, .Null)
+            cmd.set_timeout(500)
+            out := cmd.exec()
+            copied = out.succeeded()
+        }
+        if !copied && !is_mac {
+            if fs.exists("/run") {
+                _ := sys.write("/run/clipboard", txt.clone())
+            }
+            b64 := img.base64_encode(&txt.as_bytes())
+            _ := term.write_stdout_str(f"\x1b]52;c;{b64}\x07".as_str())
+            self.set_status("Copied to clipboard (OSC 52)", false)
+        } else if copied {
             self.set_status("Copied to system clipboard", false)
         } else {
             self.set_status("Clipboard tool unavailable (yanked internally)", true)
@@ -3400,17 +4845,37 @@ impl Editor {
     }
 
     pub fn paste_from_clipboard(&mut self) {
-        prog := if target_is("macos") { "pbpaste" } else { "xclip" }
-        mut args: []string = if target_is("macos") { [] } else { ["-selection", "clipboard", "-o"] }
-        mut cmd := proc.Command::new(prog, move args)
-        cmd.set_stdio(.Null, .Pipe, .Null)
-        cmd.set_timeout(500)
-        out := cmd.exec()
-        if !out.succeeded() {
+        is_mac := target_is("darwin") || target_is("macos")
+        mut txt := ""
+        mut ok := false
+        if !proc.env("DUNDERDOS").is_some() {
+            prog := if is_mac { "pbpaste" } else { "xclip" }
+            mut args: []string = if is_mac { [] } else { ["-selection", "clipboard", "-o"] }
+            mut cmd := proc.Command::new(prog, move args)
+            cmd.set_stdio(.Null, .Pipe, .Null)
+            cmd.set_timeout(500)
+            out := cmd.exec()
+            if out.succeeded() {
+                txt = out.stdout_text()
+                ok = true
+            }
+        }
+        if !ok && !is_mac {
+            if fs.exists("/run/clipboard") {
+                if .Ok(c) := sys.read("/run/clipboard") {
+                    txt = c
+                    ok = true
+                }
+            }
+            if !ok && self.yank_text.len > 0 {
+                txt = self.yank_text.clone()
+                ok = true
+            }
+        }
+        if !ok {
             self.set_status("Clipboard read failed", true)
             return
         }
-        txt := out.stdout_text()
         if txt.len == 0 { return }
         b := &mut self.buffers[self.active_buf]
         if b.read_only { self.set_status("Buffer is read-only", true); return }
@@ -3674,15 +5139,23 @@ impl Editor {
         }
     }
 
-    fn push_prompt_history(&mut self, is_cmd: bool, entry: string) {
+    fn push_prompt_history(&mut self, mode: EditorMode, entry: string) {
         if entry.len == 0 { return }
-        if is_cmd {
+        if mode == .Command {
             if self.cmd_history.len > 0 && self.cmd_history[self.cmd_history.len - 1] == entry {
                 return
             }
             self.cmd_history.push(entry.clone())
             if self.cmd_history.len > 100 {
                 _ := self.cmd_history.remove(0)
+            }
+        } else if mode == .AgentPrompt {
+            if self.agent_history.len > 0 && self.agent_history[self.agent_history.len - 1] == entry {
+                return
+            }
+            self.agent_history.push(entry.clone())
+            if self.agent_history.len > 100 {
+                _ := self.agent_history.remove(0)
             }
         } else {
             if self.search_history.len > 0 && self.search_history[self.search_history.len - 1] == entry {
@@ -3698,8 +5171,15 @@ impl Editor {
     fn navigate_prompt_history(&mut self, dir: i32) {
         is_cmd := self.mode == .Command
         is_search := self.mode == .SearchForward || self.mode == .SearchBackward
-        if !is_cmd && !is_search { return }
-        hist_len := if is_cmd { self.cmd_history.len } else { self.search_history.len }
+        is_agent := self.mode == .AgentPrompt
+        if !is_cmd && !is_search && !is_agent { return }
+        hist_len := if is_cmd {
+            self.cmd_history.len
+        } else if is_agent {
+            self.agent_history.len
+        } else {
+            self.search_history.len
+        }
         if hist_len == 0 { return }
 
         if self.history_idx < 0 {
@@ -3722,6 +5202,8 @@ impl Editor {
         }
         item := if is_cmd {
             self.cmd_history[self.history_idx].clone()
+        } else if is_agent {
+            self.agent_history[self.history_idx].clone()
         } else {
             self.search_history[self.history_idx].clone()
         }
@@ -3763,9 +5245,9 @@ impl Editor {
                 "w", "wa", "wq", "wqa", "q", "q!", "qa", "qa!", "x",
                 "e", "new", "b", "bn", "bp", "b#",
                 "bd", "bd!", "bc", "bc!", "bco", "bco!", "bca", "bca!",
-                "noh", "keymap", "theme", "layout", "locale", "fmt",
+                "noh", "keymap", "theme", "lang", "ft", "filetype", "syntax", "layout", "locale", "fmt",
                 "diag", "sym", "tree", "grep", "palette", "comment",
-                "clip", "config", "lsp", "set", "help",
+                "clip", "config", "lsp", "inlayhints", "ih", "ai", "agent", "update", "set", "help",
             ]
             for c in &all_cmds {
                 if text.starts_with(c.as_str(), arg_pref.as_str()) {
@@ -3781,7 +5263,26 @@ impl Editor {
             if cmd_tok == "config" {
                 if text.starts_with("save", arg_pref.as_str()) { candidates.push("save") }
             } else if cmd_tok == "lsp" {
-                opts: []string = ["restart", "stop", "info"]
+                opts: []string = ["restart", "stop", "info", "servers", "set "]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+            } else if cmd_tok == "update" || cmd_tok == "self-update" {
+                opts: []string = ["check", "force", "install"]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+            } else if cmd_tok == "inlayhints" || cmd_tok == "ih" || cmd_tok == "inlay-hints" {
+                opts: []string = [
+                    "on", "off", "toggle", "refresh", "info",
+                    "style pill", "style ghost", "style plain",
+                    "types on", "types off", "types toggle",
+                    "params on", "params off", "params toggle",
+                    "other on", "other off", "other toggle",
+                    "insert on", "insert off", "insert toggle",
+                    "padding on", "padding off", "padding toggle",
+                    "maxlen ",
+                ]
                 for o in &opts {
                     if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
                 }
@@ -3799,12 +5300,43 @@ impl Editor {
                         candidates.push(move low_name)
                     }
                 }
+            } else if cmd_tok == "lang" || cmd_tok == "language" || cmd_tok == "ft" || cmd_tok == "filetype" {
+                langs := self.syntax.all_languages()
+                low_pref := ascii_lower_str(arg_pref.as_str())
+                for l in &langs {
+                    if text.starts_with(l.id.as_str(), low_pref.as_str()) {
+                        candidates.push(l.id.clone())
+                    }
+                }
+            } else if cmd_tok == "syntax" || cmd_tok == "syn" {
+                opts: []string = [
+                    "on", "off", "toggle", "reload", "info", "list", "dump",
+                    "bold-keywords", "italic-comments", "italic-keywords",
+                ]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
+                }
+                langs := self.syntax.all_languages()
+                low_pref := ascii_lower_str(arg_pref.as_str())
+                for l in &langs {
+                    if text.starts_with(l.id.as_str(), low_pref.as_str()) {
+                        candidates.push(l.id.clone())
+                    }
+                }
             } else if cmd_tok == "layout" {
                 lays := layout.all_layouts()
                 for l in &lays {
                     if text.starts_with(l.name.as_str(), arg_pref.as_str()) {
                         candidates.push(l.name.clone())
                     }
+                }
+            } else if cmd_tok == "agent" {
+                opts: []string = [
+                    "picker", "use auto", "use agy", "use claude", "use codex", "use copilot", "use gemini", "use custom",
+                    "cmd ", "model ", "stop", "info",
+                ]
+                for o in &opts {
+                    if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
                 }
             } else if cmd_tok == "set" {
                 opts: []string = [
@@ -3813,6 +5345,18 @@ impl Editor {
                     "cursor=block", "cursor=auto", "cursor=bar", "cursor=underline",
                     "layout=", "images=auto", "images=kitty", "images=blocks", "images=off",
                     "indentguides", "noindentguides", "autopairs", "noautopairs",
+                    "syntax", "nosyntax", "syntax=on", "syntax=off", "syntax=toggle", "ft=", "filetype=",
+                    "inlayhints", "noinlayhints", "inlayhints=pill", "inlayhints=ghost", "inlayhints=plain", "inlayhints=off",
+                    "inlayhintstyle=pill", "inlayhintstyle=ghost", "inlayhintstyle=plain",
+                    "inlayhintmaxlen=",
+                    "inlayhinttypes", "noinlayhinttypes",
+                    "inlayhintparams", "noinlayhintparams",
+                    "inlayhintother", "noinlayhintother",
+                    "inlayhintsinsert", "noinlayhintsinsert",
+                    "inlayhintpadding", "noinlayhintpadding",
+                    "agent=auto", "agent=agy", "agent=claude", "agent=codex", "agent=copilot", "agent=gemini", "agent=custom",
+                    "agentcmd=", "agentmodel=", "agenttimeout=", "agentcontext=",
+                    "agentstripfences", "noagentstripfences",
                 ]
                 for o in &opts {
                     if text.starts_with(o.as_str(), arg_pref.as_str()) { candidates.push(o.clone()) }
@@ -3827,7 +5371,7 @@ impl Editor {
                 dir_part := if last_sl >= 0 { (&arg_pref[0..(last_sl + 1)]).str() } else { "" }
                 file_pref := if last_sl >= 0 { (&arg_pref[(last_sl + 1)..arg_pref.len]).str() } else { arg_pref.clone() }
                 scan_dir := if dir_part.len > 0 { dir_part.clone() } else { self.cwd.clone() }
-                if .Ok(entries) := fs.list_dir(scan_dir.str()) {
+                if .Ok(entries) := os_compat.list_dir_names(scan_dir.str()) {
                     for ent in &entries {
                         if ent == ".git" || ent == ".DS_Store" { continue }
                         if text.starts_with(ent.as_str(), file_pref.as_str()) {
@@ -3871,6 +5415,9 @@ impl Editor {
                 self.search_query = self.saved_search_query.clone()
                 self.search_hl_active = self.saved_search_hl
             }
+            if self.mode == .AgentPrompt {
+                self.agent_target.active = false
+            }
             self.cmd_input = ""
             self.cmd_cursor = 0
             self.history_idx = -1
@@ -3888,16 +5435,20 @@ impl Editor {
             self.mode = .Normal
             match cur_mode {
                 .Command => {
-                    self.push_prompt_history(true, input.clone())
+                    self.push_prompt_history(.Command, input.clone())
                     self.execute_command(input.as_str())
                 },
                 .SearchForward => {
-                    self.push_prompt_history(false, input.clone())
+                    self.push_prompt_history(.SearchForward, input.clone())
                     self.run_search(input.as_str(), true, true)
                 },
                 .SearchBackward => {
-                    self.push_prompt_history(false, input.clone())
+                    self.push_prompt_history(.SearchBackward, input.clone())
                     self.run_search(input.as_str(), false, true)
+                },
+                .AgentPrompt => {
+                    self.push_prompt_history(.AgentPrompt, input.clone())
+                    self.run_agent_with_instruction(input.as_str())
                 },
                 .SelectMatches => { self.select_matches_in_selections(input.as_str()) },
                 .SplitSelection => { self.split_selections_by(input.as_str()) },
@@ -3964,6 +5515,9 @@ impl Editor {
                     self.search_query = self.saved_search_query.clone()
                     self.search_hl_active = self.saved_search_hl
                 }
+                if self.mode == .AgentPrompt {
+                    self.agent_target.active = false
+                }
                 self.mode = .Normal
             }
             return
@@ -4004,8 +5558,12 @@ impl Editor {
     pub fn handle_picker_key(&mut self, ev: term.KeyEvent) {
         if ev.key == .Escape || (ev.ctrl && ev.key == .Char(`c`)) {
             mut is_themes := false
+            mut is_langs := false
             match &self.picker {
-                .Some(p) => { is_themes = p.kind == .Themes },
+                .Some(p) => {
+                    is_themes = p.kind == .Themes
+                    is_langs = p.kind == .Languages
+                },
                 .None => {},
             }
             self.picker = .None
@@ -4013,6 +5571,9 @@ impl Editor {
             self.preview.lines.clear()
             if is_themes {
                 self.theme_id = self.prev_theme_id
+            }
+            if is_langs && self.active_buf >= 0 && self.active_buf < self.buffers.len {
+                self.buffers[self.active_buf].set_lang(self.prev_lang.clone())
             }
             return
         }
@@ -4177,7 +5738,7 @@ impl Editor {
         tw := self.tab_width
         b := &self.buffers[self.active_buf]
         cur := b.cursor()
-        cur_vis := buf.visual_col(b.line_at(cur.line), cur.col, tw)
+        cur_vis := self.screen_visual_col(cur.line, cur.col)
         end_row := if b.scroll_y + vh < b.line_count() { b.scroll_y + vh } else { b.line_count() }
 
         mut cands: []JumpTarget = []
@@ -4188,9 +5749,15 @@ impl Editor {
         if r < 0 { r = 0 }
         while r < end_row {
             ls := b.line_at(r)
+            row_hints := self.line_inlay_hints(r)
+            mut hi := 0
             mut vis := 0
             mut bi := 0
             while bi < ls.len {
+                while hi < row_hints.len && row_hints[hi].byte_col <= bi {
+                    vis += row_hints[hi].width
+                    hi += 1
+                }
                 nxt := buf.next_char_col(ls, bi)
                 cw := buf.char_display_width(ls, bi, nxt, vis, tw)
                 if is_jump_word_byte(ls[bi]) && (bi == 0 || !is_jump_word_byte(ls[bi - 1])) {
@@ -4353,6 +5920,113 @@ impl Editor {
         }
     }
 
+    fn sanitize_single_line_paste(raw: &str) -> string {
+        mut out: []u8 = []
+        out.reserve(raw.len)
+        mut i := 0
+        while i < raw.len {
+            b := raw[i]
+            if b == b'\r' || b == b'\n' || b == b'\t' {
+                if out.len == 0 || out[out.len - 1] != b' ' {
+                    out.push(b' ')
+                }
+            } else {
+                out.push(b)
+            }
+            i += 1
+        }
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn handle_paste(&mut self, raw: &str) {
+        if raw.len == 0 { return }
+        self.dismiss_popups()
+        if self.mode == .JumpWord {
+            self.cancel_jump_word()
+        }
+        if self.mode == .Picker {
+            clean := Editor::sanitize_single_line_paste(raw)
+            if clean.len == 0 { return }
+            match &mut self.picker {
+                .Some(p) => { p.query += clean },
+                .None => {},
+            }
+            self.update_picker_filter()
+            return
+        }
+        if self.mode == .Command || self.mode == .SearchForward || self.mode == .SearchBackward || self.mode == .SelectMatches || self.mode == .SplitSelection || self.mode == .AgentPrompt {
+            clean := Editor::sanitize_single_line_paste(raw)
+            if clean.len == 0 { return }
+            s := self.cmd_input.as_str()
+            self.cmd_input = f"{&s[0..self.cmd_cursor]}{clean}{&s[self.cmd_cursor..s.len]}"
+            self.cmd_cursor += clean.len
+            self.sync_live_search()
+            return
+        }
+        if self.mode == .Tree {
+            return
+        }
+        if self.buffers[self.active_buf].read_only {
+            self.set_status("Buffer is read-only", true)
+            return
+        }
+
+        cur_mode := self.mode
+        b := &mut self.buffers[self.active_buf]
+        if cur_mode == .VisualLine {
+            for i in 0..b.selections.len {
+                (s, e) := b.selections[i].ordered()
+                end_len := b.line_at(e.line).len
+                b.selections[i] = buf.Selection {
+                    anchor: buf.Pos { line: s.line, col: 0 },
+                    head: buf.Pos { line: e.line, col: end_len },
+                }
+            }
+        } else if cur_mode == .Visual {
+            for i in 0..b.selections.len {
+                (s, e) := b.selections[i].ordered()
+                ls := b.line_at(e.line)
+                end_c := if e.col < ls.len { buf.next_char_col(ls, e.col) } else { e.col }
+                b.selections[i] = buf.Selection {
+                    anchor: s,
+                    head: buf.Pos { line: e.line, col: end_c },
+                }
+            }
+        }
+
+        b.insert_grouping = false
+        b.insert_str_all(raw)
+        b.insert_grouping = false
+        if cur_mode == .Visual || cur_mode == .VisualLine || cur_mode == .Select {
+            self.mode = .Normal
+        }
+        self.show_welcome = false
+        self.inlay_hint_req_dirty = true
+        self.ensure_cursor_visible()
+    }
+
+    fn mouse_code_pos(&self, col: i32, row: i32, clamp_viewport: bool) -> Option<buf.Pos> {
+        sw := self.sidebar_width()
+        vh := self.viewport_height()
+        gw := self.gutter_width()
+        if !clamp_viewport && (row < 1 || row > vh || col < sw) {
+            return .None
+        }
+        eff_row := if row < 1 { 1 } else if row > vh { vh } else { row }
+        b := &self.buffers[self.active_buf]
+        lc := b.line_count()
+        if lc <= 0 { return .None }
+        raw_line := b.scroll_y + (eff_row - 1)
+        if !clamp_viewport && (raw_line < 0 || raw_line >= lc) {
+            return .None
+        }
+        line_idx := if raw_line < 0 { 0 } else if raw_line >= lc { lc - 1 } else { raw_line }
+        local_col := if col > sw { col - sw } else { 0 }
+        vis_x := b.scroll_x + (if local_col > gw { local_col - gw } else { 0 })
+        col_idx := self.byte_col_from_screen_visual(line_idx, vis_x)
+        .Some(b.clamp_pos(buf.Pos { line: line_idx, col: col_idx }, self.mode == .Insert || self.keymap == .Helix))
+    }
+
     pub fn handle_mouse(&mut self, ev: term.MouseEvent) {
         if self.mode == .JumpWord {
             self.cancel_jump_word()
@@ -4409,6 +6083,7 @@ impl Editor {
                 if b.scroll_y > max_sy { b.scroll_y = max_sy }
             },
             .LeftDown | .MiddleDown => {
+                self.mouse_dragging = false
                 if ev.row == 0 {
                     tl := self.compute_tab_layout()
                     if ev.kind == .LeftDown {
@@ -4449,23 +6124,82 @@ impl Editor {
                         }
                         return
                     }
-                    gw := self.gutter_width()
+                    if self.is_active_image() { return }
                     tw := self.tab_width
-                    b := &mut self.buffers[self.active_buf]
-                    line_idx := b.scroll_y + (ev.row - 1)
-                    if line_idx >= 0 && line_idx < b.line_count() {
-                        local_col := ev.col - sw
-                        vis_x := b.scroll_x + (if local_col > gw { local_col - gw } else { 0 })
-                        col_idx := buf.byte_col_from_visual(b.line_at(line_idx), vis_x, tw)
-                        pos := b.clamp_pos(buf.Pos { line: line_idx, col: col_idx }, self.mode == .Insert || self.keymap == .Helix)
-                        b.set_primary_cursor(pos)
-                        b.preferred_vis_col = vis_x
-                        self.mode = .Normal
-                        self.dismiss_popups()
+                    if .Some(pos) := self.mouse_code_pos(ev.col, ev.row, false) {
+                        now := time.monotonic_ms()
+                        is_dbl := (now - self.last_click_ms <= 400) && self.last_click_pos == pos
+                        self.last_click_ms = now
+                        self.last_click_pos = pos
+
+                        b := &mut self.buffers[self.active_buf]
+                        line_owned := b.line_at(pos.line).str()
+                        line_s := line_owned.as_str()
+                        if is_dbl && pos.col < line_s.len {
+                            mut ws := pos.col
+                            mut we := buf.next_char_col(line_s, pos.col)
+                            if is_jump_word_byte(line_s[pos.col]) {
+                                while ws > 0 {
+                                    prev_c := buf.prev_char_col(line_s, ws)
+                                    if is_jump_word_byte(line_s[prev_c]) {
+                                        ws = prev_c
+                                    } else {
+                                        break
+                                    }
+                                }
+                                while we < line_s.len && is_jump_word_byte(line_s[we]) {
+                                    we = buf.next_char_col(line_s, we)
+                                }
+                            }
+                            if self.keymap == .Helix {
+                                b.selections = [buf.Selection {
+                                    anchor: buf.Pos { line: pos.line, col: ws },
+                                    head: buf.Pos { line: pos.line, col: we },
+                                }]
+                                b.primary = 0
+                                b.preferred_vis_col = buf.visual_col(line_s, we, tw)
+                                self.mode = .Select
+                            } else {
+                                end_c := if we > ws { buf.prev_char_col(line_s, we) } else { ws }
+                                b.selections = [buf.Selection {
+                                    anchor: buf.Pos { line: pos.line, col: ws },
+                                    head: buf.Pos { line: pos.line, col: end_c },
+                                }]
+                                b.primary = 0
+                                b.preferred_vis_col = buf.visual_col(line_s, end_c, tw)
+                                self.mode = .Visual
+                            }
+                            self.dismiss_popups()
+                            self.mouse_dragging = false
+                        } else {
+                            b.set_primary_cursor(pos)
+                            b.preferred_vis_col = buf.visual_col(line_s, pos.col, tw)
+                            self.mode = .Normal
+                            self.dismiss_popups()
+                            self.mouse_dragging = true
+                        }
                     }
                 }
             },
-            _ => {},
+            .LeftDrag => {
+                if !self.mouse_dragging || self.is_active_image() { return }
+                tw := self.tab_width
+                if .Some(pos) := self.mouse_code_pos(ev.col, ev.row, true) {
+                    b := &mut self.buffers[self.active_buf]
+                    anchor := b.primary_sel().anchor
+                    b.selections = [buf.Selection { anchor: anchor, head: pos }]
+                    b.primary = 0
+                    b.preferred_vis_col = buf.visual_col(b.line_at(pos.line), pos.col, tw)
+                    if anchor != pos {
+                        self.mode = if self.keymap == .Helix { .Select } else { .Visual }
+                    } else {
+                        self.mode = .Normal
+                    }
+                }
+            },
+            .LeftUp => {
+                self.mouse_dragging = false
+            },
         }
     }
 }

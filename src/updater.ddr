@@ -1,0 +1,487 @@
+capability filesystem, process
+
+import .lsp as lsp
+import .os_compat as os_compat
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.parse as parse
+import std.path as path
+import std.process as proc
+import std.text as text
+import sys
+
+pub const VERSION: string = "0.2.0"
+pub const DEFAULT_REPO: string = "Mik-pe/ded"
+
+@derive(Eq)
+pub struct ReleaseInfo {
+    tag: string,
+    version: string,
+    name: string,
+    html_url: string,
+    published_at: string,
+    notes: string,
+    asset_name: string,
+    asset_url: string,
+    asset_size: i64,
+    checksums_url: string,
+}
+
+@derive(Eq)
+pub struct UpdateCheck {
+    current_version: string,
+    latest_version: string,
+    update_available: bool,
+    target: string,
+    release: ReleaseInfo,
+}
+
+@derive(Eq)
+pub struct UpdateOutcome {
+    updated: bool,
+    old_version: string,
+    new_version: string,
+    install_path: string,
+    asset_name: string,
+    sha256_verified: bool,
+    html_url: string,
+}
+
+fn trim_ws(s: &str) -> string {
+    mut a := 0
+    while a < s.len && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\n' || s[a] == b'\r') { a += 1 }
+    mut b := s.len
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\n' || s[b - 1] == b'\r') { b -= 1 }
+    (&s[a..b]).str()
+}
+
+fn lower_ascii(s: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len)
+    for b in s.bytes() {
+        if b >= b'A' && b <= b'Z' { out.push(b + 32) }
+        else { out.push(b) }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+pub fn default_repo() -> string {
+    if .Some(env_r) := proc.env("DED_UPDATE_REPO") {
+        t := trim_ws(env_r.as_str())
+        if t.len > 0 { return t }
+    }
+    DEFAULT_REPO.clone()
+}
+
+fn run_capture(prog: &str, move args: []string) -> Result<string, string> {
+    mut cmd := proc.Command::new(prog.str(), move args)
+    cmd.set_stdio(.Null, .Pipe, .Pipe)
+    cmd.set_timeout(120000)
+    out := cmd.exec()
+    if !out.succeeded() {
+        err_s := trim_ws(out.stderr_text().as_str())
+        if err_s.len > 0 {
+            return .Err(f"{prog} failed: {err_s}")
+        }
+        return .Err(f"{prog} failed (exit {out.code})")
+    }
+    .Ok(out.stdout_text())
+}
+
+pub fn current_target() -> string {
+    if .Some(ov) := proc.env("DED_UPDATE_TARGET_ARCH") {
+        t := trim_ws(ov.as_str())
+        if t.len > 0 { return t }
+    }
+    os_name := match run_capture("uname", ["-s"]) {
+        .Ok(s) => lower_ascii(trim_ws(s.as_str()).as_str()),
+        .Err(_) => if target_is("linux") { "linux" } else { "darwin" },
+    }
+    arch_name := match run_capture("uname", ["-m"]) {
+        .Ok(s) => lower_ascii(trim_ws(s.as_str()).as_str()),
+        .Err(_) => "arm64",
+    }
+    os_part := if os_name == "darwin" { "macos" } else if os_name == "linux" { "linux" } else { os_name }
+    arch_part := if arch_name == "aarch64" || arch_name == "arm64" { "arm64" }
+    else if arch_name == "x86_64" || arch_name == "amd64" { "x86_64" }
+    else { arch_name }
+    f"{arch_part}-{os_part}"
+}
+
+pub fn normalize_version(raw: &str) -> string {
+    t := trim_ws(raw)
+    if t.len > 0 && (t[0] == b'v' || t[0] == b'V') {
+        return (&t[1..t.len]).str()
+    }
+    t
+}
+
+fn parse_semver_parts(raw: &str) -> (i32, i32, i32, string) {
+    v := normalize_version(raw)
+    mut dash := v.len
+    for i in 0..v.len {
+        if v[i] == b'-' || v[i] == b'+' {
+            dash = i
+            break
+        }
+    }
+    core := &v[0..dash]
+    pre := if dash < v.len && v[dash] == b'-' { (&v[(dash + 1)..v.len]).str() } else { "" }
+    mut nums: [i32; 3] = [0, 0, 0]
+    mut idx := 0
+    mut start := 0
+    mut i := 0
+    while i <= core.len && idx < 3 {
+        if i == core.len || core[i] == b'.' {
+            if i > start {
+                p := parse.integer((&core[start..i]).str())
+                if p.ok { nums[idx] = i32(p.value) }
+            }
+            idx += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    (nums[0], nums[1], nums[2], pre)
+}
+
+pub fn compare_semver(a: &str, b: &str) -> i32 {
+    (a0, a1, a2, apre) := parse_semver_parts(a)
+    (b0, b1, b2, bpre) := parse_semver_parts(b)
+    if a0 != b0 { return if a0 < b0 { -1 } else { 1 } }
+    if a1 != b1 { return if a1 < b1 { -1 } else { 1 } }
+    if a2 != b2 { return if a2 < b2 { -1 } else { 1 } }
+    if apre.len == 0 && bpre.len > 0 { return 1 }
+    if apre.len > 0 && bpre.len == 0 { return -1 }
+    if apre == bpre { return 0 }
+    if apre < bpre { -1 } else { 1 }
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    compare_semver(latest, current) > 0
+}
+
+pub fn parse_release_json(body: &str, target: &str) -> Result<ReleaseInfo, string> {
+    doc := match json.Doc::parse(body) {
+        .Ok(d) => d,
+        .Err(_) => { return .Err("Invalid JSON response from GitHub Releases API") },
+    }
+    root := doc.root
+    if doc.kind(root) != .Object {
+        return .Err("Unexpected GitHub API response format")
+    }
+    if .Some(api_msg) := doc.get_str(root, "message") {
+        if doc.get_str(root, "tag_name").is_none() {
+            return .Err(f"GitHub API error: {api_msg}")
+        }
+    }
+    tag := match doc.get_str(root, "tag_name") {
+        .Some(t) => t,
+        .None => { return .Err("GitHub release missing tag_name") },
+    }
+    name := doc.get_str(root, "name").unwrap_or(tag.clone())
+    html_url := doc.get_str(root, "html_url").unwrap_or("")
+    published_at := doc.get_str(root, "published_at").unwrap_or("")
+    notes := doc.get_str(root, "body").unwrap_or("")
+
+    want_bin := f"ded-{target}"
+    mut found_name := ""
+    mut found_url := ""
+    mut found_size: i64 = 0
+    mut checksums_url := ""
+
+    assets_n := doc.field(root, "assets")
+    if assets_n >= 0 && doc.kind(assets_n) == .Array {
+        cnt := doc.count(assets_n)
+        for i in 0..cnt {
+            an := doc.at(assets_n, i)
+            if doc.kind(an) != .Object { continue }
+            aname := doc.get_str(an, "name").unwrap_or("")
+            aurl := doc.get_str(an, "browser_download_url").unwrap_or("")
+            sz_n := doc.field(an, "size")
+            asz := if sz_n >= 0 { doc.as_i64(sz_n).unwrap_or(0) } else { 0 }
+            if aname == want_bin {
+                found_name = aname
+                found_url = aurl
+                found_size = asz
+            } else if aname == "SHA256SUMS.txt" || aname == "SHA256SUMS" || aname == "checksums.txt" {
+                checksums_url = aurl
+            }
+        }
+    }
+
+    .Ok(ReleaseInfo {
+        tag: tag.clone(),
+        version: normalize_version(tag.as_str()),
+        name: name,
+        html_url: html_url,
+        published_at: published_at,
+        notes: notes,
+        asset_name: found_name,
+        asset_url: found_url,
+        asset_size: found_size,
+        checksums_url: checksums_url,
+    })
+}
+
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<string> {
+    mut start := 0
+    mut i := 0
+    while i <= sums_text.len {
+        if i == sums_text.len || sums_text[i] == b'\n' {
+            line := trim_ws(&sums_text[start..i])
+            if line.len >= 66 {
+                mut sp := 0
+                while sp < line.len && line[sp] != b' ' && line[sp] != b'\t' { sp += 1 }
+                if sp == 64 {
+                    hash_part := lower_ascii(&line[0..64])
+                    mut fname_s := sp
+                    while fname_s < line.len && (line[fname_s] == b' ' || line[fname_s] == b'\t' || line[fname_s] == b'*') {
+                        fname_s += 1
+                    }
+                    fname := path.basename((&line[fname_s..line.len]).str())
+                    if fname == asset_name {
+                        return .Some(hash_part)
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn compute_file_sha256(file_path: &str) -> Result<string, string> {
+    out := if lsp.find_binary_in_path("shasum") {
+        run_capture("shasum", ["-a", "256", file_path.str()])?
+    } else if lsp.find_binary_in_path("sha256sum") {
+        run_capture("sha256sum", [file_path.str()])?
+    } else {
+        return .Err("Neither shasum nor sha256sum found in PATH")
+    }
+    trimmed := trim_ws(out.as_str())
+    if trimmed.len < 64 {
+        return .Err("Unexpected SHA-256 output")
+    }
+    .Ok(lower_ascii(&trimmed[0..64]))
+}
+
+fn github_auth_token() -> string {
+    if .Some(t) := proc.env("GITHUB_TOKEN") {
+        if t.len > 0 { return t }
+    }
+    if .Some(t) := proc.env("GH_TOKEN") {
+        if t.len > 0 { return t }
+    }
+    ""
+}
+
+fn http_get_text(url: &str, accept_json: bool) -> Result<string, string> {
+    tok := github_auth_token()
+    if lsp.find_binary_in_path("curl") {
+        mut args: []string = [
+            "-fsSL",
+            "--connect-timeout", "10",
+            "--max-time", "30",
+            "-H", f"User-Agent: ded/{VERSION}",
+        ]
+        if accept_json {
+            args.push("-H")
+            args.push("Accept: application/vnd.github+json")
+        }
+        if tok.len > 0 {
+            args.push("-H")
+            args.push(f"Authorization: Bearer {tok}")
+        }
+        args.push(url.str())
+        return run_capture("curl", move args)
+    }
+    if lsp.find_binary_in_path("wget") {
+        mut args: []string = ["-qO-", f"--header=User-Agent: ded/{VERSION}"]
+        if accept_json {
+            args.push("--header=Accept: application/vnd.github+json")
+        }
+        if tok.len > 0 {
+            args.push(f"--header=Authorization: Bearer {tok}")
+        }
+        args.push(url.str())
+        return run_capture("wget", move args)
+    }
+    .Err("Neither curl nor wget found in PATH")
+}
+
+fn http_download_file(url: &str, dest_path: &str) -> Result<(), string> {
+    tok := github_auth_token()
+    if lsp.find_binary_in_path("curl") {
+        mut args: []string = [
+            "-fsSL",
+            "--connect-timeout", "15",
+            "--max-time", "180",
+            "-H", f"User-Agent: ded/{VERSION}",
+            "-o", dest_path.str(),
+        ]
+        if tok.len > 0 {
+            args.push("-H")
+            args.push(f"Authorization: Bearer {tok}")
+        }
+        args.push(url.str())
+        _ := run_capture("curl", move args)?
+        return .Ok
+    }
+    if lsp.find_binary_in_path("wget") {
+        mut args: []string = ["-qO", dest_path.str(), f"--header=User-Agent: ded/{VERSION}"]
+        if tok.len > 0 {
+            args.push(f"--header=Authorization: Bearer {tok}")
+        }
+        args.push(url.str())
+        _ := run_capture("wget", move args)?
+        return .Ok
+    }
+    .Err("Neither curl nor wget found in PATH")
+}
+
+pub fn resolve_current_exe() -> Result<string, string> {
+    if .Some(ov) := proc.env("DED_UPDATE_TARGET") {
+        t := trim_ws(ov.as_str())
+        if t.len > 0 { return .Ok(t) }
+    }
+    if sys.arg_count() <= 0 {
+        return .Err("Could not determine current executable path")
+    }
+    argv0 := sys.arg(0)
+    if argv0.len == 0 {
+        return .Err("Empty argv[0]")
+    }
+    if text.contains(argv0.as_str(), "/") {
+        resolved := os_compat.canonical_path(argv0.as_str())
+        return .Ok(resolved)
+    }
+    path_env := proc.env("PATH").unwrap_or("")
+    mut start := 0
+    mut i := 0
+    while i <= path_env.len {
+        if i == path_env.len || path_env[i] == b':' {
+            if i > start {
+                dir := (&path_env[start..i]).str()
+                cand := path.join(dir, argv0.clone())
+                if fs.exists(cand.as_str()) && !fs.is_dir(cand.as_str()) {
+                    resolved := os_compat.canonical_path(cand.as_str())
+                    return .Ok(resolved)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Err(f"Could not locate '{argv0}' in PATH")
+}
+
+pub fn fetch_latest_release(repo: &str, target: &str) -> Result<ReleaseInfo, string> {
+    api_url := match proc.env("DED_UPDATE_API_URL") {
+        .Some(ov) => if ov.len > 0 { ov } else { f"https://api.github.com/repos/{repo}/releases/latest" },
+        .None => f"https://api.github.com/repos/{repo}/releases/latest",
+    }
+    body := http_get_text(api_url.as_str(), true)?
+    parse_release_json(body.as_str(), target)
+}
+
+pub fn check_for_update(repo: &str) -> Result<UpdateCheck, string> {
+    eff_repo := if repo.len > 0 { repo.str() } else { default_repo() }
+    target := current_target()
+    rel := fetch_latest_release(eff_repo.as_str(), target.as_str())?
+    newer := is_newer_version(rel.version.as_str(), VERSION.as_str())
+    .Ok(UpdateCheck {
+        current_version: VERSION.clone(),
+        latest_version: rel.version.clone(),
+        update_available: newer,
+        target: target,
+        release: move rel,
+    })
+}
+
+pub fn perform_self_update(repo: &str, force: bool, target_override: &str) -> Result<UpdateOutcome, string> {
+    chk := check_for_update(repo)?
+    if !force && !chk.update_available {
+        return .Ok(UpdateOutcome {
+            updated: false,
+            old_version: chk.current_version,
+            new_version: chk.latest_version,
+            install_path: "",
+            asset_name: chk.release.asset_name,
+            sha256_verified: false,
+            html_url: chk.release.html_url,
+        })
+    }
+    if chk.release.asset_url.len == 0 {
+        return .Err(f"Release {chk.release.tag} has no prebuilt binary for target '{chk.target}' (expected 'ded-{chk.target}')")
+    }
+
+    dest_path := if target_override.len > 0 {
+        target_override.str()
+    } else {
+        resolve_current_exe()?
+    }
+    dest_dir := path.dirname(dest_path.clone())
+    if dest_dir.len > 0 && !fs.exists(dest_dir.as_str()) {
+        st := fs.mkdir_all(dest_dir.clone())
+        if !st.ok {
+            return .Err(f"Cannot create install directory '{dest_dir}': {st.error}")
+        }
+    }
+
+    tmp_path := f"{dest_path}.ded-update.tmp"
+    if fs.exists(tmp_path.as_str()) {
+        _ := fs.remove_all(tmp_path.clone())
+    }
+
+    if .Err(e) := http_download_file(chk.release.asset_url.as_str(), tmp_path.as_str()) {
+        _ := fs.remove_all(tmp_path.clone())
+        return .Err(f"Download failed: {e}")
+    }
+
+    mut verified := false
+    if chk.release.checksums_url.len > 0 {
+        match http_get_text(chk.release.checksums_url.as_str(), false) {
+            .Ok(sums_txt) => {
+                if .Some(expected) := parse_sha256_for_asset(sums_txt.as_str(), chk.release.asset_name.as_str()) {
+                    actual := match compute_file_sha256(tmp_path.as_str()) {
+                        .Ok(h) => h,
+                        .Err(e) => {
+                            _ := fs.remove_all(tmp_path.clone())
+                            return .Err(f"Checksum verification failed: {e}")
+                        },
+                    }
+                    if actual != expected {
+                        _ := fs.remove_all(tmp_path.clone())
+                        return .Err(f"SHA-256 mismatch for {chk.release.asset_name}: expected {expected}, got {actual}")
+                    }
+                    verified = true
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    if .Err(e) := run_capture("chmod", ["0755", tmp_path.clone()]) {
+        _ := fs.remove_all(tmp_path.clone())
+        return .Err(f"chmod failed: {e}")
+    }
+
+    // Atomic replacement (mv on same filesystem unlinks old inode cleanly even while running)
+    if .Err(e) := run_capture("mv", ["-f", tmp_path.clone(), dest_path.clone()]) {
+        _ := fs.remove_all(tmp_path.clone())
+        return .Err(f"Failed to replace '{dest_path}' (try with write permissions / sudo): {e}")
+    }
+
+    .Ok(UpdateOutcome {
+        updated: true,
+        old_version: chk.current_version,
+        new_version: chk.latest_version,
+        install_path: dest_path,
+        asset_name: chk.release.asset_name,
+        sha256_verified: verified,
+        html_url: chk.release.html_url,
+    })
+}

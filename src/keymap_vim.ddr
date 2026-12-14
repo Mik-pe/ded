@@ -406,6 +406,9 @@ fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
         `T` => { ed.open_theme_picker() },
         `L` => { ed.open_layout_picker() },
         `k` => { ed.request_hover() },
+        `i` => { ed.toggle_inlay_hints() },
+        `a` => { ed.start_agent_prompt() },
+        `A` => { ed.open_agent_picker() },
         `=` => { ed.request_formatting() },
         `/` => { ed.start_prompt(.SearchForward) },
         `w` => { _ := ed.save_active("") },
@@ -499,6 +502,8 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
             b.set_primary_cursor(p)
         } else if ed.buffers[ed.active_buf].selections.len > 1 {
             ed.buffers[ed.active_buf].collapse_to_primary()
+        } else if was_idle && ed.agent_runner.is_running() {
+            ed.cancel_agent()
         } else if was_idle && ed.search_hl_active {
             ed.search_hl_active = false
         }
@@ -847,6 +852,7 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
             return
         }
         if ch == `g` { ed.pending = .Goto; return }
+        if ch == ` ` { ed.pending = .Leader; return }
         if ch == `d` || ch == `x` || ch == `c` || ch == `y` || ch == `>` || ch == `<` {
             if ed.buffers[ed.active_buf].selections.len > 1 && (ch == `d` || ch == `x` || ch == `c`) {
                 delete_multi_visual(ed, ch == `c`)

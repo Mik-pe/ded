@@ -1,0 +1,161 @@
+capability filesystem, unsafe
+
+import std.fs as fs
+import std.path as path
+import sys
+
+const IOCTL_DUNDER_GETDENTS64: i64 = 0x54F0
+const IOCTL_DUNDER_GETCWD: i64 = 0x54F1
+
+// Pure-Dunder prefix consume so Linux static binaries avoid libc memmove().
+pub fn consume_prefix_bytes(buf: &mut []u8, count: i32) {
+    if count <= 0 {
+        return
+    }
+    if count >= buf.len {
+        buf.clear()
+        return
+    }
+    rem := buf.len - count
+    mut out: []u8 = []
+    out.reserve(rem)
+    mut i := 0
+    while i < rem {
+        out.push(buf[i + count])
+        i += 1
+    }
+    * buf = move out
+}
+
+// Returns the current working directory without pulling libc getcwd() on Linux.
+pub fn current_dir() -> Result<string, string> {
+    if !target_is("linux") {
+        r := fs.cwd()
+        return if r.ok { .Ok(r.value) } else { .Err("cwd failed") }
+    }
+    mut raw: [u8; 4096] = [0; 4096]
+    mut rc: i64 = 0
+    unsafe {
+        ptr_va := u64(usize(addr(&mut raw[0])))
+        rc = sys.linux_syscall(17, i64(ptr_va), 4096, 0, 0, 0, 0)
+        if rc < 0 {
+            mut req: [u64; 2] = [ptr_va, 4096]
+            rc = sys.linux_syscall(29, 0, IOCTL_DUNDER_GETCWD, i64(usize(addr(&req[0]))), 0, 0, 0)
+        }
+    }
+    if rc > 0 {
+        mut n := 0
+        while n < 4096 && raw[n] != 0 {
+            n += 1
+        }
+        if n > 0 {
+            mut vec: []u8 = []
+            vec.reserve(n)
+            for i in 0..n {
+                vec.push(raw[i])
+            }
+            dec := sys.decode_u8_range(&vec, 0, i64(n))
+            if dec.ok && dec.value.len > 0 {
+                return .Ok(dec.value)
+            }
+        }
+    }
+    .Ok("/")
+}
+
+// Canonicalizes a path without libc realpath()/readlink() on Linux.
+pub fn canonical_path(p: &str) -> string {
+    if p.len == 0 {
+        return ""
+    }
+    if !target_is("linux") {
+        if fs.exists(p) {
+            rp := fs.realpath(p.str())
+            if rp.ok {
+                return rp.value
+            }
+        }
+    }
+    if path.is_absolute(p.str()) {
+        return path.normalize(p.str())
+    }
+    cwd := match current_dir() {
+        .Ok(s) => s,
+        .Err(_) => ".",
+    }
+    path.normalize(path.join(cwd, p.str()))
+}
+
+// Lists directory entry names without libc opendir/readdir/closedir on Linux.
+pub fn list_dir_names(dir: &str) -> Result<[]string, string> {
+    if !target_is("linux") {
+        return match fs.list_dir(dir.str()) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("list_dir failed"),
+        }
+    }
+    mut pbuf: []u8 = []
+    for b in dir.bytes() {
+        pbuf.push(u8(b))
+    }
+    if pbuf.len == 0 {
+        pbuf.push(b'.')
+    }
+    pbuf.push(0)
+
+    mut fd: i64 = -1
+    unsafe {
+        // SYS_openat = 56 (translated to 257 on x86_64 by dunder), AT_FDCWD = -100, O_RDONLY = 0
+        fd = sys.linux_syscall(56, -100, i64(usize(addr(&pbuf[0]))), 0, 0, 0, 0)
+    }
+    if fd < 0 {
+        return .Err("openat failed")
+    }
+
+    mut out: []string = []
+    mut dbuf: [u8; 4096] = [0; 4096]
+    while true {
+        mut n: i64 = 0
+        unsafe {
+            buf_va := u64(usize(addr(&mut dbuf[0])))
+            n = sys.linux_syscall(61, fd, i64(buf_va), 4096, 0, 0, 0)
+            if n == -38 {
+                mut req: [u64; 2] = [buf_va, 4096]
+                n = sys.linux_syscall(29, fd, IOCTL_DUNDER_GETDENTS64, i64(usize(addr(&req[0]))), 0, 0, 0)
+            }
+        }
+        if n <= 0 {
+            break
+        }
+        limit := i32(n)
+        mut off := 0
+        while off + 19 <= limit {
+            reclen := i32(u16(dbuf[off + 16]).bit_or(u16(dbuf[off + 17]).shl(8)))
+            if reclen < 20 || off + reclen > limit {
+                break
+            }
+            mut name_end := off + 19
+            max_end := off + reclen
+            while name_end < max_end && dbuf[name_end] != 0 {
+                name_end += 1
+            }
+            name_len := name_end - (off + 19)
+            if name_len > 0 {
+                mut nb: []u8 = []
+                nb.reserve(name_len)
+                for k in 0..name_len {
+                    nb.push(dbuf[off + 19 + k])
+                }
+                dec := sys.decode_u8_range(&nb, 0, i64(name_len))
+                if dec.ok && dec.value != "." && dec.value != ".." {
+                    out.push(dec.value)
+                }
+            }
+            off += reclen
+        }
+    }
+    unsafe {
+        _ := sys.linux_syscall(57, fd, 0, 0, 0, 0, 0)
+    }
+    .Ok(out)
+}

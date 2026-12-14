@@ -1,6 +1,7 @@
 capability filesystem
 
 import .highlight as hl
+import .os_compat as os_compat
 import std.bytes as bytes
 import std.fs as fs
 import std.path as path
@@ -48,7 +49,7 @@ pub struct Buffer {
     path: string,
     abs_path: string,
     uri: string,
-    lang: hl.Lang,
+    lang: string,
     read_only: bool,
     lines: []string,
     selections: []Selection,
@@ -236,17 +237,7 @@ pub fn byte_col_from_utf16(line: &str, utf16_col: i32) -> i32 {
 }
 
 pub fn resolve_abs_path(p: &str) -> string {
-    if p.len == 0 { return "" }
-    if fs.exists(p) {
-        rp := fs.realpath(p.str())
-        if rp.ok { return rp.value }
-    }
-    if path.is_absolute(p.str()) {
-        return path.normalize(p.str())
-    }
-    cwd_res := fs.cwd()
-    cwd := if cwd_res.ok { cwd_res.value } else { "." }
-    path.normalize(path.join(cwd, p.str()))
+    os_compat.canonical_path(p)
 }
 
 pub fn path_to_uri(abs_path: &str) -> string {
@@ -326,7 +317,7 @@ impl Buffer {
             path: "[scratch]",
             abs_path: "",
             uri: "",
-            lang: .Plain,
+            lang: "plain",
             read_only: false,
             lines: move lines,
             selections: move sels,
@@ -353,7 +344,8 @@ impl Buffer {
         for _ in 0..lines.len { hl_states.push(.Normal) }
         abs_p := if file_path.len > 0 && file_path[0] != b'[' { resolve_abs_path(file_path.as_str()) } else { "" }
         uri := path_to_uri(abs_p.as_str())
-        lang := hl.detect_lang(file_path.as_str())
+        first_l := if lines.len > 0 { lines[0].as_str() } else { "" }
+        lang := hl.detect_lang_with_shebang(file_path.as_str(), first_l)
         mut sels: []Selection = [Selection::point(Pos { line: 0, col: 0 })]
         Buffer {
             id: id,
@@ -408,7 +400,8 @@ impl Buffer {
                 self.path = target.clone()
                 self.abs_path = resolve_abs_path(target.as_str())
                 self.uri = path_to_uri(self.abs_path.as_str())
-                self.lang = hl.detect_lang(target.as_str())
+                first_l := if self.lines.len > 0 { self.lines[0].as_str() } else { "" }
+                self.lang = hl.detect_lang_with_shebang(target.as_str(), first_l)
                 self.dirty = false
                 self.read_only = false
                 self.hl_dirty_from = 0
@@ -1361,10 +1354,12 @@ impl Buffer {
         }
     }
 
-    pub fn find_search_matches(&self, query: &str) -> []SearchMatch {
+    pub fn find_search_matches_in_range(&self, query: &str, start_line: i32, end_line_excl: i32) -> []SearchMatch {
         mut out: []SearchMatch = []
-        if query.len == 0 { return out }
-        for r in 0..self.lines.len {
+        s := if start_line < 0 { 0 } else { start_line }
+        e := if end_line_excl > self.lines.len { self.lines.len } else { end_line_excl }
+        if query.len == 0 || s >= e { return out }
+        for r in s..e {
             line := self.lines[r].as_str()
             if line.len < query.len { continue }
             mut i := 0
@@ -1387,7 +1382,19 @@ impl Buffer {
         out
     }
 
-    pub fn ensure_hl_states(&mut self, up_to_line: i32) {
+    pub fn find_search_matches(&self, query: &str) -> []SearchMatch {
+        self.find_search_matches_in_range(query, 0, self.lines.len)
+    }
+
+    pub fn set_lang(&mut self, lang_id: string) {
+        self.lang = lang_id.clone()
+        self.hl_dirty_from = 0
+        for i in 0..self.hl_states.len {
+            self.hl_states[i] = .Normal
+        }
+    }
+
+    pub fn ensure_hl_states_with(&mut self, reg: &hl.SyntaxRegistry, up_to_line: i32) {
         if self.lines.len == 0 { return }
         while self.hl_states.len < self.lines.len {
             self.hl_states.push(.Normal)
@@ -1397,7 +1404,7 @@ impl Buffer {
         if r > target { return }
         while r <= target {
             cur_state := self.hl_states[r]
-            (_, next_state) := hl.tokenize_line(self.lang, self.lines[r].as_str(), cur_state)
+            (_, next_state) := reg.tokenize_line(self.lang.as_str(), self.lines[r].as_str(), cur_state)
             if r + 1 < self.lines.len {
                 old_next := self.hl_states[r + 1]
                 self.hl_states[r + 1] = next_state
@@ -1409,6 +1416,11 @@ impl Buffer {
             r += 1
         }
         self.hl_dirty_from = target + 1
+    }
+
+    pub fn ensure_hl_states(&mut self, up_to_line: i32) {
+        reg := hl.SyntaxRegistry::defaults()
+        self.ensure_hl_states_with(&reg, up_to_line)
     }
 }
 

@@ -1,5 +1,6 @@
-capability process
+capability filesystem, process
 
+import std.fs as fs
 import std.parse as parse
 import std.path as path
 import std.process as proc
@@ -21,8 +22,23 @@ fn trim_end_newlines(s: &str) -> string {
     (&s[0..end]).str()
 }
 
+fn has_git_dir(dir: &str) -> bool {
+    if dir.len == 0 { return false }
+    mut cur := dir.str()
+    mut depth := 0
+    while depth < 24 && cur.len > 0 {
+        git_path := if cur == "/" { "/.git" } else { path.join(cur.clone(), ".git") }
+        if fs.exists(git_path.as_str()) { return true }
+        parent := path.dirname(cur.clone())
+        if parent == cur || parent.len == 0 { break }
+        cur = parent
+        depth += 1
+    }
+    false
+}
+
 pub fn detect_branch(dir: &str) -> string {
-    if dir.len == 0 { return "" }
+    if !has_git_dir(dir) { return "" }
     mut cmd := proc.Command::new("git", ["rev-parse", "--abbrev-ref", "HEAD"])
     cmd.set_cwd(dir.str())
     cmd.set_stdio(.Null, .Pipe, .Null)
@@ -130,6 +146,7 @@ pub fn parse_unified_diff(diff_text: &str, line_count: i32) -> []DiffKind {
 pub fn file_diff_marks(file_abs: &str, line_count: i32) -> []DiffKind {
     if file_abs.len == 0 || line_count <= 0 { return [] }
     dir := path.dirname(file_abs.str())
+    if !has_git_dir(dir.as_str()) { return [] }
     base := path.basename(file_abs.str())
     mut cmd := proc.Command::new("git", ["diff", "--unified=0", "--no-color", "--", base])
     cmd.set_cwd(dir)

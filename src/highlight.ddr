@@ -1,20 +1,16 @@
-import .theme as theme
-import std.path as path
+capability filesystem, process
 
-@derive(Eq)
-pub enum Lang {
-    Plain,
-    Dunder,
-    Rust,
-    C,
-    TypeScript,
-    Python,
-    Go,
-    Json,
-    Toml,
-    Markdown,
-    Shell,
-}
+import .os_compat as os_compat
+import .syntax_defs as defs
+import .theme as theme
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as proc
+import std.text as text
+import std.toml as toml
+import sys
 
 @derive(Eq)
 pub enum TokenKind {
@@ -46,7 +42,27 @@ pub enum LineState {
     Normal,
     BlockComment(i32),
     TripleQuote,
+    TripleSingleQuote,
     RawString(i32),
+    BacktickString,
+    LongString(i32),
+    CodeFence(i32),
+}
+
+@derive(Eq)
+pub enum LexerKind {
+    Plain,
+    Code,
+    Markup,
+    Css,
+    Json,
+    Yaml,
+    Toml,
+    Ini,
+    Markdown,
+    Makefile,
+    Diff,
+    Latex,
 }
 
 pub type Rgb = theme.Rgb
@@ -56,6 +72,421 @@ pub struct Style {
     fg: Rgb,
     bold: bool,
     italic: bool,
+}
+
+@derive(Eq)
+pub struct SyntaxMapping {
+    key: string,
+    lang: string,
+}
+
+@derive(Eq)
+pub struct StyleOverride {
+    token: string,
+    spec: string,
+}
+
+@derive(Eq)
+pub struct CustomLangDef {
+    id: string,
+    name: string,
+    extends: string,
+    aliases: []string,
+    lexer: string,
+    extensions: []string,
+    filenames: []string,
+    shebangs: []string,
+    lsp_id: string,
+    lsp_server: string,
+    line_comment: string,
+    block_start: string,
+    block_end: string,
+    nested_block: bool,
+    case_insensitive: bool,
+    preprocessor: bool,
+    dash_in_ident: bool,
+    triple_dq: bool,
+    triple_sq: bool,
+    backtick_ml: bool,
+    raw_hash: bool,
+    upper_type: bool,
+    caps_const: bool,
+    string_prefixes: []string,
+    attr_prefixes: []string,
+    var_prefixes: []string,
+    keywords: []string,
+    control: []string,
+    types: []string,
+    constants: []string,
+}
+
+impl CustomLangDef {
+    pub fn empty(id: string) -> CustomLangDef {
+        CustomLangDef {
+            id: id.clone(),
+            name: "",
+            extends: "",
+            aliases: [],
+            lexer: "",
+            extensions: [],
+            filenames: [],
+            shebangs: [],
+            lsp_id: "",
+            lsp_server: "",
+            line_comment: "",
+            block_start: "",
+            block_end: "",
+            nested_block: false,
+            case_insensitive: false,
+            preprocessor: false,
+            dash_in_ident: false,
+            triple_dq: false,
+            triple_sq: false,
+            backtick_ml: false,
+            raw_hash: false,
+            upper_type: true,
+            caps_const: true,
+            string_prefixes: [],
+            attr_prefixes: [],
+            var_prefixes: [],
+            keywords: [],
+            control: [],
+            types: [],
+            constants: [],
+        }
+    }
+
+    pub fn clone_def(&self) -> CustomLangDef {
+        CustomLangDef {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            extends: self.extends.clone(),
+            aliases: clone_str_slice(&self.aliases),
+            lexer: self.lexer.clone(),
+            extensions: clone_str_slice(&self.extensions),
+            filenames: clone_str_slice(&self.filenames),
+            shebangs: clone_str_slice(&self.shebangs),
+            lsp_id: self.lsp_id.clone(),
+            lsp_server: self.lsp_server.clone(),
+            line_comment: self.line_comment.clone(),
+            block_start: self.block_start.clone(),
+            block_end: self.block_end.clone(),
+            nested_block: self.nested_block,
+            case_insensitive: self.case_insensitive,
+            preprocessor: self.preprocessor,
+            dash_in_ident: self.dash_in_ident,
+            triple_dq: self.triple_dq,
+            triple_sq: self.triple_sq,
+            backtick_ml: self.backtick_ml,
+            raw_hash: self.raw_hash,
+            upper_type: self.upper_type,
+            caps_const: self.caps_const,
+            string_prefixes: clone_str_slice(&self.string_prefixes),
+            attr_prefixes: clone_str_slice(&self.attr_prefixes),
+            var_prefixes: clone_str_slice(&self.var_prefixes),
+            keywords: clone_str_slice(&self.keywords),
+            control: clone_str_slice(&self.control),
+            types: clone_str_slice(&self.types),
+            constants: clone_str_slice(&self.constants),
+        }
+    }
+}
+
+@derive(Eq)
+pub struct SyntaxConfig {
+    enabled: bool,
+    bold_keywords: bool,
+    italic_comments: bool,
+    italic_keywords: bool,
+    syntax_dir: string,
+    extensions: []SyntaxMapping,
+    filenames: []SyntaxMapping,
+    styles: []StyleOverride,
+    languages: []CustomLangDef,
+}
+
+fn clone_str_slice(xs: &[]string) -> []string {
+    mut out: []string = []
+    out.reserve(xs.len)
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+impl SyntaxConfig {
+    pub fn defaults() -> SyntaxConfig {
+        SyntaxConfig {
+            enabled: true,
+            bold_keywords: false,
+            italic_comments: true,
+            italic_keywords: false,
+            syntax_dir: "",
+            extensions: [],
+            filenames: [],
+            styles: [],
+            languages: [],
+        }
+    }
+
+    pub fn clone_cfg(&self) -> SyntaxConfig {
+        mut exts: []SyntaxMapping = []
+        exts.reserve(self.extensions.len)
+        for m in &self.extensions {
+            exts.push(SyntaxMapping { key: m.key.clone(), lang: m.lang.clone() })
+        }
+        mut fns: []SyntaxMapping = []
+        fns.reserve(self.filenames.len)
+        for m in &self.filenames {
+            fns.push(SyntaxMapping { key: m.key.clone(), lang: m.lang.clone() })
+        }
+        mut sts: []StyleOverride = []
+        sts.reserve(self.styles.len)
+        for s in &self.styles {
+            sts.push(StyleOverride { token: s.token.clone(), spec: s.spec.clone() })
+        }
+        mut langs: []CustomLangDef = []
+        langs.reserve(self.languages.len)
+        for l in &self.languages {
+            langs.push(l.clone_def())
+        }
+        SyntaxConfig {
+            enabled: self.enabled,
+            bold_keywords: self.bold_keywords,
+            italic_comments: self.italic_comments,
+            italic_keywords: self.italic_keywords,
+            syntax_dir: self.syntax_dir.clone(),
+            extensions: move exts,
+            filenames: move fns,
+            styles: move sts,
+            languages: move langs,
+        }
+    }
+
+    pub fn set_extension(&mut self, ext: string, lang: string) {
+        key := lower_ascii(strip_leading_dot(ext.as_str()))
+        if key.len == 0 || lang.len == 0 { return }
+        for i in 0..self.extensions.len {
+            if self.extensions[i].key == key {
+                self.extensions[i].lang = lang.clone()
+                return
+            }
+        }
+        self.extensions.push(SyntaxMapping { key: key, lang: lang.clone() })
+    }
+
+    pub fn set_filename(&mut self, name: string, lang: string) {
+        if name.len == 0 || lang.len == 0 { return }
+        for i in 0..self.filenames.len {
+            if self.filenames[i].key == name {
+                self.filenames[i].lang = lang.clone()
+                return
+            }
+        }
+        self.filenames.push(SyntaxMapping { key: name.clone(), lang: lang.clone() })
+    }
+
+    pub fn set_style(&mut self, token: string, spec: string) {
+        tk := lower_ascii(token.as_str())
+        if tk.len == 0 || spec.len == 0 { return }
+        for i in 0..self.styles.len {
+            if self.styles[i].token == tk {
+                self.styles[i].spec = spec.clone()
+                return
+            }
+        }
+        self.styles.push(StyleOverride { token: tk, spec: spec.clone() })
+    }
+
+    pub fn set_language(&mut self, move def: CustomLangDef) {
+        if def.id.len == 0 { return }
+        for i in 0..self.languages.len {
+            if self.languages[i].id == def.id {
+                self.languages[i] = move def
+                return
+            }
+        }
+        self.languages.push(move def)
+    }
+}
+
+pub struct LangMeta {
+    id: string,
+    name: string,
+    lexer: string,
+    extensions: string,
+    is_custom: bool,
+}
+
+struct ParsedStyleOverride {
+    has_rgb: bool,
+    rgb: Rgb,
+    palette_idx: i32,
+    bold_mode: i32,
+    italic_mode: i32,
+}
+
+impl ParsedStyleOverride {
+    fn none() -> ParsedStyleOverride {
+        ParsedStyleOverride {
+            has_rgb: false,
+            rgb: Rgb { r: 0, g: 0, b: 0 },
+            palette_idx: -1,
+            bold_mode: -1,
+            italic_mode: -1,
+        }
+    }
+}
+
+pub struct LangSpec {
+    id: string,
+    name: string,
+    aliases: []string,
+    lexer: LexerKind,
+    extensions: []string,
+    filenames: []string,
+    shebangs: []string,
+    lsp_id: string,
+    lsp_server: string,
+    line_comment: string,
+    block_start: string,
+    block_end: string,
+    nested_block: bool,
+    string_prefixes: []string,
+    attr_prefixes: []string,
+    var_prefixes: []string,
+    triple_dq: bool,
+    triple_sq: bool,
+    raw_hash: bool,
+    backtick_char: bool,
+    backtick_ml: bool,
+    dot_variant: bool,
+    upper_type: bool,
+    caps_const: bool,
+    rust_lifetime: bool,
+    macro_bang: bool,
+    preprocessor: bool,
+    zig_multiline_str: bool,
+    hash_comment: bool,
+    slash_comment: bool,
+    ruby_symbol: bool,
+    lua_long_str: bool,
+    nix_indented_str: bool,
+    dash_in_ident: bool,
+    case_insensitive: bool,
+    keywords: Set<string>,
+    control: Set<string>,
+    types: Set<string>,
+    constants: Set<string>,
+    keywords_list: []string,
+    control_list: []string,
+    types_list: []string,
+    constants_list: []string,
+    is_custom: bool,
+}
+
+pub struct SyntaxRegistry {
+    specs: []LangSpec,
+    by_id: Map<string, i32>,
+    by_ext: Map<string, i32>,
+    by_filename: Map<string, i32>,
+    by_shebang: Map<string, i32>,
+    cfg: SyntaxConfig,
+    style_overrides: []ParsedStyleOverride,
+    loaded_files: i32,
+}
+
+pub fn token_kind_index(kind: TokenKind) -> i32 {
+    match kind {
+        .Normal => 0,
+        .Keyword => 1,
+        .Control => 2,
+        .Type => 3,
+        .Function => 4,
+        .Constant => 5,
+        .Variant => 6,
+        .String => 7,
+        .Number => 8,
+        .Comment => 9,
+        .Attribute => 10,
+        .Operator => 11,
+        .Punctuation => 12,
+        .Property => 13,
+    }
+}
+
+pub fn parse_token_kind(s: &str) -> Option<TokenKind> {
+    k := lower_ascii(s)
+    match k.as_str() {
+        "normal" | "text" => .Some(.Normal),
+        "keyword" | "keywords" => .Some(.Keyword),
+        "control" => .Some(.Control),
+        "type" | "types" => .Some(.Type),
+        "function" | "fn" | "func" => .Some(.Function),
+        "constant" | "const" => .Some(.Constant),
+        "variant" | "enum" => .Some(.Variant),
+        "string" | "str" => .Some(.String),
+        "number" | "num" => .Some(.Number),
+        "comment" | "comments" => .Some(.Comment),
+        "attribute" | "attr" | "decorator" | "macro" => .Some(.Attribute),
+        "operator" | "op" => .Some(.Operator),
+        "punctuation" | "punct" => .Some(.Punctuation),
+        "property" | "prop" | "field" => .Some(.Property),
+        _ => .None,
+    }
+}
+
+pub fn token_kind_name(kind: TokenKind) -> string {
+    match kind {
+        .Normal => "normal",
+        .Keyword => "keyword",
+        .Control => "control",
+        .Type => "type",
+        .Function => "function",
+        .Constant => "constant",
+        .Variant => "variant",
+        .String => "string",
+        .Number => "number",
+        .Comment => "comment",
+        .Attribute => "attribute",
+        .Operator => "operator",
+        .Punctuation => "punctuation",
+        .Property => "property",
+    }
+}
+
+pub fn parse_lexer_kind(s: &str) -> LexerKind {
+    k := lower_ascii(s)
+    match k.as_str() {
+        "plain" | "text" | "none" => .Plain,
+        "code" | "c" => .Code,
+        "markup" | "html" | "xml" => .Markup,
+        "css" | "scss" | "less" => .Css,
+        "json" | "jsonc" => .Json,
+        "yaml" | "yml" => .Yaml,
+        "toml" => .Toml,
+        "ini" | "conf" | "env" => .Ini,
+        "markdown" | "md" => .Markdown,
+        "makefile" | "make" => .Makefile,
+        "diff" | "patch" => .Diff,
+        "latex" | "tex" => .Latex,
+        _ => .Code,
+    }
+}
+
+pub fn lexer_kind_name(k: LexerKind) -> string {
+    match k {
+        .Plain => "plain",
+        .Code => "code",
+        .Markup => "markup",
+        .Css => "css",
+        .Json => "json",
+        .Yaml => "yaml",
+        .Toml => "toml",
+        .Ini => "ini",
+        .Markdown => "markdown",
+        .Makefile => "makefile",
+        .Diff => "diff",
+        .Latex => "latex",
+    }
 }
 
 pub fn token_style_for(th: &theme.Theme, kind: TokenKind) -> Style {
@@ -89,68 +520,908 @@ fn lower_ascii(s: &str) -> string {
         if b >= b'A' && b <= b'Z' { out.push(b + 32) }
         else { out.push(b) }
     }
-    mut res := ""
-    for i in 0..out.len {
-        res += rune(i32(out[i])).str()
-    }
-    res
+    bytes.decode(&out).unwrap_or_default()
 }
 
-pub fn detect_lang(file_path: &str) -> Lang {
-    if file_path.len == 0 { return .Plain }
-    base := path.basename(file_path.clone())
-    if base == "Makefile" || base == "makefile" { return .Shell }
-    if base == "Cargo.toml" || base == "dunder.toml" || base == "dunder.lock" { return .Toml }
-    match path.extension(file_path.clone()) {
-        .Some(ext_raw) => {
-            ext := lower_ascii(ext_raw.as_str())
-            if ext == "ddr" { return .Dunder }
-            if ext == "rs" { return .Rust }
-            if ext == "c" || ext == "h" || ext == "cpp" || ext == "hpp" || ext == "cc" || ext == "cxx" || ext == "hh" { return .C }
-            if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return .TypeScript }
-            if ext == "py" || ext == "pyi" { return .Python }
-            if ext == "go" { return .Go }
-            if ext == "json" || ext == "jsonc" { return .Json }
-            if ext == "toml" { return .Toml }
-            if ext == "md" || ext == "markdown" { return .Markdown }
-            if ext == "sh" || ext == "zsh" || ext == "bash" { return .Shell }
-            .Plain
-        },
-        .None => .Plain,
+fn strip_leading_dot(s: &str) -> &str {
+    if s.len > 0 && s[0] == b'.' { &s[1..s.len] } else { s }
+}
+
+fn split_ws_words(s: &str) -> []string {
+    mut out: []string = []
+    mut i := 0
+    while i < s.len {
+        while i < s.len && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') { i += 1 }
+        start := i
+        while i < s.len && s[i] != b' ' && s[i] != b'\t' && s[i] != b'\n' && s[i] != b'\r' { i += 1 }
+        if i > start {
+            out.push((&s[start..i]).str())
+        }
+    }
+    out
+}
+
+fn build_word_set(words: &[]string, case_insensitive: bool) -> Set<string> {
+    mut s := Set<string>::new()
+    for w in words {
+        if w.len == 0 { continue }
+        key := if case_insensitive { lower_ascii(w.as_str()) } else { w.clone() }
+        _ := s.insert(key)
+    }
+    s
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' && b <= b'f' { return 10 + i32(b - b'a') }
+    if b >= b'A' && b <= b'F' { return 10 + i32(b - b'A') }
+    -1
+}
+
+fn parse_hex_rgb(s: &str) -> Option<Rgb> {
+    raw := if s.len > 0 && s[0] == b'#' { &s[1..s.len] } else { s }
+    if raw.len == 6 {
+        r1 := hex_val(raw[0]); r2 := hex_val(raw[1])
+        g1 := hex_val(raw[2]); g2 := hex_val(raw[3])
+        b1 := hex_val(raw[4]); b2 := hex_val(raw[5])
+        if r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0 { return .None }
+        return .Some(Rgb { r: u8(r1 * 16 + r2), g: u8(g1 * 16 + g2), b: u8(b1 * 16 + b2) })
+    }
+    if raw.len == 3 {
+        r := hex_val(raw[0]); g := hex_val(raw[1]); b := hex_val(raw[2])
+        if r < 0 || g < 0 || b < 0 { return .None }
+        return .Some(Rgb { r: u8(r * 17), g: u8(g * 17), b: u8(b * 17) })
+    }
+    .None
+}
+
+fn parse_palette_color(name: &str) -> i32 {
+    match name {
+        "text" => 0,
+        "subtext" => 1,
+        "overlay" => 2,
+        "blue" => 3,
+        "lavender" => 4,
+        "green" => 5,
+        "mauve" | "purple" | "magenta" => 6,
+        "peach" | "orange" => 7,
+        "red" | "pink" => 8,
+        "yellow" | "gold" => 9,
+        "teal" | "cyan" => 10,
+        _ => -1,
     }
 }
 
-pub fn lang_name(lang: Lang) -> string {
-    match lang {
-        .Plain => "Plain",
-        .Dunder => "Dunder",
-        .Rust => "Rust",
-        .C => "C/C++",
-        .TypeScript => "TS/JS",
-        .Python => "Python",
-        .Go => "Go",
-        .Json => "JSON",
-        .Toml => "TOML",
-        .Markdown => "Markdown",
-        .Shell => "Shell",
+fn palette_rgb(th: &theme.Theme, idx: i32) -> Rgb {
+    match idx {
+        0 => th.text,
+        1 => th.subtext,
+        2 => th.overlay,
+        3 => th.blue,
+        4 => th.lavender,
+        5 => th.green,
+        6 => th.mauve,
+        7 => th.peach,
+        8 => th.red,
+        9 => th.yellow,
+        10 => th.teal,
+        _ => th.text,
     }
 }
 
-pub fn lsp_language_id(lang: Lang) -> string {
-    match lang {
-        .Plain => "plaintext",
-        .Dunder => "dunder",
-        .Rust => "rust",
-        .C => "c",
-        .TypeScript => "typescript",
-        .Python => "python",
-        .Go => "go",
-        .Json => "json",
-        .Toml => "toml",
-        .Markdown => "markdown",
-        .Shell => "shellscript",
+fn parse_style_override(spec: &str) -> ParsedStyleOverride {
+    mut ov := ParsedStyleOverride::none()
+    parts := split_ws_words(spec)
+    for p in &parts {
+        low := lower_ascii(p.as_str())
+        if low == "bold" || low == "b" {
+            ov.bold_mode = 1
+        } else if low == "nobold" || low == "normal" {
+            ov.bold_mode = 0
+        } else if low == "italic" || low == "i" {
+            ov.italic_mode = 1
+        } else if low == "noitalic" {
+            ov.italic_mode = 0
+        } else if low.len > 0 && low[0] == b'#' {
+            if .Some(c) := parse_hex_rgb(low.as_str()) {
+                ov.has_rgb = true
+                ov.rgb = c
+                ov.palette_idx = -1
+            }
+        } else {
+            pidx := parse_palette_color(low.as_str())
+            if pidx >= 0 {
+                ov.palette_idx = pidx
+                ov.has_rgb = false
+            } else if .Some(c) := parse_hex_rgb(low.as_str()) {
+                ov.has_rgb = true
+                ov.rgb = c
+                ov.palette_idx = -1
+            }
+        }
+    }
+    ov
+}
+
+fn has_flag(flags: &Set<string>, name: &str) -> bool {
+    flags.contains(name.str())
+}
+
+fn compile_builtin(d: &defs.BuiltinLangDef) -> LangSpec {
+    flag_words := split_ws_words(d.flags.as_str())
+    flags := build_word_set(&flag_words, true)
+    ci := has_flag(&flags, "case_insensitive")
+    kw_list := split_ws_words(d.keywords.as_str())
+    ctrl_list := split_ws_words(d.control.as_str())
+    ty_list := split_ws_words(d.types.as_str())
+    const_list := split_ws_words(d.constants.as_str())
+    LangSpec {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        aliases: split_ws_words(d.aliases.as_str()),
+        lexer: parse_lexer_kind(d.lexer.as_str()),
+        extensions: split_ws_words(d.extensions.as_str()),
+        filenames: split_ws_words(d.filenames.as_str()),
+        shebangs: split_ws_words(d.shebangs.as_str()),
+        lsp_id: d.lsp_id.clone(),
+        lsp_server: "",
+        line_comment: d.line_comment.clone(),
+        block_start: d.block_start.clone(),
+        block_end: d.block_end.clone(),
+        nested_block: d.nested_block,
+        string_prefixes: split_ws_words(d.string_prefixes.as_str()),
+        attr_prefixes: split_ws_words(d.attr_prefixes.as_str()),
+        var_prefixes: split_ws_words(d.var_prefixes.as_str()),
+        triple_dq: has_flag(&flags, "triple_dq"),
+        triple_sq: has_flag(&flags, "triple_sq"),
+        raw_hash: has_flag(&flags, "raw_hash"),
+        backtick_char: has_flag(&flags, "backtick_char"),
+        backtick_ml: has_flag(&flags, "backtick_ml"),
+        dot_variant: has_flag(&flags, "dot_variant"),
+        upper_type: has_flag(&flags, "upper_type"),
+        caps_const: has_flag(&flags, "caps_const"),
+        rust_lifetime: has_flag(&flags, "rust_lifetime"),
+        macro_bang: has_flag(&flags, "macro_bang"),
+        preprocessor: has_flag(&flags, "preprocessor"),
+        zig_multiline_str: has_flag(&flags, "zig_multiline_str"),
+        hash_comment: has_flag(&flags, "hash_comment"),
+        slash_comment: has_flag(&flags, "slash_comment"),
+        ruby_symbol: has_flag(&flags, "ruby_symbol"),
+        lua_long_str: has_flag(&flags, "lua_long_str"),
+        nix_indented_str: has_flag(&flags, "nix_indented_str"),
+        dash_in_ident: has_flag(&flags, "dash_in_ident"),
+        case_insensitive: ci,
+        keywords: build_word_set(&kw_list, ci),
+        control: build_word_set(&ctrl_list, ci),
+        types: build_word_set(&ty_list, ci),
+        constants: build_word_set(&const_list, ci),
+        keywords_list: move kw_list,
+        control_list: move ctrl_list,
+        types_list: move ty_list,
+        constants_list: move const_list,
+        is_custom: false,
     }
 }
+
+fn clone_spec(s: &LangSpec) -> LangSpec {
+    LangSpec {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        aliases: clone_str_slice(&s.aliases),
+        lexer: s.lexer,
+        extensions: clone_str_slice(&s.extensions),
+        filenames: clone_str_slice(&s.filenames),
+        shebangs: clone_str_slice(&s.shebangs),
+        lsp_id: s.lsp_id.clone(),
+        lsp_server: s.lsp_server.clone(),
+        line_comment: s.line_comment.clone(),
+        block_start: s.block_start.clone(),
+        block_end: s.block_end.clone(),
+        nested_block: s.nested_block,
+        string_prefixes: clone_str_slice(&s.string_prefixes),
+        attr_prefixes: clone_str_slice(&s.attr_prefixes),
+        var_prefixes: clone_str_slice(&s.var_prefixes),
+        triple_dq: s.triple_dq,
+        triple_sq: s.triple_sq,
+        raw_hash: s.raw_hash,
+        backtick_char: s.backtick_char,
+        backtick_ml: s.backtick_ml,
+        dot_variant: s.dot_variant,
+        upper_type: s.upper_type,
+        caps_const: s.caps_const,
+        rust_lifetime: s.rust_lifetime,
+        macro_bang: s.macro_bang,
+        preprocessor: s.preprocessor,
+        zig_multiline_str: s.zig_multiline_str,
+        hash_comment: s.hash_comment,
+        slash_comment: s.slash_comment,
+        ruby_symbol: s.ruby_symbol,
+        lua_long_str: s.lua_long_str,
+        nix_indented_str: s.nix_indented_str,
+        dash_in_ident: s.dash_in_ident,
+        case_insensitive: s.case_insensitive,
+        keywords: build_word_set(&s.keywords_list, s.case_insensitive),
+        control: build_word_set(&s.control_list, s.case_insensitive),
+        types: build_word_set(&s.types_list, s.case_insensitive),
+        constants: build_word_set(&s.constants_list, s.case_insensitive),
+        keywords_list: clone_str_slice(&s.keywords_list),
+        control_list: clone_str_slice(&s.control_list),
+        types_list: clone_str_slice(&s.types_list),
+        constants_list: clone_str_slice(&s.constants_list),
+        is_custom: s.is_custom,
+    }
+}
+
+fn append_unique(dst: &mut []string, src: &[]string) {
+    for x in src {
+        mut found := false
+        for e in &* dst {
+            if e == x { found = true; break }
+        }
+        if !found { dst.push(x.clone()) }
+    }
+}
+
+fn json_str_list(doc: &json.Doc, parent: i32, key: &str) -> []string {
+    mut out: []string = []
+    n := doc.field(parent, key)
+    if n < 0 { return out }
+    if doc.kind(n) == .Array {
+        cnt := doc.count(n)
+        out.reserve(cnt)
+        for i in 0..cnt {
+            el := doc.at(n, i)
+            if .Some(s) := doc.as_str(el) {
+                if s.len > 0 { out.push(move s) }
+            }
+        }
+    } else if .Some(s) := doc.as_str(n) {
+        return split_ws_words(s.as_str())
+    }
+    out
+}
+
+pub fn parse_custom_lang_from_json(doc: &json.Doc, node: i32, fallback_id: &str) -> Option<CustomLangDef> {
+    if node < 0 || doc.kind(node) != .Object { return .None }
+    raw_id := doc.get_str(node, "id").unwrap_or(fallback_id.str())
+    id := lower_ascii(raw_id.as_str())
+    if id.len == 0 { return .None }
+
+    mut def := CustomLangDef::empty(id)
+    if .Some(nm) := doc.get_str(node, "name") { def.name = nm }
+    if .Some(ext) := doc.get_str(node, "extends") { def.extends = lower_ascii(ext.as_str()) }
+    if .Some(lx) := doc.get_str(node, "lexer") { def.lexer = lower_ascii(lx.as_str()) }
+    if .Some(lid) := doc.get_str(node, "lsp_id") { def.lsp_id = lid }
+    if .Some(lsrv) := doc.get_str(node, "lsp") { def.lsp_server = lsrv }
+    if .Some(lsrv) := doc.get_str(node, "lsp_server") { def.lsp_server = lsrv }
+    if .Some(lc) := doc.get_str(node, "comment") { def.line_comment = lc }
+    if .Some(lc) := doc.get_str(node, "line_comment") { def.line_comment = lc }
+    if .Some(bs) := doc.get_str(node, "block_start") { def.block_start = bs }
+    if .Some(be) := doc.get_str(node, "block_end") { def.block_end = be }
+    bc_arr := json_str_list(doc, node, "block_comment")
+    if bc_arr.len >= 2 {
+        def.block_start = bc_arr[0].clone()
+        def.block_end = bc_arr[1].clone()
+    }
+    if .Some(v) := doc.get_bool(node, "nested_block") { def.nested_block = v }
+    if .Some(v) := doc.get_bool(node, "nested_comments") { def.nested_block = v }
+    if .Some(v) := doc.get_bool(node, "case_insensitive") { def.case_insensitive = v }
+    if .Some(v) := doc.get_bool(node, "preprocessor") { def.preprocessor = v }
+    if .Some(v) := doc.get_bool(node, "dash_in_ident") { def.dash_in_ident = v }
+    if .Some(v) := doc.get_bool(node, "triple_quotes") { def.triple_dq = v }
+    if .Some(v) := doc.get_bool(node, "triple_dq") { def.triple_dq = v }
+    if .Some(v) := doc.get_bool(node, "triple_sq") { def.triple_sq = v }
+    if .Some(v) := doc.get_bool(node, "backtick_multiline") { def.backtick_ml = v }
+    if .Some(v) := doc.get_bool(node, "backtick_ml") { def.backtick_ml = v }
+    if .Some(v) := doc.get_bool(node, "raw_hash") { def.raw_hash = v }
+    if .Some(v) := doc.get_bool(node, "upper_type") { def.upper_type = v }
+    if .Some(v) := doc.get_bool(node, "caps_const") { def.caps_const = v }
+
+    def.aliases = json_str_list(doc, node, "aliases")
+    def.extensions = json_str_list(doc, node, "extensions")
+    def.filenames = json_str_list(doc, node, "filenames")
+    def.shebangs = json_str_list(doc, node, "shebangs")
+    def.string_prefixes = json_str_list(doc, node, "string_prefixes")
+    def.attr_prefixes = json_str_list(doc, node, "attr_prefixes")
+    if def.attr_prefixes.len == 0 {
+        def.attr_prefixes = json_str_list(doc, node, "attr_prefix")
+    }
+    def.var_prefixes = json_str_list(doc, node, "var_prefixes")
+    if def.var_prefixes.len == 0 {
+        def.var_prefixes = json_str_list(doc, node, "var_prefix")
+    }
+    def.keywords = json_str_list(doc, node, "keywords")
+    def.control = json_str_list(doc, node, "control")
+    def.types = json_str_list(doc, node, "types")
+    def.constants = json_str_list(doc, node, "constants")
+
+    .Some(move def)
+}
+
+pub fn syntax_dir_for(cfg: &SyntaxConfig) -> Option<string> {
+    if cfg.syntax_dir.len > 0 {
+        return .Some(cfg.syntax_dir.clone())
+    }
+    if .Some(env_dir) := proc.env("DED_SYNTAX_DIR") {
+        if env_dir.len > 0 { return .Some(env_dir) }
+    }
+    if .Some(home) := proc.env("HOME") {
+        if home.len > 0 {
+            return .Some(path.join(home, ".config/ded/syntaxes"))
+        }
+    }
+    .None
+}
+
+fn extract_shebang_interp(first_line: &str) -> string {
+    if first_line.len < 3 || first_line[0] != b'#' || first_line[1] != b'!' {
+        return ""
+    }
+    mut i := 2
+    while i < first_line.len && (first_line[i] == b' ' || first_line[i] == b'\t') { i += 1 }
+    mut tok_start := i
+    while i < first_line.len && first_line[i] != b' ' && first_line[i] != b'\t' && first_line[i] != b'\r' {
+        i += 1
+    }
+    if i <= tok_start { return "" }
+    first_tok := path.basename((&first_line[tok_start..i]).str())
+    if first_tok == "env" {
+        while i < first_line.len {
+            while i < first_line.len && (first_line[i] == b' ' || first_line[i] == b'\t') { i += 1 }
+            if i >= first_line.len || first_line[i] == b'\r' { break }
+            s := i
+            while i < first_line.len && first_line[i] != b' ' && first_line[i] != b'\t' && first_line[i] != b'\r' { i += 1 }
+            part := &first_line[s..i]
+            if part.len > 0 && part[0] == b'-' { continue }
+            if text.contains(part, "=") { continue }
+            return path.basename(part.str())
+        }
+        return ""
+    }
+    first_tok
+}
+
+impl SyntaxRegistry {
+    pub fn defaults() -> SyntaxRegistry {
+        mut reg := SyntaxRegistry {
+            specs: [],
+            by_id: Map<string, i32>::new(),
+            by_ext: Map<string, i32>::new(),
+            by_filename: Map<string, i32>::new(),
+            by_shebang: Map<string, i32>::new(),
+            cfg: SyntaxConfig::defaults(),
+            style_overrides: [],
+            loaded_files: 0,
+        }
+        for _ in 0..14 {
+            reg.style_overrides.push(ParsedStyleOverride::none())
+        }
+        builtins := defs.builtin_lang_defs()
+        reg.specs.reserve(builtins.len + 8)
+        for b in &builtins {
+            spec := compile_builtin(b)
+            reg.insert_spec(move spec)
+        }
+        reg
+    }
+
+    pub fn from_config(cfg: &SyntaxConfig, cwd: &str) -> SyntaxRegistry {
+        mut reg := SyntaxRegistry::defaults()
+        reg.cfg = cfg.clone_cfg()
+        reg.rebuild_style_overrides()
+
+        // 1. Load user drop-in syntax files from ~/.config/ded/syntaxes/*.toml (or syntax_dir / DED_SYNTAX_DIR)
+        if .Some(sdir) := syntax_dir_for(cfg) {
+            reg.loaded_files += reg.load_dir(sdir.as_str())
+        }
+        // 2. Load project-local syntax files from <cwd>/.ded/syntaxes/*.toml
+        if cwd.len > 0 {
+            proj_dir := path.join(cwd.str(), ".ded/syntaxes")
+            reg.loaded_files += reg.load_dir(proj_dir.as_str())
+        }
+        // 3. Apply inline [syntax.languages.*] from config.toml
+        for ld in &cfg.languages {
+            reg.register_custom(ld)
+        }
+        // 4. Apply explicit [syntax.extensions] and [syntax.filenames] overrides last (highest priority)
+        for m in &cfg.extensions {
+            if .Some(target_id) := reg.resolve_lang(m.lang.as_str()) {
+                if .Some(idx) := reg.by_id.get_ref(target_id) {
+                    reg.by_ext.put(lower_ascii(strip_leading_dot(m.key.as_str())), * idx)
+                }
+            }
+        }
+        for m in &cfg.filenames {
+            if .Some(target_id) := reg.resolve_lang(m.lang.as_str()) {
+                if .Some(idx) := reg.by_id.get_ref(target_id) {
+                    reg.by_filename.put(m.key.clone(), * idx)
+                }
+            }
+        }
+        reg
+    }
+
+    fn rebuild_style_overrides(&mut self) {
+        self.style_overrides.clear()
+        for _ in 0..14 {
+            self.style_overrides.push(ParsedStyleOverride::none())
+        }
+        for ov in &self.cfg.styles {
+            if .Some(kind) := parse_token_kind(ov.token.as_str()) {
+                idx := token_kind_index(kind)
+                self.style_overrides[idx] = parse_style_override(ov.spec.as_str())
+            }
+        }
+    }
+
+    fn index_spec(&mut self, idx: i32) {
+        s := &self.specs[idx]
+        self.by_id.put(s.id.clone(), idx)
+        for a in &s.aliases {
+            if a.len > 0 { self.by_id.put(lower_ascii(a.as_str()), idx) }
+        }
+        for e in &s.extensions {
+            if e.len > 0 { self.by_ext.put(lower_ascii(strip_leading_dot(e.as_str())), idx) }
+        }
+        for f in &s.filenames {
+            if f.len > 0 { self.by_filename.put(f.clone(), idx) }
+        }
+        for sh in &s.shebangs {
+            if sh.len > 0 { self.by_shebang.put(lower_ascii(sh.as_str()), idx) }
+        }
+    }
+
+    fn insert_spec(&mut self, move spec: LangSpec) {
+        idx := self.specs.len
+        self.specs.push(move spec)
+        self.index_spec(idx)
+    }
+
+    pub fn register_custom(&mut self, def: &CustomLangDef) {
+        id := lower_ascii(def.id.as_str())
+        if id.len == 0 { return }
+
+        existing_idx := match self.by_id.get_ref(id) {
+            .Some(i) => * i,
+            .None => -1,
+        }
+
+        // Base spec: either `extends`, or existing spec with same id, or fresh Code spec
+        mut base := if def.extends.len > 0 {
+            match self.by_id.get_ref(def.extends) {
+                .Some(bi) => clone_spec(&self.specs[* bi]),
+                .None => fresh_code_spec(id.clone()),
+            }
+        } else if existing_idx >= 0 {
+            clone_spec(&self.specs[existing_idx])
+        } else {
+            fresh_code_spec(id.clone())
+        }
+
+        base.id = id.clone()
+        base.is_custom = true
+        if def.name.len > 0 {
+            base.name = def.name.clone()
+        } else if base.name.len == 0 || (def.extends.len > 0 && base.id != def.extends) {
+            base.name = id.clone()
+        }
+        if def.lexer.len > 0 { base.lexer = parse_lexer_kind(def.lexer.as_str()) }
+        if def.lsp_id.len > 0 {
+            base.lsp_id = def.lsp_id.clone()
+        } else if base.lsp_id.len == 0 {
+            base.lsp_id = id.clone()
+        }
+        if def.lsp_server.len > 0 { base.lsp_server = def.lsp_server.clone() }
+        if def.line_comment.len > 0 { base.line_comment = def.line_comment.clone() }
+        if def.block_start.len > 0 { base.block_start = def.block_start.clone() }
+        if def.block_end.len > 0 { base.block_end = def.block_end.clone() }
+        if def.nested_block { base.nested_block = true }
+        if def.case_insensitive { base.case_insensitive = true }
+        if def.preprocessor { base.preprocessor = true }
+        if def.dash_in_ident { base.dash_in_ident = true }
+        if def.triple_dq { base.triple_dq = true }
+        if def.triple_sq { base.triple_sq = true }
+        if def.backtick_ml { base.backtick_ml = true }
+        if def.raw_hash { base.raw_hash = true }
+        if !def.upper_type { base.upper_type = false }
+        if !def.caps_const { base.caps_const = false }
+
+        if def.extends.len > 0 {
+            // Inherit comments/lexer/words from parent, replace identity-specific matchers
+            base.aliases = clone_str_slice(&def.aliases)
+            base.extensions = clone_str_slice(&def.extensions)
+            base.filenames = clone_str_slice(&def.filenames)
+            base.shebangs = clone_str_slice(&def.shebangs)
+            append_unique(&mut base.string_prefixes, &def.string_prefixes)
+            append_unique(&mut base.attr_prefixes, &def.attr_prefixes)
+            append_unique(&mut base.var_prefixes, &def.var_prefixes)
+            append_unique(&mut base.keywords_list, &def.keywords)
+            append_unique(&mut base.control_list, &def.control)
+            append_unique(&mut base.types_list, &def.types)
+            append_unique(&mut base.constants_list, &def.constants)
+        } else {
+            append_unique(&mut base.aliases, &def.aliases)
+            append_unique(&mut base.extensions, &def.extensions)
+            append_unique(&mut base.filenames, &def.filenames)
+            append_unique(&mut base.shebangs, &def.shebangs)
+            if def.string_prefixes.len > 0 { base.string_prefixes = clone_str_slice(&def.string_prefixes) }
+            if def.attr_prefixes.len > 0 { base.attr_prefixes = clone_str_slice(&def.attr_prefixes) }
+            if def.var_prefixes.len > 0 { base.var_prefixes = clone_str_slice(&def.var_prefixes) }
+            if def.keywords.len > 0 { append_unique(&mut base.keywords_list, &def.keywords) }
+            if def.control.len > 0 { append_unique(&mut base.control_list, &def.control) }
+            if def.types.len > 0 { append_unique(&mut base.types_list, &def.types) }
+            if def.constants.len > 0 { append_unique(&mut base.constants_list, &def.constants) }
+        }
+
+        base.keywords = build_word_set(&base.keywords_list, base.case_insensitive)
+        base.control = build_word_set(&base.control_list, base.case_insensitive)
+        base.types = build_word_set(&base.types_list, base.case_insensitive)
+        base.constants = build_word_set(&base.constants_list, base.case_insensitive)
+
+        if existing_idx >= 0 && self.specs[existing_idx].id == id {
+            self.specs[existing_idx] = move base
+            self.index_spec(existing_idx)
+        } else {
+            self.insert_spec(move base)
+        }
+    }
+
+    pub fn load_toml_lang(&mut self, fallback_id: &str, src: &str) -> Result<string, string> {
+        parsed := toml.parse(src.str())
+        if !parsed.ok { return .Err("TOML parse failed") }
+        doc := match json.Doc::parse(parsed.json.as_str()) {
+            .Ok(d) => d,
+            .Err(_) => { return .Err("JSON conversion failed") },
+        }
+        match parse_custom_lang_from_json(&doc, doc.root, fallback_id) {
+            .Some(def) => {
+                lid := def.id.clone()
+                self.register_custom(&def)
+                .Ok(lid)
+            },
+            .None => .Err("missing language id"),
+        }
+    }
+
+    pub fn load_dir(&mut self, dir: &str) -> i32 {
+        if dir.len == 0 || !fs.exists(dir) || !fs.is_dir(dir) {
+            return 0
+        }
+        entries := match os_compat.list_dir_names(dir) {
+            .Ok(v) => v,
+            .Err(_) => { return 0 },
+        }
+        mut count := 0
+        for name in &entries {
+            if !text.ends_with(name.as_str(), ".toml") { continue }
+            full := path.join(dir.str(), name.clone())
+            if fs.is_dir(full.as_str()) { continue }
+            fallback := (&name[0..(name.len - 5)]).str()
+            if .Ok(content) := sys.read(full) {
+                if self.load_toml_lang(fallback.as_str(), content.as_str()).is_ok() {
+                    count += 1
+                }
+            }
+        }
+        count
+    }
+
+    pub fn index_of(&self, lang_id: &str) -> i32 {
+        if lang_id.len == 0 { return 0 }
+        key := lower_ascii(lang_id)
+        match self.by_id.get_ref(key) {
+            .Some(idx) => * idx,
+            .None => 0,
+        }
+    }
+
+    pub fn resolve_lang(&self, query: &str) -> Option<string> {
+        q := lower_ascii(query)
+        if q.len == 0 { return .None }
+        if .Some(idx) := self.by_id.get_ref(q) {
+            return .Some(self.specs[* idx].id.clone())
+        }
+        ext_q := strip_leading_dot(q.as_str()).str()
+        if .Some(idx) := self.by_ext.get_ref(ext_q) {
+            return .Some(self.specs[* idx].id.clone())
+        }
+        for s in &self.specs {
+            if lower_ascii(s.name.as_str()) == q {
+                return .Some(s.id.clone())
+            }
+        }
+        .None
+    }
+
+    pub fn detect_lang(&self, file_path: &str, first_line: &str) -> string {
+        if file_path.len > 0 {
+            base := path.basename(file_path.str())
+            if .Some(idx) := self.by_filename.get_ref(base) {
+                return self.specs[* idx].id.clone()
+            }
+            low_base := lower_ascii(base.as_str())
+            if .Some(idx) := self.by_filename.get_ref(low_base) {
+                return self.specs[* idx].id.clone()
+            }
+            if text.starts_with(low_base.as_str(), "dockerfile.") || text.starts_with(low_base.as_str(), "containerfile.") {
+                if .Some(idx) := self.by_id.get_ref("dockerfile") {
+                    return self.specs[* idx].id.clone()
+                }
+            }
+            if text.starts_with(low_base.as_str(), ".env.") {
+                if .Some(idx) := self.by_id.get_ref("ini") {
+                    return self.specs[* idx].id.clone()
+                }
+            }
+            if .Some(ext_raw) := path.extension(file_path.str()) {
+                ext := lower_ascii(ext_raw.as_str())
+                if .Some(idx) := self.by_ext.get_ref(ext) {
+                    return self.specs[* idx].id.clone()
+                }
+            }
+        }
+        // Fallback: shebang inspection on first line
+        if first_line.len >= 3 && first_line[0] == b'#' && first_line[1] == b'!' {
+            interp := lower_ascii(extract_shebang_interp(first_line).as_str())
+            if interp.len > 0 {
+                if .Some(idx) := self.by_shebang.get_ref(interp) {
+                    return self.specs[* idx].id.clone()
+                }
+                if text.starts_with(interp.as_str(), "python") {
+                    return "python"
+                }
+            }
+        }
+        "plain"
+    }
+
+    pub fn lang_name(&self, lang_id: &str) -> string {
+        idx := self.index_of(lang_id)
+        self.specs[idx].name.clone()
+    }
+
+    pub fn lsp_language_id(&self, lang_id: &str) -> string {
+        idx := self.index_of(lang_id)
+        self.specs[idx].lsp_id.clone()
+    }
+
+    pub fn lsp_server(&self, lang_id: &str) -> string {
+        idx := self.index_of(lang_id)
+        self.specs[idx].lsp_server.clone()
+    }
+
+    pub fn comment_prefix(&self, lang_id: &str) -> string {
+        idx := self.index_of(lang_id)
+        self.specs[idx].line_comment.clone()
+    }
+
+    pub fn block_comment(&self, lang_id: &str) -> (string, string) {
+        idx := self.index_of(lang_id)
+        (self.specs[idx].block_start.clone(), self.specs[idx].block_end.clone())
+    }
+
+    pub fn lang_count(&self) -> i32 {
+        self.specs.len
+    }
+
+    pub fn custom_count(&self) -> i32 {
+        mut c := 0
+        for s in &self.specs {
+            if s.is_custom { c += 1 }
+        }
+        c
+    }
+
+    pub fn all_languages(&self) -> []LangMeta {
+        mut out: []LangMeta = []
+        out.reserve(self.specs.len)
+        for s in &self.specs {
+            mut exts := ""
+            for i in 0..s.extensions.len {
+                if i > 0 { exts += ", " }
+                exts += f".{s.extensions[i]}"
+                if i >= 4 && s.extensions.len > 6 {
+                    exts += ", …"
+                    break
+                }
+            }
+            out.push(LangMeta {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                lexer: lexer_kind_name(s.lexer),
+                extensions: exts,
+                is_custom: s.is_custom,
+            })
+        }
+        out
+    }
+
+    pub fn dump_lang_toml(&self, lang_id: &str) -> string {
+        idx := self.index_of(lang_id)
+        s := &self.specs[idx]
+        mut out := f"# Syntax definition for {s.name} — save to ~/.config/ded/syntaxes/{s.id}.toml\n"
+        out += f"id = \"{s.id}\"\n"
+        out += f"name = \"{s.name}\"\n"
+        out += f"lexer = \"{lexer_kind_name(s.lexer)}\"\n"
+        out += f"lsp_id = \"{s.lsp_id}\"\n"
+        if s.lsp_server.len > 0 { out += f"lsp = \"{esc_toml(s.lsp_server.as_str())}\"\n" }
+        if s.extensions.len > 0 { out += f"extensions = {fmt_toml_str_array(&s.extensions)}\n" }
+        if s.filenames.len > 0 { out += f"filenames = {fmt_toml_str_array(&s.filenames)}\n" }
+        if s.shebangs.len > 0 { out += f"shebangs = {fmt_toml_str_array(&s.shebangs)}\n" }
+        if s.line_comment.len > 0 { out += f"comment = \"{esc_toml(s.line_comment.as_str())}\"\n" }
+        if s.block_start.len > 0 && s.block_end.len > 0 {
+            out += f"block_comment = [\"{esc_toml(s.block_start.as_str())}\", \"{esc_toml(s.block_end.as_str())}\"]\n"
+        }
+        if s.nested_block { out += "nested_block = true\n" }
+        if s.case_insensitive { out += "case_insensitive = true\n" }
+        if s.preprocessor { out += "preprocessor = true\n" }
+        if s.dash_in_ident { out += "dash_in_ident = true\n" }
+        if s.triple_dq { out += "triple_dq = true\n" }
+        if s.triple_sq { out += "triple_sq = true\n" }
+        if s.backtick_ml { out += "backtick_ml = true\n" }
+        if s.raw_hash { out += "raw_hash = true\n" }
+        if s.attr_prefixes.len > 0 { out += f"attr_prefixes = {fmt_toml_str_array(&s.attr_prefixes)}\n" }
+        if s.var_prefixes.len > 0 { out += f"var_prefixes = {fmt_toml_str_array(&s.var_prefixes)}\n" }
+        if s.keywords_list.len > 0 { out += f"keywords = {fmt_toml_str_array(&s.keywords_list)}\n" }
+        if s.control_list.len > 0 { out += f"control = {fmt_toml_str_array(&s.control_list)}\n" }
+        if s.types_list.len > 0 { out += f"types = {fmt_toml_str_array(&s.types_list)}\n" }
+        if s.constants_list.len > 0 { out += f"constants = {fmt_toml_str_array(&s.constants_list)}\n" }
+        out
+    }
+
+    pub fn token_style(&self, th: &theme.Theme, kind: TokenKind) -> Style {
+        mut st := token_style_for(th, kind)
+        if kind == .Keyword || kind == .Control {
+            if self.cfg.bold_keywords { st.bold = true }
+            if self.cfg.italic_keywords { st.italic = true }
+        }
+        if kind == .Comment {
+            st.italic = self.cfg.italic_comments
+        }
+        idx := token_kind_index(kind)
+        if idx >= 0 && idx < self.style_overrides.len {
+            ov := &self.style_overrides[idx]
+            if ov.has_rgb { st.fg = ov.rgb }
+            else if ov.palette_idx >= 0 { st.fg = palette_rgb(th, ov.palette_idx) }
+            if ov.bold_mode == 1 { st.bold = true }
+            else if ov.bold_mode == 0 { st.bold = false }
+            if ov.italic_mode == 1 { st.italic = true }
+            else if ov.italic_mode == 0 { st.italic = false }
+        }
+        st
+    }
+
+    pub fn tokenize_line(&self, lang_id: &str, line: &str, state: LineState) -> ([]Token, LineState) {
+        if !self.cfg.enabled {
+            return ([], .Normal)
+        }
+        idx := self.index_of(lang_id)
+        self.tokenize_line_by_idx(idx, line, state)
+    }
+
+    fn tokenize_line_by_idx(&self, idx: i32, line: &str, state: LineState) -> ([]Token, LineState) {
+        if idx <= 0 || idx >= self.specs.len {
+            return ([], .Normal)
+        }
+        spec := &self.specs[idx]
+        match spec.lexer {
+            .Plain => ([], .Normal),
+            .Code => tokenize_code(spec, line, state),
+            .Markup => tokenize_markup(line, state),
+            .Css => tokenize_css(spec, line, state),
+            .Json => tokenize_json(line, state),
+            .Yaml => (tokenize_yaml(line), .Normal),
+            .Toml => tokenize_toml(line, state),
+            .Ini => (tokenize_ini(line), .Normal),
+            .Markdown => tokenize_markdown(self, line, state),
+            .Makefile => (tokenize_makefile(spec, line), .Normal),
+            .Diff => (tokenize_diff(line), .Normal),
+            .Latex => (tokenize_latex(spec, line), .Normal),
+        }
+    }
+}
+
+fn fresh_code_spec(id: string) -> LangSpec {
+    LangSpec {
+        id: id.clone(),
+        name: id.clone(),
+        aliases: [],
+        lexer: .Code,
+        extensions: [],
+        filenames: [],
+        shebangs: [],
+        lsp_id: id.clone(),
+        lsp_server: "",
+        line_comment: "",
+        block_start: "",
+        block_end: "",
+        nested_block: false,
+        string_prefixes: [],
+        attr_prefixes: [],
+        var_prefixes: [],
+        triple_dq: false,
+        triple_sq: false,
+        raw_hash: false,
+        backtick_char: false,
+        backtick_ml: false,
+        dot_variant: false,
+        upper_type: true,
+        caps_const: true,
+        rust_lifetime: false,
+        macro_bang: false,
+        preprocessor: false,
+        zig_multiline_str: false,
+        hash_comment: false,
+        slash_comment: false,
+        ruby_symbol: false,
+        lua_long_str: false,
+        nix_indented_str: false,
+        dash_in_ident: false,
+        case_insensitive: false,
+        keywords: Set<string>::new(),
+        control: Set<string>::new(),
+        types: Set<string>::new(),
+        constants: Set<string>::new(),
+        keywords_list: [],
+        control_list: [],
+        types_list: [],
+        constants_list: [],
+        is_custom: true,
+    }
+}
+
+fn esc_toml(s: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len + 4)
+    for b in s.bytes() {
+        if b == b'\\' { out.push(b'\\'); out.push(b'\\') }
+        else if b == b'"' { out.push(b'\\'); out.push(b'"') }
+        else { out.push(b) }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn fmt_toml_str_array(xs: &[]string) -> string {
+    mut out := "["
+    for i in 0..xs.len {
+        if i > 0 { out += ", " }
+        out += f"\"{esc_toml(xs[i].as_str())}\""
+    }
+    out + "]"
+}
+
+// ============================================================================
+// Convenience top-level wrappers (use built-in defaults for standalone callers)
+// ============================================================================
+
+pub fn detect_lang(file_path: &str) -> string {
+    reg := SyntaxRegistry::defaults()
+    reg.detect_lang(file_path, "")
+}
+
+pub fn detect_lang_with_shebang(file_path: &str, first_line: &str) -> string {
+    reg := SyntaxRegistry::defaults()
+    reg.detect_lang(file_path, first_line)
+}
+
+pub fn lang_name(lang_id: &str) -> string {
+    reg := SyntaxRegistry::defaults()
+    reg.lang_name(lang_id)
+}
+
+pub fn lsp_language_id(lang_id: &str) -> string {
+    reg := SyntaxRegistry::defaults()
+    reg.lsp_language_id(lang_id)
+}
+
+pub fn tokenize_line(lang_id: &str, line: &str, state: LineState) -> ([]Token, LineState) {
+    reg := SyntaxRegistry::defaults()
+    reg.tokenize_line(lang_id, line, state)
+}
+
+// ============================================================================
+// Shared Lexing Primitives
+// ============================================================================
 
 fn is_ident_start(b: u8) -> bool {
     (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
@@ -170,6 +1441,41 @@ fn is_upper(b: u8) -> bool { b >= b'A' && b <= b'Z' }
 
 fn is_ws(b: u8) -> bool { b == b' ' || b == b'\t' }
 
+fn is_all_caps_ident(word: &str) -> bool {
+    if word.len < 2 { return false }
+    mut has_upper := false
+    for b in word.bytes() {
+        if b >= b'A' && b <= b'Z' {
+            has_upper = true
+        } else if (b >= b'0' && b <= b'9') || b == b'_' {
+            // ok
+        } else {
+            return false
+        }
+    }
+    has_upper
+}
+
+fn starts_at(line: &str, pos: i32, pat: &str) -> bool {
+    if pat.len == 0 || pos + pat.len > line.len { return false }
+    for k in 0..pat.len {
+        if line[pos + k] != pat[k] { return false }
+    }
+    true
+}
+
+fn starts_at_ci(line: &str, pos: i32, pat: &str) -> bool {
+    if pat.len == 0 || pos + pat.len > line.len { return false }
+    for k in 0..pat.len {
+        mut a := line[pos + k]
+        mut b := pat[k]
+        if a >= b'A' && a <= b'Z' { a += 32 }
+        if b >= b'A' && b <= b'Z' { b += 32 }
+        if a != b { return false }
+    }
+    true
+}
+
 fn push_tok(tokens: &mut []Token, start: i32, end: i32, kind: TokenKind) {
     if end <= start { return }
     if tokens.len > 0 {
@@ -186,6 +1492,12 @@ fn skip_ws(line: &str, pos: i32) -> i32 {
     mut i := pos
     while i < line.len && is_ws(line[i]) { i += 1 }
     i
+}
+
+fn advance_utf8(line: &str, pos: i32) -> i32 {
+    mut j := pos + 1
+    while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+    j
 }
 
 fn scan_number(line: &str, start: i32) -> i32 {
@@ -205,7 +1517,6 @@ fn scan_number(line: &str, start: i32) -> i32 {
             while i < line.len && (is_digit(line[i]) || line[i] == b'_') { i += 1 }
         }
     }
-    // optional type suffix like u32, i64, f64
     if i < line.len && is_ident_start(line[i]) {
         while i < line.len && is_ident_cont(line[i]) { i += 1 }
     }
@@ -220,26 +1531,24 @@ fn scan_quoted(line: &str, start: i32, quote: u8) -> i32 {
             if i + 1 < line.len { i += 2 } else { i += 1 }
             continue
         }
-        if b == quote {
-            return i + 1
-        }
+        if b == quote { return i + 1 }
         i += 1
     }
     line.len
 }
 
-fn scan_block_comment(line: &str, start: i32, init_depth: i32, nested: bool) -> (i32, i32) {
+fn scan_multiline_delim(line: &str, start: i32, open_pat: &str, close_pat: &str, init_depth: i32, nested: bool) -> (i32, i32) {
     mut i := start
     mut depth := init_depth
     while i < line.len {
-        if nested && i + 1 < line.len && line[i] == b'/' && line[i + 1] == b'*' {
+        if nested && open_pat.len > 0 && starts_at(line, i, open_pat) {
             depth += 1
-            i += 2
+            i += open_pat.len
             continue
         }
-        if i + 1 < line.len && line[i] == b'*' && line[i + 1] == b'/' {
+        if close_pat.len > 0 && starts_at(line, i, close_pat) {
             depth -= 1
-            i += 2
+            i += close_pat.len
             if depth <= 0 { return (i, 0) }
             continue
         }
@@ -268,113 +1577,36 @@ fn scan_raw_string(line: &str, start: i32, hashes: i32) -> (i32, bool) {
     while i < line.len {
         if line[i] == b'"' {
             mut k := 0
-            while k < hashes && i + 1 + k < line.len && line[i + 1 + k] == b'#' {
-                k += 1
-            }
-            if k == hashes {
-                return (i + 1 + hashes, false)
-            }
+            while k < hashes && i + 1 + k < line.len && line[i + 1 + k] == b'#' { k += 1 }
+            if k == hashes { return (i + 1 + hashes, false) }
         }
         i += 1
     }
     (line.len, true)
 }
 
-fn classify_dunder_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "const" | "static" | "pub" | "opaque" | "mut" | "move" | "import" | "as" | "using" | "capability" | "extern" | "where" | "for" | "in" | "region" | "unsafe" | "from" | "union" => .Some(.Keyword),
-        "if" | "else" | "match" | "while" | "return" | "break" | "continue" | "defer" | "spawn" | "task" | "scope" => .Some(.Control),
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" | "bool" | "string" | "str" | "rune" | "ptr" | "Self" | "Option" | "Result" | "Map" | "Set" | "Box" | "Ordering" | "Task" | "Fn" | "FnMut" | "FnOnce" => .Some(.Type),
-        "true" | "false" | "self" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_rust_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "fn" | "let" | "mut" | "const" | "static" | "struct" | "enum" | "trait" | "impl" | "type" | "pub" | "use" | "mod" | "crate" | "super" | "where" | "unsafe" | "async" | "move" | "ref" | "dyn" | "extern" | "as" | "in" | "for" => .Some(.Keyword),
-        "if" | "else" | "match" | "while" | "loop" | "return" | "break" | "continue" | "await" => .Some(.Control),
-        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" | "bool" | "char" | "str" | "String" | "Vec" | "Option" | "Result" | "Box" | "Self" => .Some(.Type),
-        "true" | "false" | "self" | "Some" | "None" | "Ok" | "Err" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_c_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "struct" | "enum" | "union" | "typedef" | "const" | "static" | "extern" | "inline" | "volatile" | "register" | "sizeof" | "auto" | "class" | "namespace" | "template" | "typename" | "using" | "public" | "private" | "protected" | "virtual" | "override" | "final" | "constexpr" | "noexcept" | "operator" => .Some(.Keyword),
-        "if" | "else" | "switch" | "case" | "default" | "while" | "do" | "for" | "return" | "break" | "continue" | "goto" | "try" | "catch" | "throw" => .Some(.Control),
-        "void" | "char" | "short" | "int" | "long" | "float" | "double" | "signed" | "unsigned" | "bool" | "size_t" | "ssize_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "uintptr_t" => .Some(.Type),
-        "true" | "false" | "NULL" | "nullptr" | "this" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_ts_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "function" | "const" | "let" | "var" | "class" | "interface" | "type" | "enum" | "import" | "export" | "from" | "as" | "default" | "extends" | "implements" | "new" | "async" | "typeof" | "keyof" | "readonly" | "public" | "private" | "protected" | "static" | "declare" | "namespace" => .Some(.Keyword),
-        "if" | "else" | "switch" | "case" | "while" | "do" | "for" | "of" | "in" | "return" | "break" | "continue" | "throw" | "try" | "catch" | "finally" | "await" | "yield" => .Some(.Control),
-        "string" | "number" | "boolean" | "void" | "never" | "unknown" | "any" | "object" | "symbol" | "bigint" | "Promise" | "Array" | "Record" | "Map" | "Set" => .Some(.Type),
-        "true" | "false" | "null" | "undefined" | "this" | "super" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_py_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "def" | "class" | "import" | "from" | "as" | "global" | "nonlocal" | "lambda" | "async" | "with" | "pass" | "del" | "and" | "or" | "not" | "is" | "in" => .Some(.Keyword),
-        "if" | "elif" | "else" | "for" | "while" | "return" | "break" | "continue" | "try" | "except" | "finally" | "raise" | "yield" | "await" | "match" | "case" | "assert" => .Some(.Control),
-        "int" | "float" | "str" | "bool" | "bytes" | "list" | "dict" | "set" | "tuple" | "object" | "None" => .Some(.Type),
-        "True" | "False" | "self" | "cls" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_go_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "func" | "package" | "import" | "var" | "const" | "type" | "struct" | "interface" | "map" | "chan" | "go" | "defer" => .Some(.Keyword),
-        "if" | "else" | "switch" | "case" | "default" | "select" | "for" | "range" | "return" | "break" | "continue" | "goto" | "fallthrough" => .Some(.Control),
-        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "float32" | "float64" | "bool" | "string" | "byte" | "rune" | "error" | "any" => .Some(.Type),
-        "true" | "false" | "nil" | "iota" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_sh_word(word: &str) -> Option<TokenKind> {
-    match word {
-        "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done" | "case" | "esac" | "in" | "function" | "return" | "exit" | "break" | "continue" => .Some(.Control),
-        "local" | "export" | "readonly" | "declare" | "typeset" | "unset" | "source" | "eval" | "exec" => .Some(.Keyword),
-        "true" | "false" => .Some(.Constant),
-        _ => .None,
-    }
-}
-
-fn classify_word(lang: Lang, word: &str, after_dot: bool, before_paren: bool) -> TokenKind {
-    if after_dot {
-        if lang == .Dunder && word.len > 0 && is_upper(word[0]) {
-            return .Variant
+fn scan_backtick_ml(line: &str, start: i32, allow_escape: bool) -> (i32, bool) {
+    mut i := start
+    while i < line.len {
+        if allow_escape && line[i] == b'\\' {
+            if i + 1 < line.len { i += 2 } else { i += 1 }
+            continue
         }
-        if before_paren { return .Function }
-        return .Property
+        if line[i] == b'`' { return (i + 1, false) }
+        i += 1
     }
-    found := match lang {
-        .Dunder => classify_dunder_word(word),
-        .Rust => classify_rust_word(word),
-        .C => classify_c_word(word),
-        .TypeScript => classify_ts_word(word),
-        .Python => classify_py_word(word),
-        .Go => classify_go_word(word),
-        .Shell => classify_sh_word(word),
-        _ => .None,
+    (line.len, true)
+}
+
+fn scan_until_pat(line: &str, start: i32, close_pat: &str) -> (i32, bool) {
+    mut i := start
+    while i < line.len {
+        if starts_at(line, i, close_pat) {
+            return (i + close_pat.len, false)
+        }
+        i += 1
     }
-    match found {
-        .Some(k) => k,
-        .None => {
-            if before_paren { return .Function }
-            if word.len > 0 && is_upper(word[0]) { return .Type }
-            .Normal
-        },
-    }
+    (line.len, true)
 }
 
 fn is_op_byte(b: u8) -> bool {
@@ -388,14 +1620,92 @@ fn is_punct_byte(b: u8) -> bool {
         b == b',' || b == b';' || b == b'.'
 }
 
-fn tokenize_c_style(lang: Lang, line: &str, state: LineState) -> ([]Token, LineState) {
+// ============================================================================
+// 1. Universal Configurable Code Lexer
+// ============================================================================
+
+fn classify_code_word(spec: &LangSpec, word: &str, after_dot: bool, before_paren: bool) -> TokenKind {
+    if after_dot {
+        if spec.dot_variant && word.len > 0 && is_upper(word[0]) {
+            return .Variant
+        }
+        if before_paren { return .Function }
+        return .Property
+    }
+    key := if spec.case_insensitive { lower_ascii(word) } else { word.str() }
+    if spec.keywords.contains(key.clone()) { return .Keyword }
+    if spec.control.contains(key.clone()) { return .Control }
+    if spec.types.contains(key.clone()) { return .Type }
+    if spec.constants.contains(key) { return .Constant }
+    if before_paren { return .Function }
+    if spec.caps_const && is_all_caps_ident(word) { return .Constant }
+    if spec.upper_type && word.len > 0 && is_upper(word[0]) { return .Type }
+    .Normal
+}
+
+fn match_string_prefix(spec: &LangSpec, line: &str, pos: i32) -> i32 {
+    for pref in &spec.string_prefixes {
+        plen := pref.len
+        if plen > 0 && pos + plen < line.len && starts_at(line, pos, pref.as_str()) {
+            nxt := line[pos + plen]
+            if nxt == b'"' || nxt == b'\'' {
+                return plen
+            }
+        }
+    }
+    0
+}
+
+fn tokenize_preprocessor_line(line: &str, ws: i32) -> []Token {
+    mut tokens: []Token = []
+    mut i := ws + 1
+    while i < line.len && is_ws(line[i]) { i += 1 }
+    while i < line.len && is_ident_cont(line[i]) { i += 1 }
+    push_tok(&mut tokens, ws, i, .Attribute)
+    while i < line.len {
+        b := line[i]
+        if is_ws(b) { i += 1; continue }
+        if b == b'/' && i + 1 < line.len && line[i + 1] == b'/' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if b == b'"' || b == b'<' {
+            close_b := if b == b'<' { b'>' } else { b'"' }
+            end_pos := scan_quoted(line, i, close_b)
+            push_tok(&mut tokens, i, end_pos, .String)
+            i = end_pos
+            continue
+        }
+        if is_digit(b) {
+            end_pos := scan_number(line, i)
+            push_tok(&mut tokens, i, end_pos, .Number)
+            i = end_pos
+            continue
+        }
+        if is_ident_start(b) {
+            mut j := i + 1
+            while j < line.len && is_ident_cont(line[j]) { j += 1 }
+            push_tok(&mut tokens, i, j, .Constant)
+            i = j
+            continue
+        }
+        j := advance_utf8(line, i)
+        push_tok(&mut tokens, i, j, .Normal)
+        i = j
+    }
+    tokens
+}
+
+fn tokenize_code(spec: &LangSpec, line: &str, state: LineState) -> ([]Token, LineState) {
     mut tokens: []Token = []
     mut i := 0
     mut next_state := LineState.Normal
 
     match state {
         .BlockComment(depth) => {
-            (end_pos, rem) := scan_block_comment(line, 0, depth, lang == .Dunder || lang == .Rust)
+            open_p := if spec.block_start.len > 0 { spec.block_start.as_str() } else { "/*" }
+            close_p := if spec.block_end.len > 0 { spec.block_end.as_str() } else { "*/" }
+            (end_pos, rem) := scan_multiline_delim(line, 0, open_p, close_p, depth, spec.nested_block)
             push_tok(&mut tokens, 0, end_pos, .Comment)
             if rem > 0 { return (tokens, .BlockComment(rem)) }
             i = end_pos
@@ -406,41 +1716,60 @@ fn tokenize_c_style(lang: Lang, line: &str, state: LineState) -> ([]Token, LineS
             if still_open { return (tokens, .TripleQuote) }
             i = end_pos
         },
+        .TripleSingleQuote => {
+            (end_pos, still_open) := scan_triple_quote(line, 0, b'\'')
+            push_tok(&mut tokens, 0, end_pos, .String)
+            if still_open { return (tokens, .TripleSingleQuote) }
+            i = end_pos
+        },
         .RawString(hashes) => {
             (end_pos, still_open) := scan_raw_string(line, 0, hashes)
             push_tok(&mut tokens, 0, end_pos, .String)
             if still_open { return (tokens, .RawString(hashes)) }
             i = end_pos
         },
-        .Normal => {},
+        .BacktickString => {
+            allow_esc := spec.id != "go" && spec.id != "odin"
+            (end_pos, still_open) := scan_backtick_ml(line, 0, allow_esc)
+            push_tok(&mut tokens, 0, end_pos, .String)
+            if still_open { return (tokens, .BacktickString) }
+            i = end_pos
+        },
+        .LongString(kind) => {
+            close_p := if kind == 1 { "''" } else { "]]" }
+            (end_pos, still_open) := scan_until_pat(line, 0, close_p)
+            push_tok(&mut tokens, 0, end_pos, .String)
+            if still_open { return (tokens, .LongString(kind)) }
+            i = end_pos
+        },
+        .Normal | .CodeFence(_) => {},
     }
 
-    // C/C++ preprocessor directive
-    if lang == .C {
-        ws := skip_ws(line, i)
-        if ws == 0 || (i == 0 && ws < line.len && line[ws] == b'#') {
-            if ws < line.len && line[ws] == b'#' {
-                push_tok(&mut tokens, ws, line.len, .Attribute)
-                return (tokens, .Normal)
-            }
-        }
+    first_non_ws := skip_ws(line, 0)
+    if i == 0 && spec.preprocessor && first_non_ws < line.len && line[first_non_ws] == b'#' {
+        return (tokenize_preprocessor_line(line, first_non_ws), .Normal)
     }
 
     mut after_dot := false
+    mut at_line_start := i <= first_non_ws
+
     while i < line.len {
         b := line[i]
         if is_ws(b) {
             i += 1
             continue
         }
-        // Line comment
-        if b == b'/' && i + 1 < line.len && line[i + 1] == b'/' {
-            push_tok(&mut tokens, i, line.len, .Comment)
-            break
-        }
-        // Block comment
-        if b == b'/' && i + 1 < line.len && line[i + 1] == b'*' {
-            (end_pos, rem) := scan_block_comment(line, i + 2, 1, lang == .Dunder || lang == .Rust)
+
+        // Block comment check BEFORE line comment (handles Lua `--[[` vs `--`, Nim `#[` vs `#`, CMake `#[[` vs `#`)
+        if spec.block_start.len > 0 && starts_at(line, i, spec.block_start.as_str()) {
+            (end_pos, rem) := scan_multiline_delim(
+                line,
+                i + spec.block_start.len,
+                spec.block_start.as_str(),
+                spec.block_end.as_str(),
+                1,
+                spec.nested_block,
+            )
             push_tok(&mut tokens, i, end_pos, .Comment)
             if rem > 0 {
                 next_state = .BlockComment(rem)
@@ -448,10 +1777,48 @@ fn tokenize_c_style(lang: Lang, line: &str, state: LineState) -> ([]Token, LineS
             }
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
-        // Dunder triple-quote string """..."""
-        if lang == .Dunder && b == b'"' && i + 2 < line.len && line[i + 1] == b'"' && line[i + 2] == b'"' {
+
+        // Primary line comment
+        if spec.line_comment.len > 0 {
+            lc := spec.line_comment.as_str()
+            is_vim_q := lc == "\""
+            lc_match := if is_vim_q {
+                at_line_start && b == b'"'
+            } else if spec.case_insensitive && is_ident_start(lc[0]) {
+                starts_at_ci(line, i, lc)
+            } else {
+                starts_at(line, i, lc)
+            }
+            if lc_match {
+                push_tok(&mut tokens, i, line.len, .Comment)
+                break
+            }
+        }
+        // Secondary line comments (e.g. PHP/Asm `#`, HCL `//`, Batch `::`)
+        if spec.hash_comment && b == b'#' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if spec.slash_comment && b == b'/' && i + 1 < line.len && line[i + 1] == b'/' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if spec.id == "batch" && b == b':' && i + 1 < line.len && line[i + 1] == b':' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+
+        // Zig `\\` multi-line string literal
+        if spec.zig_multiline_str && b == b'\\' && i + 1 < line.len && line[i + 1] == b'\\' {
+            push_tok(&mut tokens, i, line.len, .String)
+            break
+        }
+
+        // Triple double quotes """..."""
+        if spec.triple_dq && b == b'"' && i + 2 < line.len && line[i + 1] == b'"' && line[i + 2] == b'"' {
             (end_pos, still_open) := scan_triple_quote(line, i + 3, b'"')
             push_tok(&mut tokens, i, end_pos, .String)
             if still_open {
@@ -460,10 +1827,26 @@ fn tokenize_c_style(lang: Lang, line: &str, state: LineState) -> ([]Token, LineS
             }
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
-        // Raw string r#"..."# (Dunder/Rust)
-        if (lang == .Dunder || lang == .Rust) && b == b'r' {
+
+        // Triple single quotes '''...'''
+        if spec.triple_sq && b == b'\'' && i + 2 < line.len && line[i + 1] == b'\'' && line[i + 2] == b'\'' {
+            (end_pos, still_open) := scan_triple_quote(line, i + 3, b'\'')
+            push_tok(&mut tokens, i, end_pos, .String)
+            if still_open {
+                next_state = .TripleSingleQuote
+                break
+            }
+            i = end_pos
+            after_dot = false
+            at_line_start = false
+            continue
+        }
+
+        // Raw hash strings r#"..."# (Dunder / Rust)
+        if spec.raw_hash && b == b'r' {
             mut k := i + 1
             mut hashes := 0
             while k < line.len && line[k] == b'#' {
@@ -479,203 +1862,608 @@ fn tokenize_c_style(lang: Lang, line: &str, state: LineState) -> ([]Token, LineS
                 }
                 i = end_pos
                 after_dot = false
+                at_line_start = false
                 continue
             }
         }
-        // Dunder f"..." / b'...' / c"..." prefix
-        if lang == .Dunder && (b == b'f' || b == b'b' || b == b'c') && i + 1 < line.len && (line[i + 1] == b'"' || line[i + 1] == b'\'') {
-            end_pos := scan_quoted(line, i + 1, line[i + 1])
+
+        // Lua `[[ ... ]]` long string
+        if spec.lua_long_str && b == b'[' && i + 1 < line.len && line[i + 1] == b'[' {
+            (end_pos, still_open) := scan_until_pat(line, i + 2, "]]")
             push_tok(&mut tokens, i, end_pos, .String)
+            if still_open {
+                next_state = .LongString(0)
+                break
+            }
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
-        // Dunder rune literal `a`
-        if lang == .Dunder && b == b'`' {
-            end_pos := scan_quoted(line, i, b'`')
+
+        // Nix `'' ... ''` indented multi-line string
+        if spec.nix_indented_str && b == b'\'' && i + 1 < line.len && line[i + 1] == b'\'' {
+            (end_pos, still_open) := scan_until_pat(line, i + 2, "''")
             push_tok(&mut tokens, i, end_pos, .String)
+            if still_open {
+                next_state = .LongString(1)
+                break
+            }
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
-        // Normal quotes
-        if b == b'"' || b == b'\'' || (lang == .TypeScript && b == b'`') {
+
+        // Prefixed strings (e.g. f"...", b'...', r"...", @"...", $"...")
+        if spec.string_prefixes.len > 0 {
+            plen := match_string_prefix(spec, line, i)
+            if plen > 0 {
+                q := line[i + plen]
+                if spec.triple_dq && q == b'"' && i + plen + 2 < line.len && line[i + plen + 1] == b'"' && line[i + plen + 2] == b'"' {
+                    (end_pos, still_open) := scan_triple_quote(line, i + plen + 3, b'"')
+                    push_tok(&mut tokens, i, end_pos, .String)
+                    if still_open { next_state = .TripleQuote; break }
+                    i = end_pos
+                    after_dot = false
+                    at_line_start = false
+                    continue
+                }
+                if spec.triple_sq && q == b'\'' && i + plen + 2 < line.len && line[i + plen + 1] == b'\'' && line[i + plen + 2] == b'\'' {
+                    (end_pos, still_open) := scan_triple_quote(line, i + plen + 3, b'\'')
+                    push_tok(&mut tokens, i, end_pos, .String)
+                    if still_open { next_state = .TripleSingleQuote; break }
+                    i = end_pos
+                    after_dot = false
+                    at_line_start = false
+                    continue
+                }
+                end_pos := scan_quoted(line, i + plen, q)
+                push_tok(&mut tokens, i, end_pos, .String)
+                i = end_pos
+                after_dot = false
+                at_line_start = false
+                continue
+            }
+        }
+
+        // Backtick strings (Dunder rune literal or multi-line JS/TS/Go/Odin/SQL)
+        if b == b'`' && (spec.backtick_char || spec.backtick_ml) {
+            if spec.backtick_ml {
+                allow_esc := spec.id != "go" && spec.id != "odin"
+                (end_pos, still_open) := scan_backtick_ml(line, i + 1, allow_esc)
+                push_tok(&mut tokens, i, end_pos, .String)
+                if still_open {
+                    next_state = .BacktickString
+                    break
+                }
+                i = end_pos
+            } else {
+                end_pos := scan_quoted(line, i, b'`')
+                push_tok(&mut tokens, i, end_pos, .String)
+                i = end_pos
+            }
+            after_dot = false
+            at_line_start = false
+            continue
+        }
+
+        // Rust/OCaml lifetimes vs single-quoted char literals
+        if b == b'\'' && spec.rust_lifetime {
+            mut is_char := false
+            if i + 2 < line.len && line[i + 1] != b'\\' && line[i + 2] == b'\'' {
+                is_char = true
+            } else if i + 1 < line.len && line[i + 1] == b'\\' {
+                is_char = true
+            }
+            if is_char {
+                end_pos := scan_quoted(line, i, b'\'')
+                push_tok(&mut tokens, i, end_pos, .String)
+                i = end_pos
+            } else if i + 1 < line.len && is_ident_start(line[i + 1]) {
+                mut j := i + 2
+                while j < line.len && is_ident_cont(line[j]) { j += 1 }
+                push_tok(&mut tokens, i, j, .Attribute)
+                i = j
+            } else {
+                push_tok(&mut tokens, i, i + 1, .Punctuation)
+                i += 1
+            }
+            after_dot = false
+            at_line_start = false
+            continue
+        }
+
+        // Standard double & single quoted strings
+        if b == b'"' || b == b'\'' {
             end_pos := scan_quoted(line, i, b)
             push_tok(&mut tokens, i, end_pos, .String)
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
-        // Attributes (@attr in Dunder/TS, #[...] in Rust)
-        if (lang == .Dunder || lang == .TypeScript) && b == b'@' {
-            mut j := i + 1
-            while j < line.len && is_ident_cont(line[j]) { j += 1 }
-            push_tok(&mut tokens, i, j, .Attribute)
-            i = j
+
+        // Attributes / decorators / directives
+        mut matched_attr := false
+        for ap in &spec.attr_prefixes {
+            if ap.len == 0 { continue }
+            // Restrict `-`, `.`, `:` attribute prefixes to line start so we don't eat operators
+            if (ap == "-" || ap == ":") && !at_line_start { continue }
+            if ap == "." && after_dot { continue }
+            if starts_at(line, i, ap.as_str()) {
+                if ap == "#[" || ap == "#!" {
+                    push_tok(&mut tokens, i, i + ap.len, .Attribute)
+                    i += ap.len
+                    matched_attr = true
+                    break
+                }
+                if i + ap.len < line.len && is_ident_start(line[i + ap.len]) {
+                    mut j := i + ap.len
+                    while j < line.len && (is_ident_cont(line[j]) || (spec.id == "python" && line[j] == b'.')) {
+                        j += 1
+                    }
+                    push_tok(&mut tokens, i, j, .Attribute)
+                    i = j
+                    matched_attr = true
+                    break
+                }
+            }
+        }
+        if matched_attr {
             after_dot = false
+            at_line_start = false
             continue
         }
-        if lang == .Rust && b == b'#' && i + 1 < line.len && (line[i + 1] == b'[' || line[i + 1] == b'!') {
-            push_tok(&mut tokens, i, i + 2, .Attribute)
-            i += 2
+
+        // Variable sigils ($var, ${var}, @ivar, %var)
+        mut matched_var := false
+        for vp in &spec.var_prefixes {
+            if vp.len != 1 || b != vp[0] { continue }
+            if b == b'$' {
+                mut j := i + 1
+                if j < line.len && line[j] == b'{' {
+                    while j < line.len && line[j] != b'}' { j += 1 }
+                    if j < line.len { j += 1 }
+                    push_tok(&mut tokens, i, j, .Constant)
+                    i = j
+                    matched_var = true
+                    break
+                } else if j < line.len && (is_ident_start(line[j]) || is_digit(line[j]) || line[j] == b'?' || line[j] == b'@' || line[j] == b'*' || line[j] == b'#') {
+                    j += 1
+                    while j < line.len && is_ident_cont(line[j]) { j += 1 }
+                    push_tok(&mut tokens, i, j, .Constant)
+                    i = j
+                    matched_var = true
+                    break
+                }
+            } else if b == b'%' && spec.id == "batch" {
+                mut j := i + 1
+                while j < line.len && is_ident_cont(line[j]) { j += 1 }
+                if j > i + 1 && j < line.len && line[j] == b'%' { j += 1 }
+                if j > i + 1 {
+                    push_tok(&mut tokens, i, j, .Constant)
+                    i = j
+                    matched_var = true
+                    break
+                }
+            } else if i + 1 < line.len && (is_ident_start(line[i + 1]) || (b == b'@' && line[i + 1] == b'@')) {
+                mut j := i + 1
+                if j < line.len && line[j] == b'@' { j += 1 }
+                while j < line.len && is_ident_cont(line[j]) { j += 1 }
+                if j > i + 1 {
+                    push_tok(&mut tokens, i, j, .Property)
+                    i = j
+                    matched_var = true
+                    break
+                }
+            }
+        }
+        if matched_var {
             after_dot = false
+            at_line_start = false
             continue
         }
+
+        // Ruby / Elixir / Clojure / Julia `:symbol` / `:atom`
+        if spec.ruby_symbol && b == b':' && i + 1 < line.len && is_ident_start(line[i + 1]) {
+            prev_ok := i == 0 || !is_ident_cont(line[i - 1])
+            if prev_ok && !(i > 0 && line[i - 1] == b':') {
+                mut j := i + 1
+                while j < line.len && (is_ident_cont(line[j]) || (spec.dash_in_ident && line[j] == b'-') || line[j] == b'?' || line[j] == b'!') {
+                    j += 1
+                }
+                push_tok(&mut tokens, i, j, .Variant)
+                i = j
+                after_dot = false
+                at_line_start = false
+                continue
+            }
+        }
+
         // Numbers
         if is_digit(b) {
             end_pos := scan_number(line, i)
             push_tok(&mut tokens, i, end_pos, .Number)
             i = end_pos
             after_dot = false
+            at_line_start = false
             continue
         }
+
         // Identifiers & keywords
         if is_ident_start(b) {
             mut j := i + 1
-            while j < line.len && is_ident_cont(line[j]) { j += 1 }
+            while j < line.len && (is_ident_cont(line[j]) || (spec.dash_in_ident && line[j] == b'-')) {
+                j += 1
+            }
+            if (spec.id == "ruby" || spec.id == "clojure" || spec.id == "lisp") && j < line.len && (line[j] == b'?' || line[j] == b'!') {
+                j += 1
+            }
+            // Rust macro invocation `foo!`
+            if spec.macro_bang && j < line.len && line[j] == b'!' && (j + 1 >= line.len || line[j + 1] != b'=') {
+                push_tok(&mut tokens, i, j + 1, .Attribute)
+                i = j + 1
+                after_dot = false
+                at_line_start = false
+                continue
+            }
             next_ws := skip_ws(line, j)
             before_paren := next_ws < line.len && line[next_ws] == b'('
             word := &line[i..j]
-            kind := classify_word(lang, word, after_dot, before_paren)
+            kind := classify_code_word(spec, word, after_dot, before_paren)
             push_tok(&mut tokens, i, j, kind)
             i = j
             after_dot = false
+            at_line_start = false
             continue
         }
+
         if b == b'.' {
             push_tok(&mut tokens, i, i + 1, .Punctuation)
             i += 1
             after_dot = true
+            at_line_start = false
             continue
         }
+
         if is_op_byte(b) {
             mut j := i + 1
-            while j < line.len && is_op_byte(line[j]) { j += 1 }
-            // Don't swallow // or /* into operator
-            if line[i] == b'/' && j > i + 1 && (line[i + 1] == b'/' || line[i + 1] == b'*') {
+            while j < line.len && is_op_byte(line[j]) {
+                if spec.block_start.len > 0 && starts_at(line, j, spec.block_start.as_str()) { break }
+                if spec.line_comment.len > 0 && starts_at(line, j, spec.line_comment.as_str()) { break }
+                j += 1
+            }
+            if b == b'/' && j > i + 1 && (line[i + 1] == b'/' || line[i + 1] == b'*') {
                 j = i + 1
             }
             push_tok(&mut tokens, i, j, .Operator)
             i = j
             after_dot = false
+            at_line_start = false
             continue
         }
+
         if is_punct_byte(b) {
             push_tok(&mut tokens, i, i + 1, .Punctuation)
             i += 1
             after_dot = false
+            at_line_start = false
             continue
         }
-        // UTF-8 multi-byte or unknown byte: advance to next UTF-8 boundary
-        mut j := i + 1
-        while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
         after_dot = false
+        at_line_start = false
     }
     (tokens, next_state)
 }
 
-fn tokenize_python(line: &str, state: LineState) -> ([]Token, LineState) {
+// ============================================================================
+// 2. HTML / XML / SVG / Vue / Svelte Markup Lexer
+// ============================================================================
+
+fn tokenize_markup(line: &str, state: LineState) -> ([]Token, LineState) {
     mut tokens: []Token = []
     mut i := 0
-    if state == .TripleQuote {
-        (end_pos, still_open) := scan_triple_quote(line, 0, b'"')
-        push_tok(&mut tokens, 0, end_pos, .String)
-        if still_open { return (tokens, .TripleQuote) }
+    mut next_state := LineState.Normal
+
+    if state == .BlockComment(1) {
+        (end_pos, rem) := scan_multiline_delim(line, 0, "<!--", "-->", 1, false)
+        push_tok(&mut tokens, 0, end_pos, .Comment)
+        if rem > 0 { return (tokens, .BlockComment(1)) }
         i = end_pos
     }
-    mut after_dot := false
+
+    while i < line.len {
+        b := line[i]
+        // HTML/XML comment <!-- ... -->
+        if starts_at(line, i, "<!--") {
+            (end_pos, rem) := scan_multiline_delim(line, i + 4, "<!--", "-->", 1, false)
+            push_tok(&mut tokens, i, end_pos, .Comment)
+            if rem > 0 {
+                next_state = .BlockComment(1)
+                break
+            }
+            i = end_pos
+            continue
+        }
+        // <!DOCTYPE ...> or <?xml ...?>
+        if b == b'<' && i + 1 < line.len && (line[i + 1] == b'!' || line[i + 1] == b'?') {
+            mut j := i + 2
+            while j < line.len && line[j] != b'>' { j += 1 }
+            if j < line.len { j += 1 }
+            push_tok(&mut tokens, i, j, .Attribute)
+            i = j
+            continue
+        }
+        // Tag <tag ...> or </tag>
+        if b == b'<' && i + 1 < line.len && (is_ident_start(line[i + 1]) || line[i + 1] == b'/') {
+            mut j := i + 1
+            if line[j] == b'/' { j += 1 }
+            push_tok(&mut tokens, i, j, .Punctuation)
+            // Tag name
+            tag_start := j
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-' || line[j] == b':' || line[j] == b'.') {
+                j += 1
+            }
+            if j > tag_start {
+                tag_name := &line[tag_start..j]
+                tag_kind := if is_upper(tag_name[0]) { TokenKind.Type } else { TokenKind.Keyword }
+                push_tok(&mut tokens, tag_start, j, tag_kind)
+            }
+            // Attributes until '>'
+            while j < line.len {
+                c := line[j]
+                if is_ws(c) { j += 1; continue }
+                if c == b'>' {
+                    push_tok(&mut tokens, j, j + 1, .Punctuation)
+                    j += 1
+                    break
+                }
+                if c == b'/' && j + 1 < line.len && line[j + 1] == b'>' {
+                    push_tok(&mut tokens, j, j + 2, .Punctuation)
+                    j += 2
+                    break
+                }
+                if c == b'"' || c == b'\'' {
+                    ep := scan_quoted(line, j, c)
+                    push_tok(&mut tokens, j, ep, .String)
+                    j = ep
+                    continue
+                }
+                if c == b'=' {
+                    push_tok(&mut tokens, j, j + 1, .Operator)
+                    j += 1
+                    continue
+                }
+                if c == b'{' {
+                    // JSX / Svelte expression brace
+                    mut k := j + 1
+                    mut depth := 1
+                    while k < line.len && depth > 0 {
+                        if line[k] == b'{' { depth += 1 }
+                        else if line[k] == b'}' { depth -= 1 }
+                        k += 1
+                    }
+                    push_tok(&mut tokens, j, k, .Variant)
+                    j = k
+                    continue
+                }
+                if is_ident_start(c) || c == b'@' || c == b':' || c == b'#' {
+                    mut k := j + 1
+                    while k < line.len && (is_ident_cont(line[k]) || line[k] == b'-' || line[k] == b':' || line[k] == b'.') {
+                        k += 1
+                    }
+                    akind := if c == b'@' || c == b':' || c == b'#' { TokenKind.Attribute } else { TokenKind.Property }
+                    push_tok(&mut tokens, j, k, akind)
+                    j = k
+                    continue
+                }
+                k := advance_utf8(line, j)
+                push_tok(&mut tokens, j, k, .Normal)
+                j = k
+            }
+            i = j
+            continue
+        }
+        // HTML entity &amp; / &#123;
+        if b == b'&' {
+            mut j := i + 1
+            if j < line.len && line[j] == b'#' { j += 1 }
+            while j < line.len && is_ident_cont(line[j]) { j += 1 }
+            if j > i + 1 && j < line.len && line[j] == b';' {
+                push_tok(&mut tokens, i, j + 1, .Constant)
+                i = j + 1
+                continue
+            }
+        }
+        // Mustache / Vue / Jinja interpolation {{ ... }}
+        if b == b'{' && i + 1 < line.len && line[i + 1] == b'{' {
+            mut j := i + 2
+            while j + 1 < line.len && !(line[j] == b'}' && line[j + 1] == b'}') { j += 1 }
+            if j + 1 < line.len { j += 2 } else { j = line.len }
+            push_tok(&mut tokens, i, j, .Variant)
+            i = j
+            continue
+        }
+        j := advance_utf8(line, i)
+        push_tok(&mut tokens, i, j, .Normal)
+        i = j
+    }
+    (tokens, next_state)
+}
+
+// ============================================================================
+// 3. CSS / SCSS / Less Lexer
+// ============================================================================
+
+fn tokenize_css(spec: &LangSpec, line: &str, state: LineState) -> ([]Token, LineState) {
+    mut tokens: []Token = []
+    mut i := 0
+    mut next_state := LineState.Normal
+
+    if state == .BlockComment(1) {
+        (end_pos, rem) := scan_multiline_delim(line, 0, "/*", "*/", 1, false)
+        push_tok(&mut tokens, 0, end_pos, .Comment)
+        if rem > 0 { return (tokens, .BlockComment(1)) }
+        i = end_pos
+    }
+
     while i < line.len {
         b := line[i]
         if is_ws(b) { i += 1; continue }
-        if b == b'#' {
+        if spec.line_comment.len > 0 && starts_at(line, i, spec.line_comment.as_str()) {
             push_tok(&mut tokens, i, line.len, .Comment)
             break
         }
-        if b == b'@' {
-            mut j := i + 1
-            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'.') { j += 1 }
-            push_tok(&mut tokens, i, j, .Attribute)
-            i = j
-            after_dot = false
-            continue
-        }
-        if (b == b'"' || b == b'\'') && i + 2 < line.len && line[i + 1] == b && line[i + 2] == b {
-            (end_pos, still_open) := scan_triple_quote(line, i + 3, b)
-            push_tok(&mut tokens, i, end_pos, .String)
-            if still_open { return (tokens, .TripleQuote) }
+        if b == b'/' && i + 1 < line.len && line[i + 1] == b'*' {
+            (end_pos, rem) := scan_multiline_delim(line, i + 2, "/*", "*/", 1, false)
+            push_tok(&mut tokens, i, end_pos, .Comment)
+            if rem > 0 { next_state = .BlockComment(1); break }
             i = end_pos
-            after_dot = false
-            continue
-        }
-        if (b == b'f' || b == b'r' || b == b'b' || b == b'u') && i + 1 < line.len && (line[i + 1] == b'"' || line[i + 1] == b'\'') {
-            end_pos := scan_quoted(line, i + 1, line[i + 1])
-            push_tok(&mut tokens, i, end_pos, .String)
-            i = end_pos
-            after_dot = false
             continue
         }
         if b == b'"' || b == b'\'' {
-            end_pos := scan_quoted(line, i, b)
-            push_tok(&mut tokens, i, end_pos, .String)
-            i = end_pos
-            after_dot = false
+            ep := scan_quoted(line, i, b)
+            push_tok(&mut tokens, i, ep, .String)
+            i = ep
             continue
         }
-        if is_digit(b) {
-            end_pos := scan_number(line, i)
-            push_tok(&mut tokens, i, end_pos, .Number)
-            i = end_pos
-            after_dot = false
-            continue
-        }
-        if is_ident_start(b) {
+        // @media, @import, @keyframes, @mixin
+        if b == b'@' {
             mut j := i + 1
-            while j < line.len && is_ident_cont(line[j]) { j += 1 }
-            next_ws := skip_ws(line, j)
-            before_paren := next_ws < line.len && line[next_ws] == b'('
-            kind := classify_word(.Python, &line[i..j], after_dot, before_paren)
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            push_tok(&mut tokens, i, j, .Keyword)
+            i = j
+            continue
+        }
+        // $scss-var or --css-var
+        if b == b'$' || (b == b'-' && i + 1 < line.len && line[i + 1] == b'-') {
+            mut j := i + 1
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            push_tok(&mut tokens, i, j, .Constant)
+            i = j
+            continue
+        }
+        // #hexcolor or #id
+        if b == b'#' {
+            mut j := i + 1
+            mut all_hex := true
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') {
+                if !is_hex_digit(line[j]) { all_hex = false }
+                j += 1
+            }
+            hlen := j - (i + 1)
+            kind := if all_hex && (hlen == 3 || hlen == 4 || hlen == 6 || hlen == 8) { TokenKind.Number } else { TokenKind.Function }
             push_tok(&mut tokens, i, j, kind)
             i = j
-            after_dot = false
             continue
         }
-        if b == b'.' {
+        // .class-selector
+        if b == b'.' && i + 1 < line.len && (is_ident_start(line[i + 1]) || line[i + 1] == b'-') {
+            mut j := i + 1
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            push_tok(&mut tokens, i, j, .Type)
+            i = j
+            continue
+        }
+        // :hover / ::before
+        if b == b':' && i + 1 < line.len && (is_ident_start(line[i + 1]) || line[i + 1] == b':') {
+            mut j := i + 1
+            if j < line.len && line[j] == b':' { j += 1 }
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            if j > i + 1 {
+                push_tok(&mut tokens, i, j, .Attribute)
+                i = j
+                continue
+            }
+        }
+        // !important
+        if b == b'!' && i + 1 < line.len && is_ident_start(line[i + 1]) {
+            mut j := i + 1
+            while j < line.len && is_ident_cont(line[j]) { j += 1 }
+            push_tok(&mut tokens, i, j, .Control)
+            i = j
+            continue
+        }
+        // Numbers + CSS units (12px, 1.5rem, 100%, 0.3s)
+        if is_digit(b) {
+            mut j := scan_number(line, i)
+            if j < line.len && line[j] == b'%' { j += 1 }
+            push_tok(&mut tokens, i, j, .Number)
+            i = j
+            continue
+        }
+        if is_ident_start(b) || (b == b'-' && i + 1 < line.len && is_ident_start(line[i + 1])) {
+            mut j := i + 1
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            next_ws := skip_ws(line, j)
+            word := &line[i..j]
+            kind := if next_ws < line.len && line[next_ws] == b'(' {
+                TokenKind.Function
+            } else if next_ws < line.len && line[next_ws] == b':' && (next_ws + 1 >= line.len || line[next_ws + 1] != b':') {
+                TokenKind.Property
+            } else if spec.constants.contains(word.str()) {
+                TokenKind.Constant
+            } else if spec.keywords.contains(word.str()) {
+                TokenKind.Keyword
+            } else {
+                TokenKind.Normal
+            }
+            push_tok(&mut tokens, i, j, kind)
+            i = j
+            continue
+        }
+        if is_punct_byte(b) || b == b':' {
             push_tok(&mut tokens, i, i + 1, .Punctuation)
             i += 1
-            after_dot = true
             continue
         }
         if is_op_byte(b) {
             push_tok(&mut tokens, i, i + 1, .Operator)
             i += 1
-            after_dot = false
             continue
         }
-        if is_punct_byte(b) {
-            push_tok(&mut tokens, i, i + 1, .Punctuation)
-            i += 1
-            after_dot = false
-            continue
-        }
-        mut j := i + 1
-        while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
-        after_dot = false
     }
-    (tokens, .Normal)
+    (tokens, next_state)
 }
 
-fn tokenize_json(line: &str) -> []Token {
+// ============================================================================
+// 4. JSON / JSONC / JSON5 Lexer
+// ============================================================================
+
+fn tokenize_json(line: &str, state: LineState) -> ([]Token, LineState) {
     mut tokens: []Token = []
     mut i := 0
+    mut next_state := LineState.Normal
+    if state == .BlockComment(1) {
+        (end_pos, rem) := scan_multiline_delim(line, 0, "/*", "*/", 1, false)
+        push_tok(&mut tokens, 0, end_pos, .Comment)
+        if rem > 0 { return (tokens, .BlockComment(1)) }
+        i = end_pos
+    }
     while i < line.len {
         b := line[i]
         if is_ws(b) { i += 1; continue }
-        if b == b'"' {
-            end_pos := scan_quoted(line, i, b'"')
+        if b == b'/' && i + 1 < line.len && line[i + 1] == b'/' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if b == b'/' && i + 1 < line.len && line[i + 1] == b'*' {
+            (end_pos, rem) := scan_multiline_delim(line, i + 2, "/*", "*/", 1, false)
+            push_tok(&mut tokens, i, end_pos, .Comment)
+            if rem > 0 { next_state = .BlockComment(1); break }
+            i = end_pos
+            continue
+        }
+        if b == b'"' || b == b'\'' {
+            end_pos := scan_quoted(line, i, b)
             next_ws := skip_ws(line, end_pos)
             kind := if next_ws < line.len && line[next_ws] == b':' { TokenKind.Property } else { TokenKind.String }
             push_tok(&mut tokens, i, end_pos, kind)
@@ -693,7 +2481,14 @@ fn tokenize_json(line: &str) -> []Token {
             mut j := i + 1
             while j < line.len && is_ident_cont(line[j]) { j += 1 }
             w := &line[i..j]
-            kind := if w == "true" || w == "false" || w == "null" { TokenKind.Constant } else { TokenKind.Normal }
+            next_ws := skip_ws(line, j)
+            kind := if next_ws < line.len && line[next_ws] == b':' {
+                TokenKind.Property
+            } else if w == "true" || w == "false" || w == "null" || w == "Infinity" || w == "NaN" {
+                TokenKind.Constant
+            } else {
+                TokenKind.Normal
+            }
             push_tok(&mut tokens, i, j, kind)
             i = j
             continue
@@ -703,21 +2498,35 @@ fn tokenize_json(line: &str) -> []Token {
             i += 1
             continue
         }
-        mut j := i + 1
-        while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
     }
-    tokens
+    (tokens, next_state)
 }
 
-fn tokenize_toml(line: &str) -> []Token {
+// ============================================================================
+// 5. YAML Lexer
+// ============================================================================
+
+fn tokenize_yaml(line: &str) -> []Token {
     mut tokens: []Token = []
     mut i := skip_ws(line, 0)
-    if i < line.len && line[i] == b'[' {
-        push_tok(&mut tokens, i, line.len, .Type)
-        return tokens
+    if i >= line.len { return tokens }
+
+    if starts_at(line, i, "---") || starts_at(line, i, "...") {
+        if i + 3 == line.len || is_ws(line[i + 3]) {
+            push_tok(&mut tokens, i, i + 3, .Operator)
+            i += 3
+        }
     }
+
+    // List item prefix `- `
+    if i < line.len && line[i] == b'-' && (i + 1 == line.len || is_ws(line[i + 1])) {
+        push_tok(&mut tokens, i, i + 1, .Operator)
+        i = skip_ws(line, i + 1)
+    }
+
     while i < line.len {
         b := line[i]
         if is_ws(b) { i += 1; continue }
@@ -726,8 +2535,122 @@ fn tokenize_toml(line: &str) -> []Token {
             break
         }
         if b == b'"' || b == b'\'' {
-            end_pos := scan_quoted(line, i, b)
+            ep := scan_quoted(line, i, b)
+            next_ws := skip_ws(line, ep)
+            kind := if next_ws < line.len && line[next_ws] == b':' { TokenKind.Property } else { TokenKind.String }
+            push_tok(&mut tokens, i, ep, kind)
+            i = ep
+            continue
+        }
+        if b == b'&' || b == b'*' || b == b'!' {
+            mut j := i + 1
+            while j < line.len && !is_ws(line[j]) && line[j] != b',' && line[j] != b']' && line[j] != b'}' {
+                j += 1
+            }
+            kind := if b == b'!' { TokenKind.Type } else { TokenKind.Attribute }
+            push_tok(&mut tokens, i, j, kind)
+            i = j
+            continue
+        }
+        if (b == b'|' || b == b'>') && (i + 1 == line.len || line[i + 1] == b'-' || line[i + 1] == b'+' || is_ws(line[i + 1])) {
+            mut j := i + 1
+            if j < line.len && (line[j] == b'-' || line[j] == b'+') { j += 1 }
+            push_tok(&mut tokens, i, j, .Operator)
+            i = j
+            continue
+        }
+        if is_digit(b) || (b == b'-' && i + 1 < line.len && is_digit(line[i + 1])) {
+            start := if b == b'-' { i + 1 } else { i }
+            ep := scan_number(line, start)
+            push_tok(&mut tokens, i, ep, .Number)
+            i = ep
+            continue
+        }
+        if is_ident_start(b) || b == b'.' || b == b'/' || b == b'~' {
+            mut j := i + 1
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-' || line[j] == b'.' || line[j] == b'/') {
+                j += 1
+            }
+            next_ws := skip_ws(line, j)
+            w := lower_ascii(&line[i..j])
+            kind := if next_ws < line.len && line[next_ws] == b':' && (next_ws + 1 == line.len || is_ws(line[next_ws + 1])) {
+                TokenKind.Property
+            } else if w == "true" || w == "false" || w == "null" || w == "yes" || w == "no" || w == "on" || w == "off" || w == "~" {
+                TokenKind.Constant
+            } else {
+                TokenKind.Normal
+            }
+            push_tok(&mut tokens, i, j, kind)
+            i = j
+            continue
+        }
+        if is_punct_byte(b) || b == b':' {
+            push_tok(&mut tokens, i, i + 1, .Punctuation)
+            i += 1
+            continue
+        }
+        j := advance_utf8(line, i)
+        push_tok(&mut tokens, i, j, .Normal)
+        i = j
+    }
+    tokens
+}
+
+// ============================================================================
+// 6. TOML Lexer
+// ============================================================================
+
+fn tokenize_toml(line: &str, state: LineState) -> ([]Token, LineState) {
+    mut tokens: []Token = []
+    mut i := 0
+    mut next_state := LineState.Normal
+    if state == .TripleQuote {
+        (end_pos, still_open) := scan_triple_quote(line, 0, b'"')
+        push_tok(&mut tokens, 0, end_pos, .String)
+        if still_open { return (tokens, .TripleQuote) }
+        i = end_pos
+    } else if state == .TripleSingleQuote {
+        (end_pos, still_open) := scan_triple_quote(line, 0, b'\'')
+        push_tok(&mut tokens, 0, end_pos, .String)
+        if still_open { return (tokens, .TripleSingleQuote) }
+        i = end_pos
+    }
+    ws := skip_ws(line, i)
+    if i == 0 && ws < line.len && line[ws] == b'[' {
+        // Table header `[section]` up to `#` comment if any
+        mut end_h := ws
+        while end_h < line.len && line[end_h] != b'#' { end_h += 1 }
+        push_tok(&mut tokens, ws, end_h, .Type)
+        if end_h < line.len { push_tok(&mut tokens, end_h, line.len, .Comment) }
+        return (tokens, .Normal)
+    }
+    i = ws
+    while i < line.len {
+        b := line[i]
+        if is_ws(b) { i += 1; continue }
+        if b == b'#' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if b == b'"' && i + 2 < line.len && line[i + 1] == b'"' && line[i + 2] == b'"' {
+            (end_pos, still_open) := scan_triple_quote(line, i + 3, b'"')
             push_tok(&mut tokens, i, end_pos, .String)
+            if still_open { next_state = .TripleQuote; break }
+            i = end_pos
+            continue
+        }
+        if b == b'\'' && i + 2 < line.len && line[i + 1] == b'\'' && line[i + 2] == b'\'' {
+            (end_pos, still_open) := scan_triple_quote(line, i + 3, b'\'')
+            push_tok(&mut tokens, i, end_pos, .String)
+            if still_open { next_state = .TripleSingleQuote; break }
+            i = end_pos
+            continue
+        }
+        if b == b'"' || b == b'\'' {
+            end_pos := scan_quoted(line, i, b)
+            next_ws := skip_ws(line, end_pos)
+            kind := if next_ws < line.len && line[next_ws] == b'=' { TokenKind.Property } else { TokenKind.String }
+            push_tok(&mut tokens, i, end_pos, kind)
             i = end_pos
             continue
         }
@@ -742,7 +2665,7 @@ fn tokenize_toml(line: &str) -> []Token {
             while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
             w := &line[i..j]
             next_ws := skip_ws(line, j)
-            kind := if next_ws < line.len && line[next_ws] == b'=' { TokenKind.Property }
+            kind := if next_ws < line.len && (line[next_ws] == b'=' || line[next_ws] == b'.') { TokenKind.Property }
             else if w == "true" || w == "false" { TokenKind.Constant }
             else { TokenKind.Normal }
             push_tok(&mut tokens, i, j, kind)
@@ -759,52 +2682,234 @@ fn tokenize_toml(line: &str) -> []Token {
             i += 1
             continue
         }
-        mut j := i + 1
-        while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+        j := advance_utf8(line, i)
+        push_tok(&mut tokens, i, j, .Normal)
+        i = j
+    }
+    (tokens, next_state)
+}
+
+// ============================================================================
+// 7. INI / .env / Config Lexer
+// ============================================================================
+
+fn tokenize_ini(line: &str) -> []Token {
+    mut tokens: []Token = []
+    mut i := skip_ws(line, 0)
+    if i >= line.len { return tokens }
+    if line[i] == b'#' || line[i] == b';' {
+        push_tok(&mut tokens, i, line.len, .Comment)
+        return tokens
+    }
+    if line[i] == b'[' {
+        push_tok(&mut tokens, i, line.len, .Type)
+        return tokens
+    }
+    // Check for `key = value` or `key: value`
+    mut eq := -1
+    mut k := i
+    while k < line.len {
+        if line[k] == b'=' || line[k] == b':' { eq = k; break }
+        if line[k] == b'"' || line[k] == b'\'' { break }
+        k += 1
+    }
+    if eq > i {
+        mut key_end := eq
+        while key_end > i && is_ws(line[key_end - 1]) { key_end -= 1 }
+        push_tok(&mut tokens, i, key_end, .Property)
+        push_tok(&mut tokens, eq, eq + 1, .Operator)
+        i = eq + 1
+    }
+    while i < line.len {
+        b := line[i]
+        if is_ws(b) { i += 1; continue }
+        if b == b'#' || b == b';' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if b == b'"' || b == b'\'' {
+            ep := scan_quoted(line, i, b)
+            push_tok(&mut tokens, i, ep, .String)
+            i = ep
+            continue
+        }
+        if is_digit(b) {
+            ep := scan_number(line, i)
+            push_tok(&mut tokens, i, ep, .Number)
+            i = ep
+            continue
+        }
+        if is_ident_start(b) {
+            mut j := i + 1
+            while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
+            w := lower_ascii(&line[i..j])
+            kind := if w == "true" || w == "false" || w == "yes" || w == "no" || w == "on" || w == "off" {
+                TokenKind.Constant
+            } else {
+                TokenKind.Normal
+            }
+            push_tok(&mut tokens, i, j, kind)
+            i = j
+            continue
+        }
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
     }
     tokens
 }
 
-fn tokenize_markdown(line: &str) -> []Token {
+// ============================================================================
+// 8. Markdown Lexer (with embedded fenced code block language highlighting!)
+// ============================================================================
+
+fn tokenize_markdown(reg: &SyntaxRegistry, line: &str, state: LineState) -> ([]Token, LineState) {
     mut tokens: []Token = []
     ws := skip_ws(line, 0)
+
+    // Inside a fenced code block: highlight with the embedded language!
+    match state {
+        .CodeFence(inner_idx) => {
+            if ws + 2 < line.len && ((line[ws] == b'`' && line[ws + 1] == b'`' && line[ws + 2] == b'`') || (line[ws] == b'~' && line[ws + 1] == b'~' && line[ws + 2] == b'~')) {
+                push_tok(&mut tokens, ws, line.len, .Attribute)
+                return (tokens, .Normal)
+            }
+            if inner_idx > 0 && inner_idx < reg.specs.len {
+                (inner_toks, _) := reg.tokenize_line_by_idx(inner_idx, line, .Normal)
+                return (inner_toks, .CodeFence(inner_idx))
+            }
+            push_tok(&mut tokens, 0, line.len, .String)
+            return (tokens, .CodeFence(0))
+        },
+        _ => {},
+    }
+
+    // Fenced code block start ```lang or ~~~lang
+    if ws + 2 < line.len && ((line[ws] == b'`' && line[ws + 1] == b'`' && line[ws + 2] == b'`') || (line[ws] == b'~' && line[ws + 1] == b'~' && line[ws + 2] == b'~')) {
+        push_tok(&mut tokens, ws, line.len, .Attribute)
+        mut p := ws + 3
+        while p < line.len && (line[p] == b'`' || line[p] == b'~' || is_ws(line[p])) { p += 1 }
+        mut e := p
+        while e < line.len && !is_ws(line[e]) && line[e] != b'{' && line[e] != b',' { e += 1 }
+        mut inner_idx := 0
+        if e > p {
+            fence_lang := &line[p..e]
+            if .Some(resolved) := reg.resolve_lang(fence_lang) {
+                inner_idx = reg.index_of(resolved.as_str())
+                if inner_idx == reg.index_of("markdown") { inner_idx = 0 }
+            }
+        }
+        return (tokens, .CodeFence(inner_idx))
+    }
+
+    // Headings
     if ws < line.len && line[ws] == b'#' {
         push_tok(&mut tokens, ws, line.len, .Keyword)
-        return tokens
+        return (tokens, .Normal)
     }
-    if ws + 2 < line.len && line[ws] == b'`' && line[ws + 1] == b'`' && line[ws + 2] == b'`' {
-        push_tok(&mut tokens, ws, line.len, .Attribute)
-        return tokens
-    }
+    // Blockquotes
     if ws < line.len && line[ws] == b'>' {
         push_tok(&mut tokens, ws, line.len, .Comment)
-        return tokens
+        return (tokens, .Normal)
     }
+    // Horizontal rule --- / ***
+    if ws + 2 < line.len && (line[ws] == b'-' || line[ws] == b'*' || line[ws] == b'_') {
+        ch := line[ws]
+        mut all_same := true
+        mut cnt := 0
+        for k in ws..line.len {
+            if line[k] == ch { cnt += 1 }
+            else if !is_ws(line[k]) { all_same = false; break }
+        }
+        if all_same && cnt >= 3 {
+            push_tok(&mut tokens, ws, line.len, .Punctuation)
+            return (tokens, .Normal)
+        }
+    }
+
     mut i := ws
     if i < line.len && (line[i] == b'-' || line[i] == b'*' || line[i] == b'+') && (i + 1 >= line.len || line[i + 1] == b' ') {
         push_tok(&mut tokens, i, i + 1, .Operator)
         i += 1
     }
     while i < line.len {
-        if line[i] == b'`' {
+        b := line[i]
+        if b == b'`' {
             end_pos := scan_quoted(line, i, b'`')
             push_tok(&mut tokens, i, end_pos, .String)
             i = end_pos
             continue
         }
-        mut j := i + 1
-        while j < line.len && line[j] != b'`' { j += 1 }
+        // **bold**
+        if b == b'*' && i + 1 < line.len && line[i + 1] == b'*' {
+            mut j := i + 2
+            while j + 1 < line.len && !(line[j] == b'*' && line[j + 1] == b'*') { j += 1 }
+            if j + 1 < line.len {
+                push_tok(&mut tokens, i, j + 2, .Constant)
+                i = j + 2
+                continue
+            }
+        }
+        // [label](url)
+        if b == b'[' {
+            mut j := i + 1
+            while j < line.len && line[j] != b']' { j += 1 }
+            if j < line.len && j + 1 < line.len && line[j + 1] == b'(' {
+                mut k := j + 2
+                while k < line.len && line[k] != b')' { k += 1 }
+                if k < line.len {
+                    push_tok(&mut tokens, i, j + 1, .Function)
+                    push_tok(&mut tokens, j + 1, k + 1, .Type)
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
     }
-    tokens
+    (tokens, .Normal)
 }
 
-fn tokenize_shell(line: &str) -> []Token {
+// ============================================================================
+// 9. Makefile Lexer
+// ============================================================================
+
+fn tokenize_makefile(spec: &LangSpec, line: &str) -> []Token {
     mut tokens: []Token = []
+    if line.len == 0 { return tokens }
     mut i := 0
+    // Target definition at column 0 (not starting with tab/space)
+    if !is_ws(line[0]) && line[0] != b'#' {
+        mut colon := -1
+        mut eq := -1
+        for k in 0..line.len {
+            if line[k] == b'#' { break }
+            if line[k] == b'=' && eq < 0 { eq = k }
+            if line[k] == b':' && colon < 0 {
+                if k + 1 < line.len && line[k + 1] == b'=' { eq = k; break }
+                colon = k
+                break
+            }
+        }
+        if colon > 0 && eq < 0 {
+            kind := if line[0] == b'.' { TokenKind.Attribute } else { TokenKind.Function }
+            push_tok(&mut tokens, 0, colon, kind)
+            push_tok(&mut tokens, colon, colon + 1, .Operator)
+            i = colon + 1
+        } else if eq > 0 {
+            mut kend := eq
+            if kend > 0 && (line[kend - 1] == b':' || line[kend - 1] == b'+' || line[kend - 1] == b'?') {
+                kend -= 1
+            }
+            mut op_start := kend
+            while kend > 0 && is_ws(line[kend - 1]) { kend -= 1 }
+            push_tok(&mut tokens, 0, kend, .Property)
+            push_tok(&mut tokens, op_start, eq + 1, .Operator)
+            i = eq + 1
+        }
+    }
     while i < line.len {
         b := line[i]
         if is_ws(b) { i += 1; continue }
@@ -813,58 +2918,113 @@ fn tokenize_shell(line: &str) -> []Token {
             break
         }
         if b == b'"' || b == b'\'' {
-            end_pos := scan_quoted(line, i, b)
-            push_tok(&mut tokens, i, end_pos, .String)
-            i = end_pos
+            ep := scan_quoted(line, i, b)
+            push_tok(&mut tokens, i, ep, .String)
+            i = ep
             continue
         }
         if b == b'$' {
             mut j := i + 1
-            if j < line.len && line[j] == b'{' {
-                while j < line.len && line[j] != b'}' { j += 1 }
+            if j < line.len && (line[j] == b'(' || line[j] == b'{') {
+                close_b := if line[j] == b'(' { b')' } else { b'}' }
+                while j < line.len && line[j] != close_b { j += 1 }
                 if j < line.len { j += 1 }
-            } else {
-                while j < line.len && is_ident_cont(line[j]) { j += 1 }
+            } else if j < line.len {
+                j += 1
             }
             push_tok(&mut tokens, i, j, .Constant)
             i = j
             continue
         }
-        if is_digit(b) {
-            end_pos := scan_number(line, i)
-            push_tok(&mut tokens, i, end_pos, .Number)
-            i = end_pos
-            continue
-        }
-        if is_ident_start(b) {
+        if is_ident_start(b) || b == b'-' {
             mut j := i + 1
             while j < line.len && (is_ident_cont(line[j]) || line[j] == b'-') { j += 1 }
-            kind := classify_word(.Shell, &line[i..j], false, false)
+            w := &line[i..j]
+            kind := if spec.control.contains(w.str()) { TokenKind.Control }
+            else if spec.keywords.contains(w.str()) { TokenKind.Keyword }
+            else { TokenKind.Normal }
             push_tok(&mut tokens, i, j, kind)
             i = j
             continue
         }
-        if is_op_byte(b) {
-            push_tok(&mut tokens, i, i + 1, .Operator)
-            i += 1
-            continue
-        }
-        mut j := i + 1
-        while j < line.len && line[j] >= 128 && line[j] <= 191 { j += 1 }
+        j := advance_utf8(line, i)
         push_tok(&mut tokens, i, j, .Normal)
         i = j
     }
     tokens
 }
 
-pub fn tokenize_line(lang: Lang, line: &str, state: LineState) -> ([]Token, LineState) {
-    match lang {
-        .Plain => ([], .Normal),
-        .Dunder | .Rust | .C | .TypeScript | .Go => tokenize_c_style(lang, line, state),
-        .Python => tokenize_python(line, state),
-        .Json => (tokenize_json(line), .Normal),
-        .Toml => (tokenize_toml(line), .Normal),
-        .Markdown => (tokenize_markdown(line), .Normal),
-        .Shell => (tokenize_shell(line), .Normal),
+// ============================================================================
+// 10. Diff / Patch Lexer
+// ============================================================================
+
+fn tokenize_diff(line: &str) -> []Token {
+    mut tokens: []Token = []
+    if line.len == 0 { return tokens }
+    if starts_at(line, 0, "diff ") || starts_at(line, 0, "index ") || starts_at(line, 0, "new file") || starts_at(line, 0, "deleted file") {
+        push_tok(&mut tokens, 0, line.len, .Keyword)
+    } else if starts_at(line, 0, "--- ") || starts_at(line, 0, "+++ ") {
+        push_tok(&mut tokens, 0, line.len, .Function)
+    } else if starts_at(line, 0, "@@") {
+        push_tok(&mut tokens, 0, line.len, .Attribute)
+    } else if line[0] == b'+' {
+        push_tok(&mut tokens, 0, line.len, .String)
+    } else if line[0] == b'-' {
+        push_tok(&mut tokens, 0, line.len, .Control)
     }
+    tokens
+}
+
+// ============================================================================
+// 11. LaTeX Lexer
+// ============================================================================
+
+fn tokenize_latex(spec: &LangSpec, line: &str) -> []Token {
+    mut tokens: []Token = []
+    mut i := 0
+    while i < line.len {
+        b := line[i]
+        if b == b'%' {
+            push_tok(&mut tokens, i, line.len, .Comment)
+            break
+        }
+        if b == b'\\' {
+            mut j := i + 1
+            if j < line.len && is_ident_start(line[j]) {
+                while j < line.len && (is_ident_cont(line[j]) || line[j] == b'*') { j += 1 }
+                cmd := &line[(i + 1)..j]
+                kind := if spec.keywords.contains(cmd.str()) { TokenKind.Keyword } else { TokenKind.Function }
+                push_tok(&mut tokens, i, j, kind)
+            } else if j < line.len {
+                j += 1
+                push_tok(&mut tokens, i, j, .Operator)
+            } else {
+                push_tok(&mut tokens, i, j, .Operator)
+            }
+            i = j
+            continue
+        }
+        if b == b'$' {
+            mut j := i + 1
+            if j < line.len && line[j] == b'$' { j += 1 }
+            while j < line.len && line[j] != b'$' {
+                if line[j] == b'\\' && j + 1 < line.len { j += 2; continue }
+                j += 1
+            }
+            if j < line.len { j += 1 }
+            if j < line.len && line[j] == b'$' { j += 1 }
+            push_tok(&mut tokens, i, j, .Variant)
+            i = j
+            continue
+        }
+        if b == b'{' || b == b'}' || b == b'[' || b == b']' {
+            push_tok(&mut tokens, i, i + 1, .Punctuation)
+            i += 1
+            continue
+        }
+        j := advance_utf8(line, i)
+        push_tok(&mut tokens, i, j, .Normal)
+        i = j
+    }
+    tokens
 }

@@ -1,8 +1,12 @@
 capability filesystem, process
 
+import .agent as agent
+import .highlight as hl
 import .image as img
 import .layout as layout
+import .lsp as lsp
 import .theme as theme
+import std.bytes as bytes
 import std.fs as fs
 import std.json as json
 import std.path as path
@@ -57,6 +61,55 @@ pub fn cursor_mode_name(m: CursorMode) -> string {
     }
 }
 
+@derive(Eq)
+pub enum InlayHintStyle {
+    Pill,
+    Ghost,
+    Plain,
+}
+
+pub fn parse_inlay_hint_style(s: &str) -> Option<InlayHintStyle> {
+    if s == "pill" || s == "badge" || s == "box" { return .Some(.Pill) }
+    if s == "ghost" || s == "italic" || s == "subtle" { return .Some(.Ghost) }
+    if s == "plain" || s == "dim" { return .Some(.Plain) }
+    .None
+}
+
+pub fn inlay_hint_style_name(s: InlayHintStyle) -> string {
+    match s {
+        .Pill => "pill",
+        .Ghost => "ghost",
+        .Plain => "plain",
+    }
+}
+
+@derive(Eq)
+pub struct InlayHintConfig {
+    enabled: bool,
+    types: bool,
+    parameters: bool,
+    other: bool,
+    in_insert: bool,
+    padding: bool,
+    max_length: i32,
+    style: InlayHintStyle,
+}
+
+impl InlayHintConfig {
+    pub fn defaults() -> InlayHintConfig {
+        InlayHintConfig {
+            enabled: true,
+            types: true,
+            parameters: true,
+            other: true,
+            in_insert: true,
+            padding: true,
+            max_length: 32,
+            style: .Pill,
+        }
+    }
+}
+
 pub struct Config {
     keymap: string,
     theme: string,
@@ -70,6 +123,55 @@ pub struct Config {
     indent_guides: bool,
     auto_pairs: bool,
     lsp: bool,
+    lsp_servers: []lsp.LspServerOverride,
+    inlay_hints: InlayHintConfig,
+    agent: agent.AgentConfig,
+    syntax: hl.SyntaxConfig,
+}
+
+fn toml_escape_str(s: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len + 8)
+    for b in s.bytes() {
+        if b == b'\\' {
+            out.push(b'\\')
+            out.push(b'\\')
+        } else if b == b'"' {
+            out.push(b'\\')
+            out.push(b'"')
+        } else if b == b'\n' {
+            out.push(b'\\')
+            out.push(b'n')
+        } else if b == b'\r' {
+            out.push(b'\\')
+            out.push(b'r')
+        } else if b == b'\t' {
+            out.push(b'\\')
+            out.push(b't')
+        } else {
+            out.push(b)
+        }
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn toml_key_fmt(k: &str) -> string {
+    if k.len == 0 { return "\"\"" }
+    mut bare := true
+    for b in k.bytes() {
+        ok := (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+        if !ok { bare = false; break }
+    }
+    if bare { k.str() } else { f"\"{toml_escape_str(k)}\"" }
+}
+
+fn toml_str_array(xs: &[]string) -> string {
+    mut out := "["
+    for i in 0..xs.len {
+        if i > 0 { out += ", " }
+        out += f"\"{toml_escape_str(xs[i].as_str())}\""
+    }
+    out + "]"
 }
 
 impl Config {
@@ -87,6 +189,10 @@ impl Config {
             indent_guides: true,
             auto_pairs: true,
             lsp: true,
+            lsp_servers: [],
+            inlay_hints: InlayHintConfig::defaults(),
+            agent: agent.AgentConfig::defaults(),
+            syntax: hl.SyntaxConfig::defaults(),
         }
     }
 
@@ -100,7 +206,108 @@ impl Config {
         ig_s := if self.indent_guides { "true" } else { "false" }
         ap_s := if self.auto_pairs { "true" } else { "false" }
         lsp_s := if self.lsp { "true" } else { "false" }
-        f"keymap = \"{self.keymap}\"\ntheme = \"{self.theme}\"\ntab_width = {self.tab_width}\nline_numbers = {ln_s}\nrelative_numbers = {rel_s}\nligatures = \"{lig}\"\ncursor = \"{cur}\"\nkeyboard_layout = \"{klay}\"\nimages = \"{imode}\"\nindent_guides = {ig_s}\nauto_pairs = {ap_s}\nlsp = {lsp_s}\n"
+        ih := self.inlay_hints
+        ih_en := if ih.enabled { "true" } else { "false" }
+        ih_ty := if ih.types { "true" } else { "false" }
+        ih_pa := if ih.parameters { "true" } else { "false" }
+        ih_ot := if ih.other { "true" } else { "false" }
+        ih_ins := if ih.in_insert { "true" } else { "false" }
+        ih_pad := if ih.padding { "true" } else { "false" }
+        ih_st := inlay_hint_style_name(ih.style)
+        ag_prov := toml_escape_str(self.agent.provider.as_str())
+        ag_cmd := toml_escape_str(self.agent.command.as_str())
+        ag_mod := toml_escape_str(self.agent.model.as_str())
+        ag_sf := if self.agent.strip_fences { "true" } else { "false" }
+        mut out := f"keymap = \"{self.keymap}\"\ntheme = \"{self.theme}\"\ntab_width = {self.tab_width}\nline_numbers = {ln_s}\nrelative_numbers = {rel_s}\nligatures = \"{lig}\"\ncursor = \"{cur}\"\nkeyboard_layout = \"{klay}\"\nimages = \"{imode}\"\nindent_guides = {ig_s}\nauto_pairs = {ap_s}\n"
+        if self.lsp_servers.len == 0 {
+            out += f"lsp = {lsp_s}\n"
+        }
+        out += f"\n[inlay_hints]\nenabled = {ih_en}\ntypes = {ih_ty}\nparameters = {ih_pa}\nother = {ih_ot}\nin_insert = {ih_ins}\npadding = {ih_pad}\nmax_length = {ih.max_length}\nstyle = \"{ih_st}\"\n\n[agent]\nprovider = \"{ag_prov}\"\ncommand = \"{ag_cmd}\"\nmodel = \"{ag_mod}\"\ntimeout_secs = {self.agent.timeout_secs}\ncontext_lines = {self.agent.context_lines}\nstrip_fences = {ag_sf}\n"
+        if self.lsp_servers.len > 0 {
+            out += f"\n[lsp]\nenabled = {lsp_s}\n\n[lsp.servers]\n"
+            for srv in &self.lsp_servers {
+                kf := toml_key_fmt(srv.lang.as_str())
+                vf := toml_escape_str(srv.command.as_str())
+                out += f"{kf} = \"{vf}\"\n"
+            }
+        }
+        if self.agent.presets.len > 0 {
+            out += "\n[agent.presets]\n"
+            for p in &self.agent.presets {
+                kf := toml_key_fmt(p.name.as_str())
+                vf := toml_escape_str(p.command.as_str())
+                out += f"{kf} = \"{vf}\"\n"
+            }
+        }
+        syn_en := if self.syntax.enabled { "true" } else { "false" }
+        syn_bk := if self.syntax.bold_keywords { "true" } else { "false" }
+        syn_ic := if self.syntax.italic_comments { "true" } else { "false" }
+        syn_ik := if self.syntax.italic_keywords { "true" } else { "false" }
+        out += f"\n[syntax]\nenabled = {syn_en}\nbold_keywords = {syn_bk}\nitalic_comments = {syn_ic}\nitalic_keywords = {syn_ik}\n"
+        if self.syntax.syntax_dir.len > 0 {
+            sd := toml_escape_str(self.syntax.syntax_dir.as_str())
+            out += f"syntax_dir = \"{sd}\"\n"
+        }
+        if self.syntax.extensions.len > 0 {
+            out += "\n[syntax.extensions]\n"
+            for m in &self.syntax.extensions {
+                kf := toml_key_fmt(m.key.as_str())
+                vf := toml_escape_str(m.lang.as_str())
+                out += f"{kf} = \"{vf}\"\n"
+            }
+        }
+        if self.syntax.filenames.len > 0 {
+            out += "\n[syntax.filenames]\n"
+            for m in &self.syntax.filenames {
+                kf := toml_key_fmt(m.key.as_str())
+                vf := toml_escape_str(m.lang.as_str())
+                out += f"{kf} = \"{vf}\"\n"
+            }
+        }
+        if self.syntax.styles.len > 0 {
+            out += "\n[syntax.styles]\n"
+            for s in &self.syntax.styles {
+                kf := toml_key_fmt(s.token.as_str())
+                vf := toml_escape_str(s.spec.as_str())
+                out += f"{kf} = \"{vf}\"\n"
+            }
+        }
+        for l in &self.syntax.languages {
+            if l.id.len == 0 { continue }
+            lk := toml_key_fmt(l.id.as_str())
+            out += f"\n[syntax.languages.{lk}]\n"
+            if l.name.len > 0 { out += f"name = \"{toml_escape_str(l.name.as_str())}\"\n" }
+            if l.extends.len > 0 { out += f"extends = \"{toml_escape_str(l.extends.as_str())}\"\n" }
+            if l.lexer.len > 0 { out += f"lexer = \"{toml_escape_str(l.lexer.as_str())}\"\n" }
+            if l.lsp_id.len > 0 { out += f"lsp_id = \"{toml_escape_str(l.lsp_id.as_str())}\"\n" }
+            if l.lsp_server.len > 0 { out += f"lsp = \"{toml_escape_str(l.lsp_server.as_str())}\"\n" }
+            if l.aliases.len > 0 { out += f"aliases = {toml_str_array(&l.aliases)}\n" }
+            if l.extensions.len > 0 { out += f"extensions = {toml_str_array(&l.extensions)}\n" }
+            if l.filenames.len > 0 { out += f"filenames = {toml_str_array(&l.filenames)}\n" }
+            if l.shebangs.len > 0 { out += f"shebangs = {toml_str_array(&l.shebangs)}\n" }
+            if l.line_comment.len > 0 { out += f"comment = \"{toml_escape_str(l.line_comment.as_str())}\"\n" }
+            if l.block_start.len > 0 && l.block_end.len > 0 {
+                out += f"block_comment = [\"{toml_escape_str(l.block_start.as_str())}\", \"{toml_escape_str(l.block_end.as_str())}\"]\n"
+            }
+            if l.nested_block { out += "nested_block = true\n" }
+            if l.case_insensitive { out += "case_insensitive = true\n" }
+            if l.preprocessor { out += "preprocessor = true\n" }
+            if l.dash_in_ident { out += "dash_in_ident = true\n" }
+            if l.triple_dq { out += "triple_dq = true\n" }
+            if l.triple_sq { out += "triple_sq = true\n" }
+            if l.backtick_ml { out += "backtick_ml = true\n" }
+            if l.raw_hash { out += "raw_hash = true\n" }
+            if !l.upper_type { out += "upper_type = false\n" }
+            if !l.caps_const { out += "caps_const = false\n" }
+            if l.string_prefixes.len > 0 { out += f"string_prefixes = {toml_str_array(&l.string_prefixes)}\n" }
+            if l.attr_prefixes.len > 0 { out += f"attr_prefixes = {toml_str_array(&l.attr_prefixes)}\n" }
+            if l.var_prefixes.len > 0 { out += f"var_prefixes = {toml_str_array(&l.var_prefixes)}\n" }
+            if l.keywords.len > 0 { out += f"keywords = {toml_str_array(&l.keywords)}\n" }
+            if l.control.len > 0 { out += f"control = {toml_str_array(&l.control)}\n" }
+            if l.types.len > 0 { out += f"types = {toml_str_array(&l.types)}\n" }
+            if l.constants.len > 0 { out += f"constants = {toml_str_array(&l.constants)}\n" }
+        }
+        out
     }
 }
 
@@ -162,11 +369,180 @@ pub fn parse_toml(src: &str) -> Config {
     }
     if .Some(lp) := doc.get_bool(root, "lsp") {
         cfg.lsp = lp
+    } else {
+        lsp_tbl := doc.field(root, "lsp")
+        if lsp_tbl >= 0 && doc.kind(lsp_tbl) == .Object {
+            if .Some(v) := doc.get_bool(lsp_tbl, "enabled") { cfg.lsp = v }
+            srv_tbl := doc.field(lsp_tbl, "servers")
+            if srv_tbl >= 0 && doc.kind(srv_tbl) == .Object {
+                for (mk, mv) in doc.members(srv_tbl) {
+                    if .Some(cmd_s) := doc.as_str(mv) {
+                        if mk.len > 0 && cmd_s.len > 0 {
+                            mut lcfg := lsp.LspConfig { enabled: cfg.lsp, servers: move cfg.lsp_servers }
+                            lcfg.set_server(mk.clone(), cmd_s)
+                            cfg.lsp_servers = move lcfg.servers
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if .Some(ih_b) := doc.get_bool(root, "inlay_hints") {
+        cfg.inlay_hints.enabled = ih_b
+    } else if .Some(ih_s) := doc.get_str(root, "inlay_hints") {
+        if ih_s == "off" || ih_s == "none" || ih_s == "false" {
+            cfg.inlay_hints.enabled = false
+        } else if ih_s == "on" || ih_s == "true" {
+            cfg.inlay_hints.enabled = true
+        } else if .Some(st) := parse_inlay_hint_style(ih_s.as_str()) {
+            cfg.inlay_hints.enabled = true
+            cfg.inlay_hints.style = st
+        }
+    } else {
+        ih_tbl := doc.field(root, "inlay_hints")
+        if ih_tbl >= 0 && doc.kind(ih_tbl) == .Object {
+            if .Some(v) := doc.get_bool(ih_tbl, "enabled") { cfg.inlay_hints.enabled = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "types") { cfg.inlay_hints.types = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "parameters") { cfg.inlay_hints.parameters = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "params") { cfg.inlay_hints.parameters = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "other") { cfg.inlay_hints.other = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "in_insert") { cfg.inlay_hints.in_insert = v }
+            if .Some(v) := doc.get_bool(ih_tbl, "padding") { cfg.inlay_hints.padding = v }
+            if .Some(ml) := doc.get_i32(ih_tbl, "max_length") {
+                if ml >= 0 && ml <= 200 { cfg.inlay_hints.max_length = ml }
+            }
+            if .Some(ml) := doc.get_i32(ih_tbl, "max_len") {
+                if ml >= 0 && ml <= 200 { cfg.inlay_hints.max_length = ml }
+            }
+            if .Some(st_s) := doc.get_str(ih_tbl, "style") {
+                if .Some(st) := parse_inlay_hint_style(st_s.as_str()) {
+                    cfg.inlay_hints.style = st
+                }
+            }
+        }
+    }
+    if .Some(v) := doc.get_bool(root, "inlay_hint_types") { cfg.inlay_hints.types = v }
+    if .Some(v) := doc.get_bool(root, "inlay_hint_parameters") { cfg.inlay_hints.parameters = v }
+    if .Some(v) := doc.get_bool(root, "inlay_hint_other") { cfg.inlay_hints.other = v }
+    if .Some(v) := doc.get_bool(root, "inlay_hints_in_insert") { cfg.inlay_hints.in_insert = v }
+    if .Some(v) := doc.get_bool(root, "inlay_hint_padding") { cfg.inlay_hints.padding = v }
+    if .Some(ml) := doc.get_i32(root, "inlay_hint_max_length") {
+        if ml >= 0 && ml <= 200 { cfg.inlay_hints.max_length = ml }
+    }
+    if .Some(ml) := doc.get_i32(root, "inlay_hint_max_len") {
+        if ml >= 0 && ml <= 200 { cfg.inlay_hints.max_length = ml }
+    }
+    if .Some(st_s) := doc.get_str(root, "inlay_hint_style") {
+        if .Some(st) := parse_inlay_hint_style(st_s.as_str()) {
+            cfg.inlay_hints.style = st
+        }
+    }
+    if .Some(ag_s) := doc.get_str(root, "agent") {
+        if ag_s.len > 0 { cfg.agent.provider = ag_s }
+    } else {
+        ag_tbl := doc.field(root, "agent")
+        if ag_tbl >= 0 && doc.kind(ag_tbl) == .Object {
+            if .Some(v) := doc.get_str(ag_tbl, "provider") {
+                if v.len > 0 { cfg.agent.provider = v }
+            }
+            if .Some(v) := doc.get_str(ag_tbl, "command") {
+                cfg.agent.command = v
+            }
+            if .Some(v) := doc.get_str(ag_tbl, "cmd") {
+                cfg.agent.command = v
+            }
+            if .Some(v) := doc.get_str(ag_tbl, "model") {
+                cfg.agent.model = v
+            }
+            if .Some(v) := doc.get_i32(ag_tbl, "timeout_secs") {
+                if v >= 0 && v <= 600 { cfg.agent.timeout_secs = v }
+            }
+            if .Some(v) := doc.get_i32(ag_tbl, "timeout") {
+                if v >= 0 && v <= 600 { cfg.agent.timeout_secs = v }
+            }
+            if .Some(v) := doc.get_i32(ag_tbl, "context_lines") {
+                if v >= 0 && v <= 500 { cfg.agent.context_lines = v }
+            }
+            if .Some(v) := doc.get_bool(ag_tbl, "strip_fences") {
+                cfg.agent.strip_fences = v
+            }
+            pr_tbl := doc.field(ag_tbl, "presets")
+            if pr_tbl >= 0 && doc.kind(pr_tbl) == .Object {
+                for (mk, mv) in doc.members(pr_tbl) {
+                    if .Some(cmd_s) := doc.as_str(mv) {
+                        if mk.len > 0 && cmd_s.len > 0 {
+                            cfg.agent.set_custom_preset(mk.clone(), cmd_s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if .Some(v) := doc.get_str(root, "agent_command") {
+        cfg.agent.command = v
+    }
+    if .Some(v) := doc.get_str(root, "agent_model") {
+        cfg.agent.model = v
+    }
+    if .Some(syn_b) := doc.get_bool(root, "syntax") {
+        cfg.syntax.enabled = syn_b
+    } else if .Some(syn_s) := doc.get_str(root, "syntax") {
+        if syn_s == "off" || syn_s == "none" || syn_s == "false" {
+            cfg.syntax.enabled = false
+        } else if syn_s == "on" || syn_s == "true" {
+            cfg.syntax.enabled = true
+        }
+    } else {
+        syn_tbl := doc.field(root, "syntax")
+        if syn_tbl >= 0 && doc.kind(syn_tbl) == .Object {
+            if .Some(v) := doc.get_bool(syn_tbl, "enabled") { cfg.syntax.enabled = v }
+            if .Some(v) := doc.get_bool(syn_tbl, "bold_keywords") { cfg.syntax.bold_keywords = v }
+            if .Some(v) := doc.get_bool(syn_tbl, "italic_comments") { cfg.syntax.italic_comments = v }
+            if .Some(v) := doc.get_bool(syn_tbl, "italic_keywords") { cfg.syntax.italic_keywords = v }
+            if .Some(v) := doc.get_str(syn_tbl, "syntax_dir") { cfg.syntax.syntax_dir = v }
+            if .Some(v) := doc.get_str(syn_tbl, "dir") { cfg.syntax.syntax_dir = v }
+
+            ext_tbl := doc.field(syn_tbl, "extensions")
+            if ext_tbl >= 0 && doc.kind(ext_tbl) == .Object {
+                for (mk, mv) in doc.members(ext_tbl) {
+                    if .Some(lv) := doc.as_str(mv) {
+                        cfg.syntax.set_extension(mk.clone(), lv)
+                    }
+                }
+            }
+            fn_tbl := doc.field(syn_tbl, "filenames")
+            if fn_tbl >= 0 && doc.kind(fn_tbl) == .Object {
+                for (mk, mv) in doc.members(fn_tbl) {
+                    if .Some(lv) := doc.as_str(mv) {
+                        cfg.syntax.set_filename(mk.clone(), lv)
+                    }
+                }
+            }
+            st_tbl := doc.field(syn_tbl, "styles")
+            if st_tbl >= 0 && doc.kind(st_tbl) == .Object {
+                for (mk, mv) in doc.members(st_tbl) {
+                    if .Some(sv) := doc.as_str(mv) {
+                        cfg.syntax.set_style(mk.clone(), sv)
+                    }
+                }
+            }
+            langs_tbl := doc.field(syn_tbl, "languages")
+            if langs_tbl >= 0 && doc.kind(langs_tbl) == .Object {
+                for (mk, mv) in doc.members(langs_tbl) {
+                    if .Some(ldef) := hl.parse_custom_lang_from_json(&doc, mv, mk.as_str()) {
+                        cfg.syntax.set_language(move ldef)
+                    }
+                }
+            }
+        }
     }
     cfg
 }
 
 pub fn config_path() -> Option<string> {
+    if .Some(override_p) := proc.env("DED_CONFIG") {
+        if override_p.len > 0 { return .Some(override_p) }
+    }
     match proc.env("HOME") {
         .Some(home) => {
             if home.len == 0 { return .None }
@@ -177,16 +553,19 @@ pub fn config_path() -> Option<string> {
 }
 
 pub fn load_user_config() -> Config {
-    match config_path() {
-        .None => Config::defaults(),
-        .Some(cp) => {
-            if !fs.exists(cp.as_str()) { return Config::defaults() }
-            match sys.read(cp) {
-                .Ok(content) => parse_toml(content.as_str()),
-                .Err(_) => Config::defaults(),
+    if .Some(cp) := config_path() {
+        if fs.exists(cp.as_str()) {
+            if .Ok(content) := sys.read(cp) {
+                return parse_toml(content.as_str())
             }
-        },
+        }
     }
+    if fs.exists("/etc/ded/config.toml") {
+        if .Ok(content) := sys.read("/etc/ded/config.toml") {
+            return parse_toml(content.as_str())
+        }
+    }
+    Config::defaults()
 }
 
 pub fn save_user_config(cfg: &Config) -> Result<string, string> {

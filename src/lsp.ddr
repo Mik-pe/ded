@@ -1,14 +1,69 @@
 capability process, filesystem, unsafe
 
 import .buffer as buf
-import .highlight as hl
+import .os_compat as os_compat
 import std.bytes as bytes
+import std.fs as fs
 import std.io as io
 import std.json as json
 import std.parse as parse
+import std.path as path
 import std.process as proc
 import std.text as text
 import sys
+
+@derive(Eq)
+pub struct LspServerOverride {
+    lang: string,
+    command: string,
+}
+
+@derive(Eq)
+pub struct LspConfig {
+    enabled: bool,
+    servers: []LspServerOverride,
+}
+
+impl LspConfig {
+    pub fn defaults() -> LspConfig {
+        LspConfig {
+            enabled: true,
+            servers: [],
+        }
+    }
+
+    pub fn clone_cfg(&self) -> LspConfig {
+        mut srvs: []LspServerOverride = []
+        srvs.reserve(self.servers.len)
+        for s in &self.servers {
+            srvs.push(LspServerOverride { lang: s.lang.clone(), command: s.command.clone() })
+        }
+        LspConfig {
+            enabled: self.enabled,
+            servers: move srvs,
+        }
+    }
+
+    pub fn get_server(&self, lang: &str) -> Option<string> {
+        for s in &self.servers {
+            if s.lang == lang {
+                return .Some(s.command.clone())
+            }
+        }
+        .None
+    }
+
+    pub fn set_server(&mut self, lang: string, command: string) {
+        if lang.len == 0 { return }
+        for i in 0..self.servers.len {
+            if self.servers[i].lang == lang {
+                self.servers[i].command = command.clone()
+                return
+            }
+        }
+        self.servers.push(LspServerOverride { lang: lang.clone(), command: command.clone() })
+    }
+}
 
 @derive(Eq)
 pub enum DiagSeverity {
@@ -55,6 +110,23 @@ pub struct DocumentSymbol {
     col: i32,
 }
 
+@derive(Eq)
+pub enum InlayHintKind {
+    Other,
+    Type,
+    Parameter,
+}
+
+@derive(Eq)
+pub struct InlayHint {
+    line: i32,
+    col: i32,
+    label: string,
+    kind: InlayHintKind,
+    padding_left: bool,
+    padding_right: bool,
+}
+
 pub enum LspEvent {
     Initialized(bool),
     Diagnostics(string, []Diagnostic),
@@ -64,6 +136,8 @@ pub enum LspEvent {
     Completion([]CompletionItem),
     Symbols([]DocumentSymbol),
     Formatting([]buf.TextEdit),
+    InlayHints(string, i64, i32, i32, []InlayHint),
+    InlayHintRefresh,
     Status(string),
     Exited(string),
 }
@@ -76,6 +150,7 @@ enum PendingReq {
     Completion,
     Symbols,
     Formatting,
+    InlayHints(string, i64, i32, i32),
     Shutdown,
 }
 
@@ -91,9 +166,11 @@ pub struct LspClient {
     root_dir: string,
     initialized: bool,
     use_utf8: bool,
+    supports_inlay_hints: bool,
     next_id: i64,
     latest_completion_id: i64,
-    active_lang: hl.Lang,
+    latest_inlay_hint_id: i64,
+    active_lang: string,
     pending: Map<i64, PendingReq>,
     read_buf: []u8,
     opened_uris: Set<string>,
@@ -196,45 +273,219 @@ pub fn extract_frame(buf_bytes: &mut []u8) -> Option<string> {
     body_start := header_end + sep_len
     if content_len < 0 {
         // Malformed header, drop it so we don't wedge
-        bytes.consume_prefix(&mut buf_bytes, body_start)
+        os_compat.consume_prefix_bytes(&mut buf_bytes, body_start)
         return .None
     }
     if body_start + content_len > buf_bytes.len {
         return .None
     }
     body := bytes.decode_range(&buf_bytes, body_start, body_start + content_len).unwrap_or_default()
-    bytes.consume_prefix(&mut buf_bytes, body_start + content_len)
+    os_compat.consume_prefix_bytes(&mut buf_bytes, body_start + content_len)
     .Some(body)
 }
 
-pub fn server_command_for_lang(lang: hl.Lang, override_cmd: &str) -> Option<(string, []string)> {
-    if override_cmd.len > 0 {
-        mut parts: []string = []
-        mut s := 0
-        mut i := 0
-        while i <= override_cmd.len {
-            if i == override_cmd.len || override_cmd[i] == b' ' {
-                if i > s { parts.push((&override_cmd[s..i]).str()) }
-                s = i + 1
+pub fn parse_command_line(cmd: &str) -> Option<(string, []string)> {
+    mut parts: []string = []
+    mut cur: []u8 = []
+    mut in_sq := false
+    mut in_dq := false
+    mut i := 0
+    while i < cmd.len {
+        b := cmd[i]
+        if in_sq {
+            if b == b'\'' { in_sq = false }
+            else { cur.push(b) }
+        } else if in_dq {
+            if b == b'\\' && i + 1 < cmd.len {
+                i += 1
+                cur.push(cmd[i])
+            } else if b == b'"' {
+                in_dq = false
+            } else {
+                cur.push(b)
             }
-            i += 1
+        } else {
+            if b == b'\'' {
+                in_sq = true
+            } else if b == b'"' {
+                in_dq = true
+            } else if b == b' ' || b == b'\t' {
+                if cur.len > 0 {
+                    parts.push(bytes.decode(&cur).unwrap_or_default())
+                    cur.clear()
+                }
+            } else {
+                cur.push(b)
+            }
         }
-        if parts.len > 0 {
-            prog := parts[0].clone()
-            mut args: []string = []
-            for p_idx in 1..parts.len { args.push(parts[p_idx].clone()) }
-            return .Some((prog, move args))
-        }
+        i += 1
     }
+    if cur.len > 0 {
+        parts.push(bytes.decode(&cur).unwrap_or_default())
+    }
+    if parts.len == 0 { return .None }
+    prog := parts[0].clone()
+    mut args: []string = []
+    for k in 1..parts.len { args.push(parts[k].clone()) }
+    .Some((prog, move args))
+}
+
+pub fn find_binary_in_path(prog: &str) -> bool {
+    if prog.len == 0 { return false }
+    if text.contains(prog, "/") {
+        return fs.exists(prog) && !fs.is_dir(prog)
+    }
+    path_env := proc.env("PATH").unwrap_or("")
+    if path_env.len == 0 { return false }
+    mut start := 0
+    mut i := 0
+    while i <= path_env.len {
+        if i == path_env.len || path_env[i] == b':' {
+            if i > start {
+                dir := (&path_env[start..i]).str()
+                cand := path.join(dir, prog.str())
+                if fs.exists(cand.as_str()) && !fs.is_dir(cand.as_str()) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn candidate_commands_for_lang(lang: &str) -> []string {
     match lang {
-        .Dunder => .Some(("dunder", ["lsp"])),
-        .Rust => .Some(("rust-analyzer", [])),
-        .C => .Some(("clangd", [])),
-        .TypeScript => .Some(("typescript-language-server", ["--stdio"])),
-        .Python => .Some(("pyright-langserver", ["--stdio"])),
-        .Go => .Some(("gopls", [])),
-        _ => .None,
+        "dunder" => ["dunder lsp"],
+        "rust" => ["rust-analyzer"],
+        "c" | "cpp" | "objc" => ["clangd", "ccls"],
+        "csharp" => ["csharp-ls", "omnisharp --languageserver"],
+        "go" => ["gopls"],
+        "zig" => ["zls"],
+        "java" => ["jdtls"],
+        "kotlin" => ["kotlin-language-server"],
+        "swift" => ["sourcekit-lsp"],
+        "scala" => ["metals"],
+        "odin" => ["ols"],
+        "nim" => ["nimlangserver", "nimlsp"],
+        "d" => ["serve-d"],
+        "asm" => ["asm-lsp"],
+        "typescript" | "javascript" => ["typescript-language-server --stdio", "vtsls --stdio", "deno lsp"],
+        "python" => ["basedpyright-langserver --stdio", "pyright-langserver --stdio", "pylsp", "jedi-language-server", "ruff server"],
+        "ruby" => ["ruby-lsp", "solargraph stdio"],
+        "php" => ["intelephense --stdio", "phpactor language-server"],
+        "lua" => ["lua-language-server"],
+        "perl" => ["perlnavigator --stdio", "pls"],
+        "shell" => ["bash-language-server start"],
+        "fish" => ["fish-lsp start"],
+        "r" => ["R --slave -e \"languageserver::run()\""],
+        "dart" => ["dart language-server --protocol=lsp"],
+        "elixir" => ["elixir-ls", "lexical"],
+        "erlang" => ["elp server", "erlang_ls"],
+        "haskell" => ["haskell-language-server-wrapper --lsp", "haskell-language-server --lsp"],
+        "ocaml" => ["ocamllsp"],
+        "clojure" => ["clojure-lsp"],
+        "groovy" => ["groovy-language-server"],
+        "html" => ["vscode-html-language-server --stdio", "superhtml lsp"],
+        "xml" => ["lemminx"],
+        "css" | "scss" => ["vscode-css-language-server --stdio"],
+        "json" => ["vscode-json-language-server --stdio"],
+        "yaml" => ["yaml-language-server --stdio"],
+        "toml" => ["taplo lsp stdio"],
+        "sql" => ["sqls", "sql-language-server up --method stdio"],
+        "graphql" => ["graphql-lsp server -m stream"],
+        "protobuf" => ["protols", "buf beta lsp"],
+        "dockerfile" => ["docker-langserver --stdio"],
+        "makefile" => ["autotools-language-server"],
+        "cmake" => ["neocmakelsp --stdio", "cmake-language-server"],
+        "nix" => ["nil", "nixd"],
+        "hcl" => ["terraform-ls serve"],
+        "markdown" => ["marksman server", "ltex-ls"],
+        "latex" => ["texlab", "ltex-ls"],
+        "glsl" => ["glsl_analyzer", "wgsl-analyzer"],
+        "solidity" => ["nomicfoundation-solidity-language-server --stdio", "solc --lsp"],
+        "prisma" => ["prisma-language-server --stdio"],
+        "vim" => ["vim-language-server --stdio"],
+        _ => [],
     }
+}
+
+pub fn server_command_for_lang(lang: &str, override_cmd: &str) -> Option<(string, []string)> {
+    if override_cmd.len > 0 {
+        return parse_command_line(override_cmd)
+    }
+    cands := candidate_commands_for_lang(lang)
+    for c in &cands {
+        if .Some((prog, args)) := parse_command_line(c.as_str()) {
+            if find_binary_in_path(prog.as_str()) {
+                return .Some((prog, move args))
+            }
+        }
+    }
+    if cands.len > 0 {
+        return parse_command_line(cands[0].as_str())
+    }
+    .None
+}
+
+pub fn resolve_server_command(
+    lang: &str,
+    override_cmd: &str,
+    cfg: &LspConfig,
+    custom_lang_lsp: &str,
+) -> Option<(string, []string)> {
+    if override_cmd.len > 0 {
+        return parse_command_line(override_cmd)
+    }
+    if .Some(cfg_cmd) := cfg.get_server(lang) {
+        if cfg_cmd == "off" || cfg_cmd == "none" || cfg_cmd == "false" || cfg_cmd.len == 0 {
+            return .None
+        }
+        return parse_command_line(cfg_cmd.as_str())
+    }
+    if custom_lang_lsp.len > 0 {
+        if custom_lang_lsp == "off" || custom_lang_lsp == "none" {
+            return .None
+        }
+        return parse_command_line(custom_lang_lsp)
+    }
+    cands := candidate_commands_for_lang(lang)
+    for c in &cands {
+        if .Some((prog, args)) := parse_command_line(c.as_str()) {
+            if find_binary_in_path(prog.as_str()) {
+                return .Some((prog, move args))
+            }
+        }
+    }
+    .None
+}
+
+pub fn describe_lang_lsp(lang: &str, cfg: &LspConfig, custom_lang_lsp: &str) -> string {
+    if .Some(cfg_cmd) := cfg.get_server(lang) {
+        if cfg_cmd == "off" || cfg_cmd == "none" { return "disabled in config" }
+        return f"config: {cfg_cmd}"
+    }
+    if custom_lang_lsp.len > 0 {
+        return f"syntax: {custom_lang_lsp}"
+    }
+    cands := candidate_commands_for_lang(lang)
+    if cands.len == 0 { return "no built-in LSP server" }
+    for c in &cands {
+        if .Some((prog, _)) := parse_command_line(c.as_str()) {
+            if find_binary_in_path(prog.as_str()) {
+                return f"installed: {c}"
+            }
+        }
+    }
+    mut names := ""
+    for i in 0..cands.len {
+        if i > 0 { names += ", " }
+        if .Some((prog, _)) := parse_command_line(cands[i].as_str()) {
+            names += prog
+        }
+    }
+    f"not installed (supports: {names})"
 }
 
 impl LspClient {
@@ -245,9 +496,11 @@ impl LspClient {
             root_dir: "",
             initialized: false,
             use_utf8: false,
+            supports_inlay_hints: false,
             next_id: 1,
             latest_completion_id: 0,
-            active_lang: hl.Lang.Plain,
+            latest_inlay_hint_id: 0,
+            active_lang: "plain",
             pending: Map<i64, PendingReq>::new(),
             read_buf: [],
             opened_uris: Set<string>::new(),
@@ -297,8 +550,10 @@ impl LspClient {
         self.root_dir = root_dir.clone()
         self.initialized = false
         self.use_utf8 = false
+        self.supports_inlay_hints = false
         self.next_id = 1
         self.latest_completion_id = 0
+        self.latest_inlay_hint_id = 0
         self.pending.clear()
         self.read_buf.clear()
         self.opened_uris.clear()
@@ -338,8 +593,10 @@ impl LspClient {
         }
         self.proc = .None
         self.initialized = false
+        self.supports_inlay_hints = false
         self.latest_completion_id = 0
-        self.active_lang = hl.Lang.Plain
+        self.latest_inlay_hint_id = 0
+        self.active_lang = "plain"
         self.pending.clear()
         self.opened_uris.clear()
         self.read_buf.clear()
@@ -391,6 +648,11 @@ impl LspClient {
         w.string("utf-16")
         w.end() // positionEncodings
         w.end() // general
+        w.key("workspace"); w.object()
+        w.key("inlayHint"); w.object()
+        w.key("refreshSupport"); w.boolean(true)
+        w.end() // inlayHint
+        w.end() // workspace
         w.key("textDocument"); w.object()
         w.key("synchronization"); w.object()
         w.key("didSave"); w.boolean(true)
@@ -404,6 +666,9 @@ impl LspClient {
         w.key("publishDiagnostics"); w.object()
         w.key("versionSupport"); w.boolean(true)
         w.end() // publishDiagnostics
+        w.key("inlayHint"); w.object()
+        w.key("dynamicRegistration"); w.boolean(false)
+        w.end() // inlayHint
         w.end() // textDocument
         w.end() // capabilities
         w.end() // params
@@ -564,6 +829,35 @@ impl LspClient {
         _ := self.send_raw(w.finish().unwrap_or_default().as_str())
     }
 
+    pub fn inlay_hints(&mut self, uri: &str, file_path: &str, doc_version: i64, start_line: i32, end_line: i32, end_lsp_col: i32) -> bool {
+        if !self.is_running() || !self.initialized || !self.supports_inlay_hints || uri.len == 0 {
+            return false
+        }
+        id := self.alloc_id()
+        self.latest_inlay_hint_id = id
+        self.pending.put(id, .InlayHints(file_path.str(), doc_version, start_line, end_line))
+        mut w := json.Writer::new()
+        w.object()
+        w.key("jsonrpc"); w.string("2.0")
+        w.key("id"); w.integer(id)
+        w.key("method"); w.string("textDocument/inlayHint")
+        w.key("params"); w.object()
+        w.key("textDocument"); w.object(); w.key("uri"); w.string(uri); w.end()
+        w.key("range"); w.object()
+        w.key("start"); w.object()
+        w.key("line"); w.i32(start_line)
+        w.key("character"); w.i32(0)
+        w.end()
+        w.key("end"); w.object()
+        w.key("line"); w.i32(end_line)
+        w.key("character"); w.i32(end_lsp_col)
+        w.end()
+        w.end() // range
+        w.end() // params
+        w.end() // root
+        self.send_raw(w.finish().unwrap_or_default().as_str())
+    }
+
     pub fn poll_events(&mut self) -> []LspEvent {
         mut events: []LspEvent = []
         if !self.is_running() { return events }
@@ -609,6 +903,8 @@ impl LspClient {
             name := self.server_name.clone()
             self.proc = .None
             self.initialized = false
+            self.supports_inlay_hints = false
+            self.latest_inlay_hint_id = 0
             msg := if err_msg.len > 0 { f"{name} closed ({err_msg})" } else { f"{name} exited" }
             events.push(.Exited(msg))
         }
@@ -630,6 +926,12 @@ impl LspClient {
         _ := self.send_raw(w.finish().unwrap_or_default().as_str())
     }
 
+    pub fn process_raw_message_for_test(&mut self, body: &str) -> []LspEvent {
+        mut events: []LspEvent = []
+        self.handle_message(body, &mut events)
+        events
+    }
+
     fn handle_message(&mut self, body: &str, events: &mut []LspEvent) {
         doc := match json.Doc::parse(body) {
             .Ok(d) => d,
@@ -646,6 +948,9 @@ impl LspClient {
                 if has_id {
                     // Server-to-client request: reply null so server does not stall
                     self.reply_null(&doc, id_node)
+                    if method == "workspace/inlayHint/refresh" {
+                        events.push(.InlayHintRefresh)
+                    }
                     return
                 }
                 params := doc.field(root, "params")
@@ -684,9 +989,10 @@ impl LspClient {
                         })
                     }
                     events.push(.Diagnostics(file_path, move diags))
-                } else if method == "window/showMessage" || method == "window/logMessage" {
+                } else if method == "window/showMessage" {
+                    msg_type := doc.get_i32(params, "type").unwrap_or(3)
                     msg := doc.get_str(params, "message").unwrap_or_default()
-                    if msg.len > 0 { events.push(.Status(msg)) }
+                    if msg.len > 0 && msg_type <= 3 { events.push(.Status(msg)) }
                 }
             },
             .None => {
@@ -698,6 +1004,10 @@ impl LspClient {
                 }
                 err_node := doc.field(root, "error")
                 if err_node >= 0 && doc.kind(err_node) == .Object {
+                    match req {
+                        .InlayHints(_, _, _, _) => { return },
+                        _ => {},
+                    }
                     emsg := doc.get_str(err_node, "message").unwrap_or("LSP error")
                     events.push(.Status(emsg))
                     return
@@ -708,6 +1018,11 @@ impl LspClient {
                         caps := doc.field(res, "capabilities")
                         enc := doc.get_str(caps, "positionEncoding").unwrap_or("utf-16")
                         self.use_utf8 = enc == "utf-8"
+                        ihp_node := doc.field(caps, "inlayHintProvider")
+                        self.supports_inlay_hints = match doc.get_bool(caps, "inlayHintProvider") {
+                            .Some(b) => b,
+                            .None => ihp_node >= 0 && doc.kind(ihp_node) == .Object,
+                        }
                         self.initialized = true
                         self.send_initialized()
                         events.push(.Initialized(self.use_utf8))
@@ -741,6 +1056,12 @@ impl LspClient {
                     .Formatting => {
                         edits := parse_text_edits(&doc, res)
                         events.push(.Formatting(move edits))
+                    },
+                    .InlayHints(fpath, doc_ver, s_line, e_line) => {
+                        if self.latest_inlay_hint_id == 0 || id_val == self.latest_inlay_hint_id {
+                            hints := parse_inlay_hints(&doc, res)
+                            events.push(.InlayHints(fpath, doc_ver, s_line, e_line, move hints))
+                        }
                     },
                     .Shutdown => {},
                 }
@@ -926,4 +1247,111 @@ fn parse_symbols(doc: &json.Doc, res: i32) -> []DocumentSymbol {
         collect_symbol_node(doc, doc.at(res, i), "", &mut out)
     }
     out
+}
+
+fn sanitize_inlay_label(raw: &str) -> string {
+    if raw.len == 0 { return "" }
+    mut out: []u8 = []
+    out.reserve(raw.len)
+    mut i := 0
+    while i < raw.len {
+        b := raw[i]
+        if b == b'\r' {
+            if i + 1 < raw.len && raw[i + 1] == b'\n' { i += 1 }
+            out.push(b' ')
+        } else if b == b'\n' || b == b'\t' || b < 32 {
+            out.push(b' ')
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn parse_inlay_hints(doc: &json.Doc, res: i32) -> []InlayHint {
+    mut out: []InlayHint = []
+    if doc.kind(res) != .Array { return out }
+    limit := if doc.count(res) > 2000 { 2000 } else { doc.count(res) }
+    for i in 0..limit {
+        n := doc.at(res, i)
+        if doc.kind(n) != .Object { continue }
+        pos := doc.field(n, "position")
+        if doc.kind(pos) != .Object { continue }
+        line := doc.get_i32(pos, "line").unwrap_or(-1)
+        col := doc.get_i32(pos, "character").unwrap_or(-1)
+        if line < 0 || col < 0 { continue }
+
+        lbl_node := doc.field(n, "label")
+        mut raw_label := ""
+        match doc.kind(lbl_node) {
+            .String => { raw_label = doc.as_str(lbl_node).unwrap_or_default() },
+            .Array => {
+                for j in 0..doc.count(lbl_node) {
+                    part := doc.at(lbl_node, j)
+                    if doc.kind(part) == .Object {
+                        raw_label += doc.get_str(part, "value").unwrap_or_default()
+                    } else if doc.kind(part) == .String {
+                        raw_label += doc.as_str(part).unwrap_or_default()
+                    }
+                }
+            },
+            _ => {},
+        }
+        label := sanitize_inlay_label(raw_label.as_str())
+        if label.len == 0 { continue }
+
+        kind := match doc.get_i32(n, "kind").unwrap_or(0) {
+            1 => InlayHintKind.Type,
+            2 => InlayHintKind.Parameter,
+            _ => InlayHintKind.Other,
+        }
+        pad_l := doc.get_bool(n, "paddingLeft").unwrap_or(false)
+        pad_r := doc.get_bool(n, "paddingRight").unwrap_or(false)
+        out.push(InlayHint {
+            line: line,
+            col: col,
+            label: move label,
+            kind: kind,
+            padding_left: pad_l,
+            padding_right: pad_r,
+        })
+    }
+    // Stable insertion sort by (line, col) ascending
+    mut i := 1
+    while i < out.len {
+        key_line := out[i].line
+        key_col := out[i].col
+        key := InlayHint {
+            line: out[i].line,
+            col: out[i].col,
+            label: out[i].label.clone(),
+            kind: out[i].kind,
+            padding_left: out[i].padding_left,
+            padding_right: out[i].padding_right,
+        }
+        mut j := i - 1
+        while j >= 0 && (out[j].line > key_line || (out[j].line == key_line && out[j].col > key_col)) {
+            out[j + 1] = InlayHint {
+                line: out[j].line,
+                col: out[j].col,
+                label: out[j].label.clone(),
+                kind: out[j].kind,
+                padding_left: out[j].padding_left,
+                padding_right: out[j].padding_right,
+            }
+            j -= 1
+        }
+        out[j + 1] = move key
+        i += 1
+    }
+    out
+}
+
+pub fn parse_inlay_hints_json(json_array: &str) -> []InlayHint {
+    doc := match json.Doc::parse(json_array) {
+        .Ok(d) => d,
+        .Err(_) => { return [] },
+    }
+    parse_inlay_hints(&doc, doc.root)
 }

@@ -1,0 +1,936 @@
+capability filesystem, process
+
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+import std.path as path
+import std.process as proc
+import std.text as text
+import std.time as time
+import sys
+
+@derive(Eq)
+pub struct AgentCustomPreset {
+    name: string,
+    command: string,
+}
+
+@derive(Eq)
+pub struct AgentConfig {
+    provider: string,
+    command: string,
+    model: string,
+    timeout_secs: i32,
+    context_lines: i32,
+    strip_fences: bool,
+    presets: []AgentCustomPreset,
+}
+
+pub struct AgentPresetMeta {
+    name: string,
+    binary: string,
+    desc: string,
+    default_template: string,
+}
+
+pub struct AgentPromptCtx {
+    instruction: string,
+    file_path: string,
+    lang: string,
+    line1: i32,
+    col1: i32,
+    is_replace: bool,
+    before: string,
+    selection: string,
+    after: string,
+    line_prefix: string,
+    line_suffix: string,
+}
+
+pub struct ResolvedCommand {
+    label: string,
+    prog: string,
+    args: []string,
+    use_stdin: bool,
+    stdin_payload: string,
+}
+
+pub enum AgentPoll {
+    Idle,
+    Running,
+    Completed(bool, i32, string, string),
+}
+
+struct AgentProcess {
+    child: proc.Child,
+    stdin: Option<proc.ChildStdin>,
+    stdin_buf: []u8,
+    stdin_pos: i32,
+    stdout: proc.ChildStdout,
+    stderr: proc.ChildStderr,
+    stdout_eof: bool,
+    stderr_eof: bool,
+}
+
+pub struct AgentRunner {
+    proc: Option<AgentProcess>,
+    label: string,
+    started_ms: i64,
+    timeout_secs: i32,
+    out_buf: []u8,
+    err_buf: []u8,
+}
+
+impl AgentConfig {
+    pub fn defaults() -> AgentConfig {
+        AgentConfig {
+            provider: "auto",
+            command: "",
+            model: "",
+            timeout_secs: 120,
+            context_lines: 40,
+            strip_fences: true,
+            presets: [],
+        }
+    }
+
+    pub fn clone_cfg(&self) -> AgentConfig {
+        mut ps: []AgentCustomPreset = []
+        ps.reserve(self.presets.len)
+        for p in &self.presets {
+            ps.push(AgentCustomPreset { name: p.name.clone(), command: p.command.clone() })
+        }
+        AgentConfig {
+            provider: self.provider.clone(),
+            command: self.command.clone(),
+            model: self.model.clone(),
+            timeout_secs: self.timeout_secs,
+            context_lines: self.context_lines,
+            strip_fences: self.strip_fences,
+            presets: move ps,
+        }
+    }
+
+    pub fn find_custom_preset(&self, name: &str) -> Option<string> {
+        for p in &self.presets {
+            if p.name == name {
+                return .Some(p.command.clone())
+            }
+        }
+        .None
+    }
+
+    pub fn set_custom_preset(&mut self, name: string, command: string) {
+        for i in 0..self.presets.len {
+            if self.presets[i].name == name {
+                self.presets[i].command = command.clone()
+                return
+            }
+        }
+        self.presets.push(AgentCustomPreset { name: name.clone(), command: command.clone() })
+    }
+}
+
+pub fn builtin_presets() -> []AgentPresetMeta {
+    [
+        AgentPresetMeta {
+            name: "auto",
+            binary: "",
+            desc: "Auto-detect first installed CLI agent in PATH",
+            default_template: "",
+        },
+        AgentPresetMeta {
+            name: "agy",
+            binary: "agy",
+            desc: "Antigravity CLI (agy --output-format text -p)",
+            default_template: "agy --output-format text --disable-slash-commands -p {prompt}",
+        },
+        AgentPresetMeta {
+            name: "claude",
+            binary: "claude",
+            desc: "Claude Code CLI (claude -p --output-format text)",
+            default_template: "claude -p --output-format text {prompt}",
+        },
+        AgentPresetMeta {
+            name: "codex",
+            binary: "codex",
+            desc: "OpenAI Codex CLI (codex exec)",
+            default_template: "codex exec {prompt}",
+        },
+        AgentPresetMeta {
+            name: "copilot",
+            binary: "copilot",
+            desc: "GitHub Copilot CLI (copilot -p)",
+            default_template: "copilot -p {prompt}",
+        },
+        AgentPresetMeta {
+            name: "gemini",
+            binary: "gemini",
+            desc: "Google Gemini CLI (gemini -p)",
+            default_template: "gemini -p {prompt}",
+        },
+    ]
+}
+
+pub fn find_in_path(bin: &str) -> bool {
+    if bin.len == 0 { return false }
+    if text.contains(bin, "/") {
+        return fs.exists(bin) && !fs.is_dir(bin)
+    }
+    path_env := match proc.env("PATH") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    mut start := 0
+    mut i := 0
+    while i <= path_env.len {
+        if i == path_env.len || path_env[i] == b':' {
+            if i > start {
+                dir := (&path_env[start..i]).str()
+                cand := path.join(dir, bin.str())
+                if fs.exists(cand.as_str()) && !fs.is_dir(cand.as_str()) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn detect_installed_preset() -> Option<string> {
+    order: []string = ["agy", "claude", "codex", "copilot", "gemini"]
+    for name in &order {
+        if find_in_path(name.as_str()) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+pub fn split_command_tokens(cmd: &str) -> []string {
+    mut out: []string = []
+    mut cur: []u8 = []
+    mut in_single := false
+    mut in_double := false
+    mut has_token := false
+    mut i := 0
+    while i < cmd.len {
+        b := cmd[i]
+        if in_single {
+            if b == b'\'' {
+                in_single = false
+            } else {
+                cur.push(b)
+            }
+        } else if in_double {
+            if b == b'"' {
+                in_double = false
+            } else if b == b'\\' && i + 1 < cmd.len {
+                nxt := cmd[i + 1]
+                if nxt == b'"' || nxt == b'\\' {
+                    cur.push(nxt)
+                    i += 1
+                } else {
+                    cur.push(b)
+                }
+            } else {
+                cur.push(b)
+            }
+        } else {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                if has_token {
+                    out.push(bytes.decode(&cur).unwrap_or_default())
+                    cur.clear()
+                    has_token = false
+                }
+            } else if b == b'\'' {
+                in_single = true
+                has_token = true
+            } else if b == b'"' {
+                in_double = true
+                has_token = true
+            } else if b == b'\\' && i + 1 < cmd.len {
+                cur.push(cmd[i + 1])
+                has_token = true
+                i += 1
+            } else {
+                cur.push(b)
+                has_token = true
+            }
+        }
+        i += 1
+    }
+    if has_token {
+        out.push(bytes.decode(&cur).unwrap_or_default())
+    }
+    out
+}
+
+fn replace_all_str(hay: &str, needle: &str, repl: &str) -> (string, bool) {
+    if needle.len == 0 || hay.len < needle.len {
+        return (hay.str(), false)
+    }
+    mut out: []u8 = []
+    out.reserve(hay.len)
+    mut matched := false
+    mut i := 0
+    while i < hay.len {
+        if i + needle.len <= hay.len && &hay[i..(i + needle.len)] == needle {
+            bytes.append_str(&mut out, repl)
+            matched = true
+            i += needle.len
+        } else {
+            out.push(hay[i])
+            i += 1
+        }
+    }
+    (bytes.decode(&out).unwrap_or_default(), matched)
+}
+
+pub fn build_headless_prompt(ctx: &AgentPromptCtx, include_context: bool) -> string {
+    mut p := "You are a headless code generator invoked inside a text editor.\n"
+    if ctx.is_replace {
+        p += "Output ONLY the raw replacement code for the selected region. Do NOT include explanations, commentary, or markdown code fences. Preserve the exact indentation style.\n\n"
+    } else {
+        p += "Output ONLY the raw code to insert at <CURSOR>. Do NOT include explanations, commentary, or markdown code fences. Do NOT repeat the surrounding code. Preserve the exact indentation style.\n\n"
+    }
+    p += f"File: {ctx.file_path} ({ctx.lang})\n"
+    p += f"Cursor: line {ctx.line1}, col {ctx.col1}\n"
+    p += f"Instruction: {ctx.instruction}\n"
+
+    if ctx.is_replace {
+        if include_context && ctx.before.len > 0 {
+            p += f"\nContext before selection:\n{ctx.before}\n"
+        }
+        p += f"\nSelected code to replace:\n{ctx.selection}\n"
+        if include_context && ctx.after.len > 0 {
+            p += f"\nContext after selection:\n{ctx.after}\n"
+        }
+    } else if include_context {
+        mut ctx_block := ""
+        if ctx.before.len > 0 {
+            ctx_block += ctx.before
+            ctx_block += "\n"
+        }
+        ctx_block += f"{ctx.line_prefix}<CURSOR>{ctx.line_suffix}"
+        if ctx.after.len > 0 {
+            ctx_block += "\n"
+            ctx_block += ctx.after
+        }
+        p += f"\nSurrounding file context:\n{ctx_block}\n"
+    }
+    p
+}
+
+pub fn active_agent_label(cfg: &AgentConfig) -> string {
+    if cfg.provider == "custom" {
+        toks := split_command_tokens(cfg.command.as_str())
+        if toks.len > 0 { return path.basename(toks[0].clone()) }
+        return "custom"
+    }
+    if cfg.provider == "auto" {
+        if cfg.command.len > 0 {
+            toks := split_command_tokens(cfg.command.as_str())
+            if toks.len > 0 { return path.basename(toks[0].clone()) }
+        }
+        match detect_installed_preset() {
+            .Some(name) => { return name },
+            .None => {
+                if cfg.presets.len > 0 { return cfg.presets[0].name.clone() }
+                return "auto"
+            },
+        }
+    }
+    if cfg.provider.len > 0 {
+        toks := split_command_tokens(cfg.provider.as_str())
+        if toks.len > 1 { return path.basename(toks[0].clone()) }
+        return cfg.provider.clone()
+    }
+    "auto"
+}
+
+fn build_builtin_command(name: &str, model: &str, full_prompt: &str) -> Option<ResolvedCommand> {
+    if name == "agy" {
+        mut args: []string = ["--output-format", "text", "--disable-slash-commands"]
+        if model.len > 0 {
+            args.push("--model")
+            args.push(model.str())
+        }
+        args.push("-p")
+        args.push(full_prompt.str())
+        return .Some(ResolvedCommand {
+            label: "agy",
+            prog: "agy",
+            args: move args,
+            use_stdin: false,
+            stdin_payload: "",
+        })
+    }
+    if name == "claude" {
+        mut args: []string = ["-p", "--output-format", "text"]
+        if model.len > 0 {
+            args.push("--model")
+            args.push(model.str())
+        }
+        args.push(full_prompt.str())
+        return .Some(ResolvedCommand {
+            label: "claude",
+            prog: "claude",
+            args: move args,
+            use_stdin: false,
+            stdin_payload: "",
+        })
+    }
+    if name == "codex" {
+        mut args: []string = ["exec"]
+        if model.len > 0 {
+            args.push("--model")
+            args.push(model.str())
+        }
+        args.push(full_prompt.str())
+        return .Some(ResolvedCommand {
+            label: "codex",
+            prog: "codex",
+            args: move args,
+            use_stdin: false,
+            stdin_payload: "",
+        })
+    }
+    if name == "copilot" {
+        mut args: []string = ["-p", full_prompt.str()]
+        if model.len > 0 {
+            args.push("--model")
+            args.push(model.str())
+        }
+        return .Some(ResolvedCommand {
+            label: "copilot",
+            prog: "copilot",
+            args: move args,
+            use_stdin: false,
+            stdin_payload: "",
+        })
+    }
+    if name == "gemini" {
+        mut args: []string = []
+        if model.len > 0 {
+            args.push("--model")
+            args.push(model.str())
+        }
+        args.push("-p")
+        args.push(full_prompt.str())
+        return .Some(ResolvedCommand {
+            label: "gemini",
+            prog: "gemini",
+            args: move args,
+            use_stdin: false,
+            stdin_payload: "",
+        })
+    }
+    .None
+}
+
+fn resolve_template(label: string, template: &str, cfg: &AgentConfig, ctx: &AgentPromptCtx, full_prompt: &str) -> Result<ResolvedCommand, string> {
+    toks := split_command_tokens(template)
+    if toks.len == 0 {
+        return .Err("Agent command is empty (configure [agent] command or :agent use <preset>)")
+    }
+    prog := toks[0].clone()
+    mut args: []string = []
+    mut has_prompt_arg := false
+    line_s := ctx.line1.str()
+    for i in 1..toks.len {
+        mut t := toks[i].clone()
+        (t1, m1) := replace_all_str(t.as_str(), "{prompt}", full_prompt)
+        t = move t1
+        if m1 { has_prompt_arg = true }
+        (t2, m2) := replace_all_str(t.as_str(), "{instruction}", ctx.instruction.as_str())
+        t = move t2
+        if m2 { has_prompt_arg = true }
+        (t3, _) := replace_all_str(t.as_str(), "{file}", ctx.file_path.as_str())
+        t = move t3
+        (t4, _) := replace_all_str(t.as_str(), "{lang}", ctx.lang.as_str())
+        t = move t4
+        (t5, _) := replace_all_str(t.as_str(), "{line}", line_s.as_str())
+        t = move t5
+        (t6, _) := replace_all_str(t.as_str(), "{selection}", ctx.selection.as_str())
+        t = move t6
+        (t7, _) := replace_all_str(t.as_str(), "{model}", cfg.model.as_str())
+        t = move t7
+        args.push(move t)
+    }
+    .Ok(ResolvedCommand {
+        label: label.clone(),
+        prog: prog,
+        args: move args,
+        use_stdin: !has_prompt_arg,
+        stdin_payload: if has_prompt_arg { "" } else { full_prompt.str() },
+    })
+}
+
+pub fn resolve_command(cfg: &AgentConfig, ctx: &AgentPromptCtx) -> Result<ResolvedCommand, string> {
+    full_prompt := build_headless_prompt(ctx, cfg.context_lines > 0)
+    prov := cfg.provider.as_str()
+
+    if prov == "custom" {
+        lbl := active_agent_label(cfg)
+        return resolve_template(lbl, cfg.command.as_str(), cfg, ctx, full_prompt.as_str())
+    }
+    if .Some(custom_tpl) := cfg.find_custom_preset(prov) {
+        return resolve_template(prov.str(), custom_tpl.as_str(), cfg, ctx, full_prompt.as_str())
+    }
+    if prov == "auto" {
+        if cfg.command.len > 0 {
+            lbl := active_agent_label(cfg)
+            return resolve_template(lbl, cfg.command.as_str(), cfg, ctx, full_prompt.as_str())
+        }
+        match detect_installed_preset() {
+            .Some(found) => {
+                if .Some(custom_tpl) := cfg.find_custom_preset(found.as_str()) {
+                    return resolve_template(found, custom_tpl.as_str(), cfg, ctx, full_prompt.as_str())
+                }
+                if .Some(rc) := build_builtin_command(found.as_str(), cfg.model.as_str(), full_prompt.as_str()) {
+                    return .Ok(move rc)
+                }
+            },
+            .None => {
+                if cfg.presets.len > 0 {
+                    p0 := &cfg.presets[0]
+                    return resolve_template(p0.name.clone(), p0.command.as_str(), cfg, ctx, full_prompt.as_str())
+                }
+                return .Err("No CLI agent found in PATH (install agy/claude/codex/copilot/gemini or set :agent cmd <cmd>)")
+            },
+        }
+    }
+    if .Some(rc) := build_builtin_command(prov, cfg.model.as_str(), full_prompt.as_str()) {
+        return .Ok(move rc)
+    }
+    if prov.len > 0 {
+        lbl := active_agent_label(cfg)
+        return resolve_template(lbl, prov, cfg, ctx, full_prompt.as_str())
+    }
+    .Err("No CLI agent configured")
+}
+
+pub fn strip_ansi_sequences(raw: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(raw.len)
+    mut i := 0
+    while i < raw.len {
+        if raw[i] == 27 && i + 1 < raw.len {
+            nxt := raw[i + 1]
+            if nxt == b'[' {
+                // CSI sequence: ESC [ ... final byte 0x40..0x7E
+                i += 2
+                while i < raw.len && (raw[i] < 0x40 || raw[i] > 0x7E) {
+                    i += 1
+                }
+                if i < raw.len { i += 1 }
+                continue
+            }
+            if nxt == b']' {
+                // OSC sequence: ESC ] ... BEL or ESC \
+                i += 2
+                while i < raw.len {
+                    if raw[i] == 7 { i += 1; break }
+                    if raw[i] == 27 && i + 1 < raw.len && raw[i + 1] == b'\\' { i += 2; break }
+                    i += 1
+                }
+                continue
+            }
+            // Two-byte escape
+            i += 2
+            continue
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+fn normalize_newlines(s: &str) -> string {
+    mut out: []u8 = []
+    out.reserve(s.len)
+    mut i := 0
+    while i < s.len {
+        if s[i] == b'\r' {
+            if i + 1 < s.len && s[i + 1] == b'\n' { i += 1 }
+            out.push(b'\n')
+        } else {
+            out.push(s[i])
+        }
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
+struct FenceBlock {
+    start_line: i32,
+    end_line: i32,
+    char_len: i32,
+}
+
+fn parse_fence_line(line: &str) -> (i32, bool) {
+    mut s := 0
+    while s < line.len && (line[s] == b' ' || line[s] == b'\t') { s += 1 }
+    mut run := 0
+    while s + run < line.len && line[s + run] == u8(96) {
+        run += 1
+    }
+    if run < 3 {
+        return (0, false)
+    }
+    mut t := s + run
+    mut has_info := false
+    while t < line.len {
+        if line[t] != b' ' && line[t] != b'\t' && line[t] != b'\r' {
+            has_info = true
+            break
+        }
+        t += 1
+    }
+    (run, has_info)
+}
+
+fn join_lines_range(lines: &[]string, start_line: i32, end_line: i32) -> string {
+    mut body := ""
+    for k in start_line..end_line {
+        if k > start_line { body += "\n" }
+        body += lines[k].clone()
+    }
+    body
+}
+
+fn extract_fenced_code(s: &str) -> Option<string> {
+    mut lines: []string = []
+    mut start := 0
+    mut i := 0
+    while i <= s.len {
+        if i == s.len || s[i] == b'\n' {
+            lines.push((&s[start..i]).str())
+            start = i + 1
+        }
+        i += 1
+    }
+
+    mut blocks: []FenceBlock = []
+    mut in_block := false
+    mut open_len := 0
+    mut open_line := -1
+    for idx in 0..lines.len {
+        (run_len, has_info) := parse_fence_line(lines[idx].as_str())
+        if run_len >= 3 {
+            if !in_block {
+                in_block = true
+                open_len = run_len
+                open_line = idx
+            } else if run_len >= open_len && !has_info {
+                mut clen := 0
+                for k in (open_line + 1)..idx {
+                    if k > open_line + 1 { clen += 1 }
+                    clen += lines[k].len
+                }
+                blocks.push(FenceBlock {
+                    start_line: open_line + 1,
+                    end_line: idx,
+                    char_len: clen,
+                })
+                in_block = false
+                open_len = 0
+                open_line = -1
+            }
+        }
+    }
+
+    if blocks.len == 1 {
+        return .Some(join_lines_range(&lines, blocks[0].start_line, blocks[0].end_line))
+    }
+    if blocks.len > 1 {
+        mut best_idx := 0
+        for bi in 1..blocks.len {
+            if blocks[bi].char_len > blocks[best_idx].char_len {
+                best_idx = bi
+            }
+        }
+        return .Some(join_lines_range(&lines, blocks[best_idx].start_line, blocks[best_idx].end_line))
+    }
+    if in_block && open_line >= 0 {
+        mut only_ws_before := true
+        for k in 0..open_line {
+            ls := lines[k].as_str()
+            mut j := 0
+            while j < ls.len && (ls[j] == b' ' || ls[j] == b'\t' || ls[j] == b'\r') { j += 1 }
+            if j < ls.len {
+                only_ws_before = false
+                break
+            }
+        }
+        if only_ws_before {
+            return .Some(join_lines_range(&lines, open_line + 1, lines.len))
+        }
+    }
+    .None
+}
+
+pub fn clean_generated_output(raw: &str, strip_fences: bool, keep_trailing_nl: bool) -> string {
+    no_ansi := strip_ansi_sequences(raw)
+    norm := normalize_newlines(no_ansi.as_str())
+    mut body := norm
+    if strip_fences {
+        if .Some(extracted) := extract_fenced_code(body.as_str()) {
+            body = move extracted
+        }
+    }
+    if keep_trailing_nl {
+        if body.len > 0 && body[body.len - 1] != b'\n' {
+            body += "\n"
+        }
+    } else {
+        if body.len > 0 && body[body.len - 1] == b'\n' {
+            body = body[0..(body.len - 1)]
+        }
+    }
+    body
+}
+
+fn pump_agent_stdin(p: &mut AgentProcess) {
+    while p.stdin_pos < p.stdin_buf.len {
+        mut close_stdin := false
+        match &mut p.stdin {
+            .Some(st) => {
+                match st.write(&p.stdin_buf[p.stdin_pos..p.stdin_buf.len]) {
+                    .Ok(n) => {
+                        if n <= 0 {
+                            close_stdin = true
+                        } else {
+                            p.stdin_pos += n
+                        }
+                    },
+                    .Err(e) => {
+                        if e == .WouldBlock { break }
+                        if e == .Interrupted { continue }
+                        close_stdin = true
+                    },
+                }
+            },
+            .None => {
+                p.stdin_buf.clear()
+                p.stdin_pos = 0
+                return
+            },
+        }
+        if close_stdin {
+            p.stdin = .None
+            p.stdin_buf.clear()
+            p.stdin_pos = 0
+            return
+        }
+    }
+    if p.stdin_pos >= p.stdin_buf.len && p.stdin.is_some() {
+        p.stdin = .None
+        p.stdin_buf.clear()
+        p.stdin_pos = 0
+    }
+}
+
+impl AgentRunner {
+    pub fn new() -> AgentRunner {
+        AgentRunner {
+            proc: .None,
+            label: "",
+            started_ms: 0,
+            timeout_secs: 120,
+            out_buf: [],
+            err_buf: [],
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.proc.is_some()
+    }
+
+    pub fn active_label(&self) -> string {
+        self.label.clone()
+    }
+
+    pub fn elapsed_secs(&self) -> i32 {
+        if !self.is_running() || self.started_ms <= 0 { return 0 }
+        diff := time.monotonic_ms() - self.started_ms
+        if diff < 0 { 0 } else { i32(diff / 1000) }
+    }
+
+    pub fn spinner_glyph(&self) -> &str {
+        if !self.is_running() { return "" }
+        ms := time.monotonic_ms() - self.started_ms
+        idx := i32((if ms < 0 { 0 } else { ms } / 100) % 10)
+        match idx {
+            0 => "⠋",
+            1 => "⠙",
+            2 => "⠹",
+            3 => "⠸",
+            4 => "⠼",
+            5 => "⠴",
+            6 => "⠦",
+            7 => "⠧",
+            8 => "⠇",
+            _ => "⠏",
+        }
+    }
+
+    pub fn start(&mut self, resolved: &ResolvedCommand, cwd: &str, timeout_secs: i32) -> Result<(), string> {
+        self.cancel()
+        mut args_copy: []string = []
+        args_copy.reserve(resolved.args.len)
+        for a in &resolved.args {
+            args_copy.push(a.clone())
+        }
+        mut cmd := proc.Command::new(resolved.prog.clone(), move args_copy)
+        if cwd.len > 0 {
+            cmd.set_cwd(cwd.str())
+        }
+        if resolved.use_stdin {
+            cmd.set_stdio(.Pipe, .Pipe, .Pipe)
+        } else {
+            cmd.set_stdio(.Null, .Pipe, .Pipe)
+        }
+        mut child := match cmd.spawn() {
+            .Ok(c) => c,
+            .Err(e) => { return .Err(f"failed to start '{resolved.prog}': {e}") },
+        }
+        mut stdin_opt: Option<proc.ChildStdin> = .None
+        mut stdin_buf: []u8 = []
+        if resolved.use_stdin {
+            mut stdin := child.take_stdin().map_err(fn(move e: sys.IoError) -> string { f"stdin error: {e}" })?
+            stdin.set_nonblocking(true).map_err(fn(move e: sys.IoError) -> string { f"nonblocking stdin error: {e}" })?
+            bytes.extend(&mut stdin_buf, &resolved.stdin_payload.as_bytes())
+            stdin_opt = .Some(move stdin)
+        }
+        mut stdout := child.take_stdout().map_err(fn(move e: sys.IoError) -> string { f"stdout error: {e}" })?
+        mut stderr := child.take_stderr().map_err(fn(move e: sys.IoError) -> string { f"stderr error: {e}" })?
+        stdout.set_nonblocking(true).map_err(fn(move e: sys.IoError) -> string { f"nonblocking stdout error: {e}" })?
+        stderr.set_nonblocking(true).map_err(fn(move e: sys.IoError) -> string { f"nonblocking stderr error: {e}" })?
+
+        mut ap := AgentProcess {
+            child: move child,
+            stdin: move stdin_opt,
+            stdin_buf: move stdin_buf,
+            stdin_pos: 0,
+            stdout: move stdout,
+            stderr: move stderr,
+            stdout_eof: false,
+            stderr_eof: false,
+        }
+        pump_agent_stdin(&mut ap)
+        self.proc = .Some(move ap)
+        self.label = resolved.label.clone()
+        self.started_ms = time.monotonic_ms()
+        self.timeout_secs = timeout_secs
+        self.out_buf.clear()
+        self.err_buf.clear()
+        .Ok
+    }
+
+    pub fn cancel(&mut self) {
+        if self.proc.is_some() {
+            match &mut self.proc {
+                .Some(p) => {
+                    _ := p.child.terminate()
+                    _ := p.child.wait(100)
+                },
+                .None => {},
+            }
+        }
+        self.proc = .None
+        self.label = ""
+        self.started_ms = 0
+        self.out_buf.clear()
+        self.err_buf.clear()
+    }
+
+    pub fn poll(&mut self) -> AgentPoll {
+        if !self.is_running() { return .Idle }
+
+        if self.timeout_secs > 0 {
+            elapsed := time.monotonic_ms() - self.started_ms
+            if elapsed >= i64(self.timeout_secs) * 1000 {
+                lbl := self.label.clone()
+                ts := self.timeout_secs
+                self.cancel()
+                return .Completed(false, -1, "", f"Agent ({lbl}) timed out after {ts}s")
+            }
+        }
+
+        mut both_eof := false
+        match &mut self.proc {
+            .Some(p) => {
+                pump_agent_stdin(p)
+                while !p.stdout_eof {
+                    mut chunk: []u8 = []
+                    match p.stdout.read(&mut chunk, 8192) {
+                        .Ok(n) => {
+                            if n <= 0 {
+                                p.stdout_eof = true
+                                break
+                            }
+                            if self.out_buf.len < 2097152 {
+                                bytes.extend(&mut self.out_buf, &chunk)
+                            }
+                        },
+                        .Err(e) => {
+                            if e == .WouldBlock { break }
+                            if e == .Interrupted { continue }
+                            p.stdout_eof = true
+                            break
+                        },
+                    }
+                }
+                while !p.stderr_eof {
+                    mut chunk: []u8 = []
+                    match p.stderr.read(&mut chunk, 4096) {
+                        .Ok(n) => {
+                            if n <= 0 {
+                                p.stderr_eof = true
+                                break
+                            }
+                            if self.err_buf.len < 65536 {
+                                bytes.extend(&mut self.err_buf, &chunk)
+                            }
+                        },
+                        .Err(e) => {
+                            if e == .WouldBlock { break }
+                            if e == .Interrupted { continue }
+                            p.stderr_eof = true
+                            break
+                        },
+                    }
+                }
+                both_eof = p.stdout_eof && p.stderr_eof
+            },
+            .None => { return .Idle },
+        }
+
+        if !both_eof {
+            return .Running
+        }
+
+        mut exit_code := 0
+        match &mut self.proc {
+            .Some(p) => {
+                wr := p.child.wait(200)
+                if wr.exited {
+                    exit_code = wr.code
+                }
+            },
+            .None => {},
+        }
+        out_str := bytes.decode(&self.out_buf).unwrap_or_default()
+        err_str := bytes.decode(&self.err_buf).unwrap_or_default()
+        self.proc = .None
+        self.label = ""
+        self.started_ms = 0
+        self.out_buf.clear()
+        self.err_buf.clear()
+        .Completed(exit_code == 0, exit_code, out_str, err_str)
+    }
+}

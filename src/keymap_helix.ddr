@@ -478,6 +478,9 @@ fn handle_leader_key(ed: &mut ed_mod.Editor, ch: rune) {
         `T` => { ed.open_theme_picker() },
         `L` => { ed.open_layout_picker() },
         `k` => { ed.request_hover() },
+        `i` => { ed.toggle_inlay_hints() },
+        `a` => { ed.start_agent_prompt() },
+        `A` => { ed.open_agent_picker() },
         `=` => { ed.request_formatting() },
         `/` => { ed.start_prompt(.SearchForward) },
         `w` => { _ := ed.save_active("") },
@@ -612,7 +615,9 @@ pub fn handle_key(ed: &mut ed_mod.Editor, ev: term.KeyEvent) {
         ed.count = 0
         ed.dismiss_popups()
         ed.mode = .Normal
-        if was_idle && ed.search_hl_active {
+        if was_idle && ed.agent_runner.is_running() {
+            ed.cancel_agent()
+        } else if was_idle && ed.search_hl_active {
             ed.search_hl_active = false
         }
         return

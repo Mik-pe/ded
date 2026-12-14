@@ -1,7 +1,9 @@
-capability process
+capability filesystem, process
 
+import std.fs as fs
 import std.process as proc
 import std.text as text
+import sys
 
 @derive(Eq)
 pub enum KeyboardLayout {
@@ -208,17 +210,46 @@ pub fn infer_layout_from_hint(hint: &str) -> Option<KeyboardLayout> {
     .None
 }
 
+fn parse_vconsole_keymap(raw: &str) -> string {
+    mut s := 0
+    mut i := 0
+    while i <= raw.len {
+        if i == raw.len || raw[i] == b'\n' {
+            line := trim_ws(&raw[s..i])
+            if text.starts_with_ignore_ascii_case(line.as_str(), "KEYMAP=") {
+                mut v := trim_ws(&line[7..line.len])
+                if v.len >= 2 && ((v[0] == b'"' && v[v.len - 1] == b'"') || (v[0] == b'\'' && v[v.len - 1] == b'\'')) {
+                    v = (&v[1..(v.len - 1)]).str()
+                }
+                return v
+            }
+            s = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
 pub fn detect_system_locale() -> LocaleInfo {
     lang := proc.env("LANG").unwrap_or("")
     lc_all := proc.env("LC_ALL").unwrap_or("")
     lc_ct := proc.env("LC_CTYPE").unwrap_or("")
     eff_ct := if lc_all.len > 0 { lc_all } else if lc_ct.len > 0 { lc_ct } else { lang.clone() }
 
-    uname := run_quick("uname", ["-s"])
-    os_name := if uname == "Darwin" { "macOS" } else if uname.len > 0 { uname } else { "POSIX" }
+    is_dunderdos := proc.env("DUNDERDOS").is_some()
+    os_name := if target_is("darwin") {
+        "macOS"
+    } else if is_dunderdos {
+        "DunderDOS"
+    } else if target_is("linux") {
+        "Linux"
+    } else {
+        uname := run_quick("uname", ["-s"])
+        if uname == "Darwin" { "macOS" } else if uname.len > 0 { uname } else { "POSIX" }
+    }
 
     mut input_src := ""
-    if os_name == "macOS" {
+    if target_is("darwin") || os_name == "macOS" {
         home := proc.env("HOME").unwrap_or("")
         plist := if home.len > 0 { f"{home}/Library/Preferences/com.apple.HIToolbox.plist" } else { "com.apple.HIToolbox.plist" }
         raw_hi := run_quick("defaults", ["read", plist, "AppleSelectedInputSources"])
@@ -229,15 +260,30 @@ pub fn detect_system_locale() -> LocaleInfo {
             input_src = run_quick("defaults", ["read", "-g", "AppleLocale"])
         }
     } else {
+        ded_lay := proc.env("DED_LAYOUT").unwrap_or("")
         xkb := proc.env("XKB_DEFAULT_LAYOUT").unwrap_or("")
-        if xkb.len > 0 {
+        if ded_lay.len > 0 {
+            input_src = ded_lay
+        } else if xkb.len > 0 {
             input_src = xkb
-        } else {
-            qm := run_quick("setxkbmap", ["-query"])
-            lx := extract_linux_xkb(qm.as_str())
-            if lx.len > 0 {
-                input_src = lx
-            } else {
+        } else if fs.exists("/etc/keyboard-layout") {
+            if .Ok(raw_kl) := sys.read("/etc/keyboard-layout") {
+                input_src = trim_ws(raw_kl.as_str())
+            }
+        } else if fs.exists("/etc/vconsole.conf") {
+            if .Ok(raw_vc) := sys.read("/etc/vconsole.conf") {
+                input_src = parse_vconsole_keymap(raw_vc.as_str())
+            }
+        }
+        if input_src.len == 0 && !is_dunderdos {
+            if proc.env("DISPLAY").is_some() {
+                qm := run_quick("setxkbmap", ["-query"])
+                lx := extract_linux_xkb(qm.as_str())
+                if lx.len > 0 {
+                    input_src = lx
+                }
+            }
+            if input_src.len == 0 && fs.exists("/usr/bin/localectl") {
                 lc := run_quick("localectl", ["status"])
                 input_src = extract_linux_xkb(lc.as_str())
             }

@@ -51,7 +51,7 @@ dunder build -o build/ded
 ## Why `ded`
 
 - **Keep your Vim or Helix muscle memory.** Choose Vim motions/operators/text-objects or Helix selection-first multi-cursor workflows via `--vim`, `--helix`, `:keymap`, or `config.toml` — both backed by multi-cursor search, split, align, and per-cursor yank/paste.
-- **Built-in Language Server Protocol.** Auto-triggers completion on `.`, `:`, or identifier typing (`Ctrl+Space`), renders kind badges (`fn`, `mtd`, `fld`, `var`, `str`, `mod`, `kw`) alongside a side `Detail` documentation card, displays live wavy undercurls, and syntax-highlights Markdown code fences inside hover popups.
+- **Built-in Language Server Protocol.** Auto-triggers completion on `.`, `:`, or identifier typing (`Ctrl+Space`), renders kind badges (`fn`, `mtd`, `fld`, `var`, `str`, `mod`, `kw`) alongside a side `Detail` documentation card, displays live wavy undercurls, renders configurable LSP 3.17 inlay hints (types, parameters, chaining/other), and syntax-highlights Markdown code fences inside hover popups.
 - **First-class international keyboards & OS locale detection.** Inspects macOS (`HIToolbox` / `AppleLocale`) and Linux (`XKB_DEFAULT_LAYOUT` / `setxkbmap` / `localectl`) plus `LANG`/`LC_CTYPE` at startup and maps ISO punctuation keys (`ö`/`å`/`ä`, `ø`/`æ`, `ü`, `ù`, `ñ`, and macOS Option chords) cleanly.
 - **View PNGs and images natively in your terminal.** Automatically probes Kitty Graphics support (`Rex` / `libghostty`, `Ghostty`, `Kitty`, `WezTerm`) with transmit-once ID caching (`a=T` + `a=p`), falling back cleanly to TrueColor `▀` half-blocks anywhere else.
 - **Coalesced TrueColor speed & real ligatures.** A state-tracked `Pen` emits only changed SGR attributes (~10 KB frames), preserving unbroken UTF-8 character runs for terminal HarfBuzz ligatures (`--ligatures font`) or switching to column-exact Unicode ligatures (`→ `, `⇒ `, `≠ `, `≤ `, `≥ `, `≡ `, `∷ `, `∧ `, `∨ `).
@@ -82,6 +82,8 @@ ded assets/cover.png        # View a PNG directly inside ded
 | `Space T` | Browse 10 TrueColor themes with live code preview |
 | `Space L` | Inspect detected OS/locale & switch keyboard layout (`auto`, `se`, `no`, `de`, `fr`, `es`, `us`, …) |
 | `Space k` (or `K` in Vim) | Open syntax-highlighted LSP hover card |
+| `Space i` | Toggle LSP inlay hints (`:ih` / `:set inlayhints`) |
+| `Space a` / `Space A` | Ask headless CLI agent (`agy`, `claude`, `codex`, `copilot`, `gemini`, custom) / switch agent preset |
 | `Space c` / `gcc` | Toggle language-aware line comments (`Space y` / `Space p` for OS clipboard) |
 
 ---
@@ -162,7 +164,63 @@ images = "auto"             # "auto" | "kitty" | "blocks" | "off"
 indent_guides = true
 auto_pairs = true
 lsp = true
+
+[lsp]
+enabled = true
+
+[lsp.servers]               # optional: override or disable ("off") LSP per language (auto-detects installed servers in PATH)
+python = "basedpyright-langserver --stdio"
+cpp = "clangd --background-index"
+
+[inlay_hints]
+enabled = true
+types = true
+parameters = true
+other = true
+in_insert = true            # set false to hide hints while typing in Insert mode
+padding = true              # honor LSP paddingLeft / paddingRight
+max_length = 32             # truncate long hints with '…' (0 = unlimited)
+style = "pill"              # "pill" | "ghost" | "plain"
+
+[agent]
+provider = "auto"           # "auto" | "agy" | "claude" | "codex" | "copilot" | "gemini" | "custom" | preset name
+command = ""                # custom command template ({prompt}, {instruction}, {file}, {lang}, {line}, {selection}, {model})
+model = ""                  # optional model override (--model or {model})
+timeout_secs = 120          # max generation time in seconds (0 = unlimited)
+context_lines = 40          # lines before/after cursor included as context (0 = off)
+strip_fences = true         # strip accidental ```lang ... ``` markdown fences
+
+[agent.presets]             # optional: define or override any CLI agent!
+ollama = "ollama run qwen2.5-coder:14b"
+fast = "claude -p --model haiku --output-format text {prompt}"
+
+[syntax]
+enabled = true
+bold_keywords = false       # render keywords/control in bold
+italic_comments = true      # render comments in italic
+italic_keywords = false
+# syntax_dir = "~/.config/ded/syntaxes"  # drop-in *.toml language files (also loads .ded/syntaxes/*.toml)
+
+[syntax.extensions]         # optional: override or add extension -> language mappings
+h = "cpp"
+mdx = "markdown"
+
+[syntax.filenames]          # optional: override or add exact filename -> language mappings
+MyTaskfile = "makefile"
+
+[syntax.styles]             # optional: override token styles (bold/italic + #RRGGBB or theme palette color)
+keyword = "bold mauve"
+comment = "italic #6c7086"
+
+[syntax.languages.cuda]     # optional: define custom languages (supports `extends` inheritance!)
+name = "CUDA C++"
+extends = "cpp"
+extensions = ["cu", "cuh"]
+keywords = ["__global__", "__device__", "__host__"]
+types = ["dim3", "float4"]
 ```
+
+Drop-in syntax files in `~/.config/ded/syntaxes/*.toml` or `<project>/.ded/syntaxes/*.toml` are loaded automatically (reload live with `:syntax reload`, or run `:syntax dump <lang>` to inspect any built-in language's TOML definition).
 
 ---
 
@@ -180,8 +238,18 @@ lsp = true
 | `--cursor <block\|auto\|bar\|underline>` | Cursor shape (`block` default) |
 | `--layout <name>` | Keyboard layout (`auto`, `us`, `se`, `no`, `de`, `fr`, `es`, `uk`, `colemak`, `dvorak`) |
 | `--images <auto\|kitty\|blocks\|off>` | Image viewer protocol (`auto` probes Kitty Graphics, else half-blocks) |
+| `--inlay-hints <on\|off\|pill\|ghost\|plain>` | LSP inlay hints mode/style (`pill` default) |
+| `--no-inlay-hints` | Disable LSP inlay hints |
+| `--agent <name>` | Active headless CLI agent (`auto`, `agy`, `claude`, `codex`, `copilot`, `gemini`, `custom`, or preset) |
+| `--agent-cmd <command>` | Custom headless CLI agent command template |
+| `--agent-model <model>` | Optional model override passed to the CLI agent |
+| `--syntax <lang\|off>` | Override buffer language or disable syntax highlighting |
+| `--no-syntax` | Disable syntax highlighting |
+| `--syntax-dir <path>` | Directory containing custom `*.toml` syntax definitions |
 | `--lsp <command>` | Override LSP server command |
 | `--no-lsp` | Disable Language Server integration |
+| `--update` / `ded update` | Self-update `ded` from the latest GitHub Release (with SHA-256 verification) |
+| `--check-update` / `ded update --check` | Check if a newer GitHub Release is available |
 | `-V`, `--version` | Print version and exit |
 | `-h`, `--help` | Print CLI help and exit |
 
@@ -205,7 +273,8 @@ lsp = true
 - `Space y` / `Space p` — Copy to / paste from OS clipboard (`pbcopy`/`pbpaste`, `wl-copy`/`xclip`)
 - `Space d` / `Space s` — Diagnostics picker / Document symbols picker
 - `Space T` / `Space L` — Live-preview Theme picker / Keyboard Layout & Locale picker
-- `Space k` (or `K`) / `Space =` — LSP hover / format document
+- `Space k` (or `K`) / `Space i` / `Space =` — LSP hover / toggle inlay hints / format document
+- `Space a` / `Space A` — Ask headless CLI agent (inserts at cursor or replaces selection; `Esc` cancels) / switch CLI agent preset
 - `Space /` / `Space w` — Search forward (live match preview) / save buffer
 - `[d` / `]d` (or `åd` / `äd`) — Previous / next diagnostic
 - `[b` / `]b` (or `åb` / `äb`) — Previous / next buffer
@@ -240,7 +309,7 @@ lsp = true
 <details>
 <summary>Ex Commands</summary>
 
-`:w [path]`, `:wa`, `:q`, `:q!`, `:qa`, `:wq`, `:wqa`, `:x`, `:e <file[:line[:col]]>`, `:new`, `:bn`, `:bp`, `:b#`, `:bd [N]`, `:bc [N]`, `:bco`, `:bca`, `:noh`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
+`:w [path]`, `:wa`, `:q`, `:q!`, `:qa`, `:wq`, `:wqa`, `:x`, `:e <file[:line[:col]]>`, `:new`, `:bn`, `:bp`, `:b#`, `:bd [N]`, `:bc [N]`, `:bco`, `:bca`, `:noh`, `:tree`, `:grep [query]`, `:palette`, `:comment`, `:clip`, `:config save`, `:keymap vim|helix`, `:theme [name]`, `:lang [name]`, `:ft [name]`, `:syntax [on|off|toggle|reload|info|list|dump [lang]|bold-keywords|italic-comments|italic-keywords]`, `:layout [name]`, `:locale`, `:fmt`, `:diag`, `:sym`, `:lsp [restart|stop|info|servers|set <lang> <cmd>]`, `:update [check|force]`, `:ih [on|off|toggle|refresh|info|style|types|params|other|insert|padding|maxlen]`, `:ai <prompt>`, `:agent [use|picker|cmd|model|stop|info|<prompt>]`, `:set ligatures=font|unicode|off`, `:set cursor=block|auto|bar|underline`, `:set layout=<name>`, `:set images=auto|kitty|blocks|off`, `:set [no]syntax`, `:set syntax=<lang|on|off|toggle>`, `:set ft=<lang>`, `:set [no]inlayhints`, `:set inlayhints=pill|ghost|plain|off`, `:set inlayhintmaxlen=N`, `:set agent=<name>`, `:set agentcmd=<cmd>`, `:set agentmodel=<m>`, `:set agenttimeout=N`, `:set agentcontext=N`, `:set [no]agentstripfences`, `:set [no]indentguides`, `:set [no]autopairs`, `:set [no]number`, `:set [no]relativenumber`, `:set tabwidth=N`, `:help`
 
 </details>
 
@@ -256,8 +325,10 @@ lsp = true
 | [`src/editor.ddr`](src/editor.ddr) | Editor state, pickers, explorer, grep, completions, Ex commands |
 | [`src/render.ddr`](src/render.ddr) | Coalesced `Pen` ANSI renderer, ligatures, undercurls, overlays, image viewport |
 | [`src/buffer.ddr`](src/buffer.ddr) | UTF-8 & UTF-16 buffer, undo/redo, multi-cursor selections & edits |
-| [`src/lsp.ddr`](src/lsp.ddr) | JSON-RPC / Content-Length LSP client & stale-response filtering |
-| [`src/highlight.ddr`](src/highlight.ddr) | Incremental multi-line lexers for 11 languages |
+| [`src/lsp.ddr`](src/lsp.ddr) | JSON-RPC / Content-Length LSP client, multi-language PATH server auto-discovery (45+ languages) & `[lsp.servers]` overrides |
+| [`src/updater.ddr`](src/updater.ddr) | GitHub Releases self-updater (`ded update`, `:update`) with semver check, SHA-256 verification & atomic binary replacement |
+| [`src/agent.ddr`](src/agent.ddr) | Headless CLI agent presets (`agy`, `claude`, `codex`, `copilot`, `gemini`, custom), template engine & async runner |
+| [`src/highlight.ddr`](src/highlight.ddr) / [`src/syntax_defs.ddr`](src/syntax_defs.ddr) | Configurable `SyntaxRegistry`, TOML drop-in loader, style overrides & 11 incremental lexers for 60+ languages (incl. Markdown embedded code fences) |
 | [`src/keymap_vim.ddr`](src/keymap_vim.ddr) / [`src/keymap_helix.ddr`](src/keymap_helix.ddr) | Vim & Helix modal keymaps + dispatch ([`src/dispatch.ddr`](src/dispatch.ddr)) |
 | [`src/theme.ddr`](src/theme.ddr) | 10 TrueColor themes & live theme metadata |
 | [`src/layout.ddr`](src/layout.ddr) | OS keyboard layout & system locale detection + ISO normalization |

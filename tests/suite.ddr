@@ -1,5 +1,6 @@
 capability filesystem, process, stdio, unsafe
 
+import ..src.agent as agent
 import ..src.buffer as buf
 import ..src.config as cfg
 import ..src.dispatch as dispatch
@@ -12,6 +13,7 @@ import ..src.lsp as lsp
 import ..src.render as render
 import ..src.term as term
 import ..src.theme as theme
+import ..src.updater as updater
 import std.bytes as bytes
 import std.fs as fs
 import std.text as text
@@ -133,12 +135,12 @@ fn send_enter(ed: &mut ed_mod.Editor) {
 }
 
 @test fn syntax_highlighter_dunder_and_multiline() {
-    assert(hl.detect_lang("src/main.ddr") == .Dunder)
-    assert(hl.detect_lang("lib.rs") == .Rust)
-    assert(hl.detect_lang("app.py") == .Python)
-    assert(hl.detect_lang("cfg.json") == .Json)
+    assert(hl.detect_lang("src/main.ddr") == "dunder")
+    assert(hl.detect_lang("lib.rs") == "rust")
+    assert(hl.detect_lang("app.py") == "python")
+    assert(hl.detect_lang("cfg.json") == "json")
 
-    (toks, st) := hl.tokenize_line(.Dunder, "@test fn greet(x: i32) -> Option<string> { .Some(\"hi\") } // ok", .Normal)
+    (toks, st) := hl.tokenize_line("dunder", "@test fn greet(x: i32) -> Option<string> { .Some(\"hi\") } // ok", .Normal)
     assert(st == .Normal)
     assert(toks.len >= 6)
     assert(toks[0].kind == .Attribute)
@@ -146,10 +148,10 @@ fn send_enter(ed: &mut ed_mod.Editor) {
     assert(toks[2].kind == .Function)
 
     // Nested block comment across lines
-    (t1, s1) := hl.tokenize_line(.Dunder, "/* outer /* inner */", .Normal)
+    (t1, s1) := hl.tokenize_line("dunder", "/* outer /* inner */", .Normal)
     assert(t1[0].kind == .Comment)
     assert(s1 == .BlockComment(1))
-    (t2, s2) := hl.tokenize_line(.Dunder, "still comment */ x := 1", s1)
+    (t2, s2) := hl.tokenize_line("dunder", "still comment */ x := 1", s1)
     assert(t2[0].kind == .Comment)
     assert(s2 == .Normal)
 }
@@ -482,6 +484,51 @@ fn send_enter(ed: &mut ed_mod.Editor) {
         indent_guides: false,
         auto_pairs: false,
         lsp: false,
+        lsp_servers: [
+            lsp.LspServerOverride { lang: "python", command: "basedpyright-langserver --stdio" },
+            lsp.LspServerOverride { lang: "cpp", command: "clangd --background-index" },
+        ],
+        inlay_hints: cfg.InlayHintConfig {
+            enabled: false,
+            types: true,
+            parameters: false,
+            other: false,
+            in_insert: false,
+            padding: false,
+            max_length: 24,
+            style: cfg.InlayHintStyle.Ghost,
+        },
+        agent: agent.AgentConfig {
+            provider: "claude",
+            command: "ollama run qwen2.5-coder",
+            model: "sonnet",
+            timeout_secs: 90,
+            context_lines: 25,
+            strip_fences: false,
+            presets: [
+                agent.AgentCustomPreset { name: "local", command: "ollama run qwen2.5-coder:14b" },
+                agent.AgentCustomPreset { name: "fast-agy", command: "agy --model \"flash\" -p {prompt}" },
+            ],
+        },
+        syntax: hl.SyntaxConfig {
+            enabled: true,
+            bold_keywords: true,
+            italic_comments: false,
+            italic_keywords: true,
+            syntax_dir: "/tmp/ded_custom_syn",
+            extensions: [
+                hl.SyntaxMapping { key: "h", lang: "cpp" },
+                hl.SyntaxMapping { key: "myext", lang: "rust" },
+            ],
+            filenames: [
+                hl.SyntaxMapping { key: "MyBuild", lang: "makefile" },
+            ],
+            styles: [
+                hl.StyleOverride { token: "keyword", spec: "bold #ff79c6" },
+                hl.StyleOverride { token: "comment", spec: "noitalic teal" },
+            ],
+            languages: [],
+        },
     }
     toml_str := sample.to_toml()
     parsed := cfg.parse_toml(toml_str.as_str())
@@ -497,9 +544,38 @@ fn send_enter(ed: &mut ed_mod.Editor) {
     assert(!parsed.indent_guides)
     assert(!parsed.auto_pairs)
     assert(!parsed.lsp)
+    assert(parsed.lsp_servers.len == 2)
+    assert(parsed.lsp_servers[0].lang == "python")
+    assert(parsed.lsp_servers[0].command == "basedpyright-langserver --stdio")
+    assert(!parsed.inlay_hints.enabled)
+    assert(parsed.inlay_hints.types)
+    assert(!parsed.inlay_hints.parameters)
+    assert(!parsed.inlay_hints.other)
+    assert(!parsed.inlay_hints.in_insert)
+    assert(!parsed.inlay_hints.padding)
+    assert(parsed.inlay_hints.max_length == 24)
+    assert(parsed.inlay_hints.style == cfg.InlayHintStyle.Ghost)
+    assert(parsed.agent.provider == "claude")
+    assert(parsed.agent.command == "ollama run qwen2.5-coder")
+    assert(parsed.agent.model == "sonnet")
+    assert(parsed.agent.timeout_secs == 90)
+    assert(parsed.agent.context_lines == 25)
+    assert(!parsed.agent.strip_fences)
+    assert(parsed.agent.find_custom_preset("local") == .Some("ollama run qwen2.5-coder:14b"))
+    assert(parsed.agent.find_custom_preset("fast-agy") == .Some("agy --model \"flash\" -p {prompt}"))
+    assert(parsed.syntax.enabled)
+    assert(parsed.syntax.bold_keywords)
+    assert(!parsed.syntax.italic_comments)
+    assert(parsed.syntax.italic_keywords)
+    assert(parsed.syntax.syntax_dir == "/tmp/ded_custom_syn")
+    assert(parsed.syntax.extensions.len == 2)
+    assert(parsed.syntax.filenames.len == 1)
+    assert(parsed.syntax.styles.len == 2)
 
     mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
     assert(ed.cursor_mode == cfg.CursorMode.Block)
+    assert(ed.inlay_hints.enabled)
+    assert(ed.inlay_hints.style == cfg.InlayHintStyle.Pill)
     ed.apply_config(&parsed)
     assert(ed.keymap == .Helix)
     assert(ed.theme_id == .TokyoNight)
@@ -512,6 +588,17 @@ fn send_enter(ed: &mut ed_mod.Editor) {
     assert(ed.relative_numbers)
     assert(!ed.indent_guides)
     assert(!ed.auto_pairs)
+    assert(!ed.inlay_hints.enabled)
+    assert(!ed.inlay_hints.parameters)
+    assert(!ed.inlay_hints.in_insert)
+    assert(ed.inlay_hints.max_length == 24)
+    assert(ed.inlay_hints.style == cfg.InlayHintStyle.Ghost)
+    assert(ed.agent_cfg.provider == "claude")
+    assert(ed.agent_cfg.model == "sonnet")
+    assert(ed.agent_cfg.timeout_secs == 90)
+    assert(ed.agent_cfg.context_lines == 25)
+    assert(!ed.agent_cfg.strip_fences)
+    assert(ed.agent_cfg.find_custom_preset("local") == .Some("ollama run qwen2.5-coder:14b"))
 }
 
 @test fn git_unified_diff_parser() {
@@ -1153,4 +1240,1143 @@ fn send_enter(ed: &mut ed_mod.Editor) {
     vsel := ved.buffers[0].primary_sel()
     assert(vsel.anchor == buf.Pos { line: 0, col: 0 })
     assert(vsel.head == buf.Pos { line: 0, col: three_col })
+}
+
+@test fn inlay_hints_config_and_lsp_parsing() {
+    // 1. Shorthand TOML formats & flat keys
+    c_bool := cfg.parse_toml("inlay_hints = false\ninlay_hint_types = false\ninlay_hint_max_length = 16\n")
+    assert(!c_bool.inlay_hints.enabled)
+    assert(!c_bool.inlay_hints.types)
+    assert(c_bool.inlay_hints.parameters)
+    assert(c_bool.inlay_hints.max_length == 16)
+
+    c_str := cfg.parse_toml("inlay_hints = \"ghost\"\ninlay_hints_in_insert = false\ninlay_hint_padding = false\n")
+    assert(c_str.inlay_hints.enabled)
+    assert(c_str.inlay_hints.style == cfg.InlayHintStyle.Ghost)
+    assert(!c_str.inlay_hints.in_insert)
+    assert(!c_str.inlay_hints.padding)
+
+    c_tbl := cfg.parse_toml("[inlay_hints]\nenabled = true\ntypes = false\nparameters = true\nother = false\nin_insert = false\npadding = true\nmax_length = 0\nstyle = \"plain\"\n")
+    assert(c_tbl.inlay_hints.enabled)
+    assert(!c_tbl.inlay_hints.types)
+    assert(c_tbl.inlay_hints.parameters)
+    assert(!c_tbl.inlay_hints.other)
+    assert(!c_tbl.inlay_hints.in_insert)
+    assert(c_tbl.inlay_hints.padding)
+    assert(c_tbl.inlay_hints.max_length == 0)
+    assert(c_tbl.inlay_hints.style == cfg.InlayHintStyle.Plain)
+
+    // 2. LSP 3.17 JSON parsing: string label, label parts array, out-of-order sorting, newline sanitization
+    raw_json := """[
+        {"position":{"line":2,"character":22},"label":[{"value":"right"},{"value":":"}],"kind":2,"paddingLeft":false,"paddingRight":true},
+        {"position":{"line":2,"character":12},"label":": int","kind":1},
+        {"position":{"line":2,"character":19},"label":[{"value":"left:"}],"kind":2,"paddingRight":true},
+        {"position":{"line":2,"character":19},"label":"[tag\\nline]","paddingLeft":true}
+    ]"""
+    hints := lsp.parse_inlay_hints_json(raw_json.as_str())
+    assert(hints.len == 4)
+    // Sorted stably by (line, col)
+    assert(hints[0].line == 2 && hints[0].col == 12 && hints[0].label == ": int" && hints[0].kind == .Type)
+    assert(hints[1].line == 2 && hints[1].col == 19 && hints[1].label == "left:" && hints[1].kind == .Parameter && hints[1].padding_right)
+    assert(hints[2].line == 2 && hints[2].col == 19 && hints[2].label == "[tag line]" && hints[2].kind == .Other && hints[2].padding_left)
+    assert(hints[3].line == 2 && hints[3].col == 22 && hints[3].label == "right:" && hints[3].kind == .Parameter && hints[3].padding_right)
+}
+
+@test fn inlay_hints_rendering_geometry_and_controls() {
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 100
+    ed.term_rows = 24
+    ed.show_welcome = false
+    ed.buffers[0] = buf.Buffer::from_text(1, "demo.cpp", "auto sum = add(1, 2);")
+    ed.lsp_client.use_utf8 = true
+
+    // Populate inlay hints: `: int` at col 8, `left:` (padR) at col 15, `right:` (padR) at col 18, EOL ` -> i32` at col 21
+    cache_key := ed.buffers[0].abs_path.clone()
+    ed.inlay_hint_cache.put(cache_key, ed_mod.InlayHintCache {
+        version: 1,
+        range_start: 0,
+        range_end: 0,
+        hints: [
+            lsp.InlayHint { line: 0, col: 8, label: ": int", kind: .Type, padding_left: false, padding_right: false },
+            lsp.InlayHint { line: 0, col: 15, label: "left:", kind: .Parameter, padding_left: false, padding_right: true },
+            lsp.InlayHint { line: 0, col: 18, label: "right:", kind: .Parameter, padding_left: false, padding_right: true },
+            lsp.InlayHint { line: 0, col: 21, label: "-> i32", kind: .Other, padding_left: true, padding_right: false },
+        ],
+    })
+
+    // 1. Visual column projection & inverse mapping
+    // Line: `auto sum` (0..7), `: int` (w=5) before col 8 (` `), ` = add(` (8..14), `left: ` (w=6) before col 15 (`1`),
+    // `1, ` (15..17), `right: ` (w=7) before col 18 (`2`), `2);` (18..20), EOL ` -> i32` (after EOL cursor)
+    assert(ed.screen_visual_col(0, 7) == 7)
+    assert(ed.screen_visual_col(0, 8) == 13)
+    assert(ed.screen_visual_col(0, 15) == 26)
+    assert(ed.screen_visual_col(0, 18) == 36)
+    assert(ed.screen_visual_col(0, 21) == 39) // EOL cursor sits BEFORE EOL hint!
+
+    assert(ed.byte_col_from_screen_visual(0, 7) == 7)
+    assert(ed.byte_col_from_screen_visual(0, 10) == 8) // clicking inside `: int` snaps to col 8
+    assert(ed.byte_col_from_screen_visual(0, 22) == 15) // clicking inside `left: ` snaps to `1` (col 15)
+    assert(ed.byte_col_from_screen_visual(0, 26) == 15) // clicking `1`
+    assert(ed.byte_col_from_screen_visual(0, 36) == 18) // clicking `2`
+    assert(ed.byte_col_from_screen_visual(0, 42) == 21) // clicking on EOL hint snaps to EOL
+
+    // 2. Mouse click on screen cell of `2` places cursor on byte col 18
+    gw := ed.gutter_width()
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDown, col: gw + 36, row: 1 }))
+    assert(ed.buffers[0].cursor() == buf.Pos { line: 0, col: 18 })
+
+    // 3. gw jump labels place `1` at vis_col 26 and `2` at vis_col 36
+    send_chars(&mut ed, "gw")
+    assert(ed.mode == .JumpWord)
+    mut found_one := false
+    mut found_two := false
+    for t in &ed.jump_word.targets {
+        if t.line == 0 && t.col == 15 {
+            assert(t.vis_col == 26)
+            found_one = true
+        }
+        if t.line == 0 && t.col == 18 {
+            assert(t.vis_col == 36)
+            found_two = true
+        }
+    }
+    assert(found_one && found_two)
+    send_esc(&mut ed)
+
+    // 4. Rendered frame contains all hints + Pill italic & surface0 styling
+    f_pill := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_pill.as_str(), ": int"))
+    assert(text.contains(f_pill.as_str(), "left:"))
+    assert(text.contains(f_pill.as_str(), "right:"))
+    assert(text.contains(f_pill.as_str(), "-> i32"))
+    assert(text.contains(f_pill.as_str(), "\x1b[3m"))
+
+    // 5. Filtering via :ih commands & :set options
+    send_chars(&mut ed, ":ih params off")
+    send_enter(&mut ed)
+    assert(!ed.inlay_hints.parameters)
+    f_noparam := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_noparam.as_str(), ": int"))
+    assert(!text.contains(f_noparam.as_str(), "left:"))
+    assert(!text.contains(f_noparam.as_str(), "right:"))
+    // Without parameter hints, `2` shifts back left by 13 cols (36 -> 23)
+    assert(ed.screen_visual_col(0, 18) == 23)
+
+    send_chars(&mut ed, ":set inlayhintparams")
+    send_enter(&mut ed)
+    assert(ed.inlay_hints.parameters)
+
+    // 6. Truncation via :set inlayhintmaxlen=4
+    send_chars(&mut ed, ":set inlayhintmaxlen=4")
+    send_enter(&mut ed)
+    assert(ed.inlay_hints.max_length == 4)
+    f_trunc := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_trunc.as_str(), ": i…"))
+    assert(text.contains(f_trunc.as_str(), "lef…"))
+    send_chars(&mut ed, ":ih maxlen 32")
+    send_enter(&mut ed)
+
+    // 7. Insert mode visibility (`in_insert = false`)
+    send_chars(&mut ed, ":ih insert off")
+    send_enter(&mut ed)
+    assert(!ed.inlay_hints.in_insert)
+    send_chars(&mut ed, "i")
+    assert(ed.mode == .Insert)
+    assert(!ed.inlay_hints_visible())
+    f_ins := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(!text.contains(f_ins.as_str(), "left:"))
+    assert(ed.screen_visual_col(0, 18) == 18)
+    send_esc(&mut ed)
+    assert(ed.inlay_hints_visible())
+    assert(ed.screen_visual_col(0, 18) == 36)
+
+    // 8. Style switching (`ghost`, `plain`, `pill`) & Space i toggle in Helix and Vim
+    send_chars(&mut ed, ":set inlayhints=plain")
+    send_enter(&mut ed)
+    assert(ed.inlay_hints.style == cfg.InlayHintStyle.Plain)
+    f_plain := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_plain.as_str(), "left:"))
+
+    send_chars(&mut ed, " i")
+    assert(!ed.inlay_hints.enabled)
+    f_off := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(!text.contains(f_off.as_str(), "left:"))
+    send_chars(&mut ed, " i")
+    assert(ed.inlay_hints.enabled)
+
+    // Vim Space i toggle too
+    send_chars(&mut ed, ":keymap vim")
+    send_enter(&mut ed)
+    send_chars(&mut ed, " i")
+    assert(!ed.inlay_hints.enabled)
+    send_chars(&mut ed, " i")
+    assert(ed.inlay_hints.enabled)
+
+    // Command prompt Tab completion for :ih and :set inlayhints
+    send_chars(&mut ed, ":inlayh")
+    send_key(&mut ed, term.key_plain(.Tab))
+    assert(ed.cmd_input == "inlayhints")
+    send_esc(&mut ed)
+
+    send_chars(&mut ed, ":ih sty")
+    send_key(&mut ed, term.key_plain(.Tab))
+    assert(ed.cmd_input == "ih style ")
+    send_esc(&mut ed)
+
+    // 9. Command Palette inlay hint style cycle + narrow terminal horizontal scroll
+    ed.inlay_hints.style = .Pill
+    ed.open_command_palette()
+    send_chars(&mut ed, "Cycle Inlay Hint Style")
+    send_enter(&mut ed)
+    assert(ed.inlay_hints.style == .Ghost)
+
+    ed.term_cols = 34
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 0, col: 18 })
+    ed.ensure_cursor_visible()
+    assert(ed.buffers[0].scroll_x > 0)
+    f_scrolled := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_scrolled.as_str(), "right:"))
+}
+
+@test fn inlay_hints_live_lsp_clangd_and_dunder_safety() {
+    // 1. Live clangd integration (when clangd is available on host)
+    if fs.exists("/usr/bin/clangd") {
+        tmp_res := fs.temp_dir("ded-inlay-clangd")
+        assert(tmp_res.ok)
+        tmp_dir := tmp_res.value
+        defer { _ := fs.remove_all(tmp_dir.clone()) }
+
+        cpp_path := f"{tmp_dir}/main.cpp"
+        code := "int add(int left, int right) { return left + right; }\nint main() {\n    auto sum = add(1, 2);\n    return sum;\n}\n"
+        assert(sys.write(cpp_path.clone(), code.clone()).is_ok())
+
+        mut ed := ed_mod.Editor::new(.Helix, true, "", &[cpp_path.clone()])
+        defer { ed.lsp_client.stop() }
+        ed.term_cols = 100
+        ed.term_rows = 24
+
+        mut got_hints := false
+        deadline := time.monotonic_ms() + 8000
+        while time.monotonic_ms() < deadline {
+            _ := ed.tick_lsp()
+            rh := ed.line_inlay_hints(2)
+            if rh.len >= 3 {
+                got_hints = true
+                break
+            }
+            sys.sleep_ms(20)
+        }
+        assert(ed.lsp_client.supports_inlay_hints)
+        assert(got_hints)
+
+        rendered := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+        assert(text.contains(rendered.as_str(), ": int"))
+        assert(text.contains(rendered.as_str(), "left:"))
+        assert(text.contains(rendered.as_str(), "right:"))
+
+        // `:lsp info` reports inlayHints:yes
+        send_chars(&mut ed, ":lsp info")
+        send_enter(&mut ed)
+        assert(text.contains(ed.status_msg.as_str(), "inlayHints:yes"))
+    }
+
+    // 2. Live dunder lsp integration
+    tmp_d_res := fs.temp_dir("ded-inlay-dunder")
+    assert(tmp_d_res.ok)
+    tmp_d := tmp_d_res.value
+    defer { _ := fs.remove_all(tmp_d.clone()) }
+
+    ddr_path := f"{tmp_d}/main.ddr"
+    ddr_code := "fn add(left: i32, right: i32) -> i32 {\n    left + right\n}\nfn main() {\n    sum := add(1, 2)\n    print(sum)\n}\n"
+    assert(sys.write(ddr_path.clone(), ddr_code.clone()).is_ok())
+
+    mut ded_ed := ed_mod.Editor::new(.Helix, true, "", &[ddr_path.clone()])
+    defer { ded_ed.lsp_client.stop() }
+    ded_ed.term_cols = 100
+    ded_ed.term_rows = 24
+
+    mut got_ddr_hints := false
+    d_deadline := time.monotonic_ms() + 8000
+    while time.monotonic_ms() < d_deadline {
+        _ := ded_ed.tick_lsp()
+        rh := ded_ed.line_inlay_hints(4)
+        if rh.len >= 3 {
+            got_ddr_hints = true
+            break
+        }
+        sys.sleep_ms(20)
+    }
+    assert(ded_ed.lsp_client.supports_inlay_hints)
+    assert(got_ddr_hints)
+
+    ddr_rendered := bytes.decode(&render.render_frame(&mut ded_ed)).unwrap()
+    assert(text.contains(ddr_rendered.as_str(), ": i32"))
+    assert(text.contains(ddr_rendered.as_str(), "left:"))
+    assert(text.contains(ddr_rendered.as_str(), "right:"))
+
+    send_chars(&mut ded_ed, ":lsp info")
+    send_enter(&mut ded_ed)
+    assert(text.contains(ded_ed.status_msg.as_str(), "inlayHints:yes"))
+}
+
+@test fn cli_agent_presets_templates_and_cleaning() {
+    ctx := agent.AgentPromptCtx {
+        instruction: "add helper",
+        file_path: "src/app.ddr",
+        lang: "Dunder",
+        line1: 10,
+        col1: 5,
+        is_replace: false,
+        before: "fn main() {",
+        selection: "",
+        after: "}",
+        line_prefix: "    ",
+        line_suffix: "",
+    }
+
+    // 1. Built-in presets (agy, claude, codex, copilot, gemini) with model override
+    mut ac := agent.AgentConfig::defaults()
+    ac.provider = "agy"
+    ac.model = "pro"
+    r_agy := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_agy.prog == "agy" && !r_agy.use_stdin)
+    assert(r_agy.args.len >= 6)
+    assert(r_agy.args[0] == "--output-format" && r_agy.args[1] == "text")
+    assert(r_agy.args[3] == "--model" && r_agy.args[4] == "pro")
+    assert(r_agy.args[5] == "-p")
+
+    ac.provider = "claude"
+    r_cl := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_cl.prog == "claude" && !r_cl.use_stdin && r_cl.args[0] == "-p")
+
+    ac.provider = "codex"
+    r_cx := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_cx.prog == "codex" && !r_cx.use_stdin && r_cx.args[0] == "exec")
+
+    ac.provider = "copilot"
+    r_cp := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_cp.prog == "copilot" && !r_cp.use_stdin && r_cp.args[0] == "-p")
+
+    ac.provider = "gemini"
+    r_gm := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_gm.prog == "gemini" && !r_gm.use_stdin)
+
+    // 2. Custom command template with quotes + placeholders (argv delivery)
+    ac.provider = "custom"
+    ac.command = "my-cli --lang '{lang}' --file \"{file}:{line}\" --ask {instruction}"
+    r_tpl := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_tpl.prog == "my-cli" && !r_tpl.use_stdin)
+    assert(r_tpl.args[1] == "Dunder")
+    assert(r_tpl.args[3] == "src/app.ddr:10")
+    assert(r_tpl.args[5] == "add helper")
+
+    // 3. Stdin delivery when no {prompt}/{instruction} placeholder is present
+    ac.set_custom_preset("ollama", "ollama run qwen2.5-coder:14b")
+    ac.provider = "ollama"
+    r_in := agent.resolve_command(&ac, &ctx).unwrap()
+    assert(r_in.prog == "ollama" && r_in.use_stdin)
+    assert(r_in.args.len == 2 && r_in.args[0] == "run" && r_in.args[1] == "qwen2.5-coder:14b")
+    assert(text.contains(r_in.stdin_payload.as_str(), "Instruction: add helper"))
+    assert(text.contains(r_in.stdin_payload.as_str(), "<CURSOR>"))
+
+    // 4. Shorthand TOML parsing
+    c_short := cfg.parse_toml("agent = \"codex\"\nagent_model = \"o3\"\nagent_command = \"llm -m gpt-4o\"\n")
+    assert(c_short.agent.provider == "codex")
+    assert(c_short.agent.model == "o3")
+    assert(c_short.agent.command == "llm -m gpt-4o")
+
+    // 5. ANSI & markdown fence stripping
+    dirty_out := "\x1b[32mHere is the code:\x1b[0m\r\n```rust\r\nfn ok() -> i32 {\r\n    42\r\n}\r\n```\r\n"
+    cleaned := agent.clean_generated_output(dirty_out.as_str(), true, false)
+    assert(cleaned == "fn ok() -> i32 {\n    42\n}")
+
+    cleaned_nl := agent.clean_generated_output("line_one\n", true, true)
+    assert(cleaned_nl == "line_one\n")
+
+    cleaned_inline := agent.clean_generated_output("foo_bar\n", true, false)
+    assert(cleaned_inline == "foo_bar")
+
+    kept_fences := agent.clean_generated_output("```txt\nhi\n```\n", false, false)
+    assert(kept_fences == "```txt\nhi\n```")
+}
+
+@test fn cli_agent_headless_async_insert_replace_undo_and_cancel() {
+    // 1. Helix: Space a opens AgentPrompt, generates & inserts at cursor (with fence stripping + 1-step undo)
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    defer { ed.agent_runner.cancel() }
+    ed.term_cols = 100
+    ed.term_rows = 24
+    ed.show_welcome = false
+    ed.buffers[0] = buf.Buffer::from_text(1, "gen.ddr", "fn main() {\n    \n}")
+    ed.agent_cfg.provider = "custom"
+    ed.agent_cfg.command = "/bin/sh -c 'printf \"\\140\\140\\140dunder\\n%s\\n\\140\\140\\140\\n\" \"$1\"' _ {instruction}"
+
+    // Move to line 1 col 4 and press Space a
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 1, col: 4 })
+    send_chars(&mut ed, " a")
+    assert(ed.mode == .AgentPrompt)
+    pframe := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(pframe.as_str(), "AGENT"))
+    assert(text.contains(pframe.as_str(), "ai[sh]: "))
+
+    send_chars(&mut ed, "x := 123")
+    send_enter(&mut ed)
+    assert(ed.mode == .Normal)
+    assert(ed.agent_runner.is_running())
+
+    mut done := false
+    mut deadline := time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() {
+            done = true
+            break
+        }
+        sys.sleep_ms(10)
+    }
+    assert(done)
+    assert(!ed.agent_runner.is_running())
+    assert(ed.buffers[0].line_at(1) == "    x := 123")
+
+    // Single undo reverts entire generated edit
+    send_chars(&mut ed, "u")
+    assert(ed.buffers[0].line_at(1) == "    ")
+
+    // 2. Helix x line-selection replace keeps trailing newline intact (stdin delivery!)
+    ed.buffers[0] = buf.Buffer::from_text(2, "rep.ddr", "old_line\nkeep_me")
+    ed.agent_cfg.command = "/bin/sh -c 'cat >/dev/null; printf \"new_line\\n\"'"
+    send_chars(&mut ed, "x")
+    send_chars(&mut ed, " a")
+    assert(ed.mode == .AgentPrompt)
+    assert(ed.agent_target.is_replace && ed.agent_target.keep_trailing_nl)
+    send_chars(&mut ed, "rewrite")
+    send_enter(&mut ed)
+    done = false
+    deadline = time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() { done = true; break }
+        sys.sleep_ms(10)
+    }
+    assert(done)
+    assert(ed.buffers[0].line_at(0) == "new_line")
+    assert(ed.buffers[0].line_at(1) == "keep_me")
+
+    // 3. Vim Visual-Line V + Space a replaces selected lines and reads prompt from stdin
+    mut ved := ed_mod.Editor::new(.Vim, false, "", &[])
+    defer { ved.agent_runner.cancel() }
+    ved.term_cols = 100
+    ved.term_rows = 24
+    ved.show_welcome = false
+    ved.buffers[0] = buf.Buffer::from_text(1, "v.ddr", "top\nmid1\nmid2\nbot")
+    ved.agent_cfg.provider = "custom"
+    ved.agent_cfg.command = "/bin/sh -c 'grep -q \"mid1\" && printf \"replaced_mid\\n\"'"
+    send_chars(&mut ved, "jVj a")
+    assert(ved.mode == .AgentPrompt)
+    assert(ved.agent_target.is_replace && ved.agent_target.replace_lines == 2)
+    send_chars(&mut ved, "simplify")
+    send_enter(&mut ved)
+    done = false
+    deadline = time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ved.poll_agent() { done = true; break }
+        sys.sleep_ms(10)
+    }
+    assert(done)
+    assert(ved.buffers[0].line_count() == 3)
+    assert(ved.buffers[0].line_at(0) == "top")
+    assert(ved.buffers[0].line_at(1) == "replaced_mid")
+    assert(ved.buffers[0].line_at(2) == "bot")
+
+    // 4. Target buffer edited mid-flight -> safely opens [Agent] scratch buffer instead of clobbering
+    ed.buffers[0] = buf.Buffer::from_text(3, "race.ddr", "initial")
+    ed.agent_cfg.command = "/bin/sh -c 'sleep 0.12; printf \"from_agent\\n\"'"
+    send_chars(&mut ed, ":ai wait")
+    send_enter(&mut ed)
+    assert(ed.agent_runner.is_running())
+    // User edits buffer while agent is running
+    send_chars(&mut ed, "iUSER_")
+    send_esc(&mut ed)
+    assert(ed.buffers[0].line_at(0) == "USER_initial")
+    done = false
+    deadline = time.monotonic_ms() + 5000
+    while time.monotonic_ms() < deadline {
+        if ed.poll_agent() { done = true; break }
+        sys.sleep_ms(15)
+    }
+    assert(done)
+    assert(ed.buffers[0].line_at(0) == "USER_initial")
+    assert(ed.buffers[ed.active_buf].path == "[Agent]")
+    assert(ed.buffers[ed.active_buf].line_at(0) == "from_agent")
+
+    // 5. Running spinner badge renders + Escape cancels running agent cleanly
+    ed.switch_buffer(0)
+    ed.agent_cfg.command = "/bin/sh -c 'sleep 10'"
+    send_chars(&mut ed, ":ai slow")
+    send_enter(&mut ed)
+    assert(ed.agent_runner.is_running())
+    rframe := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(rframe.as_str(), "sh 0s"))
+    send_esc(&mut ed)
+    assert(!ed.agent_runner.is_running())
+
+    // 6. Agent Picker via Space A + :agent use + Tab completion
+    send_chars(&mut ed, " A")
+    assert(ed.mode == .Picker)
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.kind == .Agents)
+            assert(p.items.len >= 6)
+        },
+        .None => { assert(false) },
+    }
+    send_chars(&mut ed, "claude")
+    send_enter(&mut ed)
+    assert(ed.mode == .Normal)
+    assert(ed.agent_cfg.provider == "claude")
+
+    send_chars(&mut ed, ":agent pic")
+    send_key(&mut ed, term.key_plain(.Tab))
+    assert(ed.cmd_input == "agent picker")
+    send_esc(&mut ed)
+}
+
+@test fn scroll_stability_and_mouse_decoding() {
+    // 1. SGR mouse decoding: wheel, modifier+wheel, horizontal scroll, extra button, wheel release
+    b_up := "\x1b[<64;10;5M".as_bytes()
+    (c1, e1) := term.decode_input(&b_up, false)
+    assert(c1 == b_up.len)
+    assert(e1 == .Mouse(term.MouseEvent { kind: .ScrollUp, col: 9, row: 4 }))
+
+    b_dn := "\x1b[<65;10;5M".as_bytes()
+    (c2, e2) := term.decode_input(&b_dn, false)
+    assert(c2 == b_dn.len)
+    assert(e2 == .Mouse(term.MouseEvent { kind: .ScrollDown, col: 9, row: 4 }))
+
+    b_shift_up := "\x1b[<68;10;5M".as_bytes()
+    (_, e3) := term.decode_input(&b_shift_up, false)
+    assert(e3 == .Mouse(term.MouseEvent { kind: .ScrollUp, col: 9, row: 4 }))
+
+    b_shift_dn := "\x1b[<69;10;5M".as_bytes()
+    (_, e4) := term.decode_input(&b_shift_dn, false)
+    assert(e4 == .Mouse(term.MouseEvent { kind: .ScrollDown, col: 9, row: 4 }))
+
+    b_ctrl_up := "\x1b[<80;10;5M".as_bytes()
+    (_, e5) := term.decode_input(&b_ctrl_up, false)
+    assert(e5 == .Mouse(term.MouseEvent { kind: .ScrollUp, col: 9, row: 4 }))
+
+    b_hleft := "\x1b[<66;10;5M".as_bytes()
+    (c6, e6) := term.decode_input(&b_hleft, false)
+    assert(c6 == b_hleft.len && e6 == .None)
+
+    b_hright := "\x1b[<67;10;5M".as_bytes()
+    (c7, e7) := term.decode_input(&b_hright, false)
+    assert(c7 == b_hright.len && e7 == .None)
+
+    b_extra := "\x1b[<128;10;5M".as_bytes()
+    (c8, e8) := term.decode_input(&b_extra, false)
+    assert(c8 == b_extra.len && e8 == .None)
+
+    b_rel := "\x1b[<64;10;5m".as_bytes()
+    (c9, e9) := term.decode_input(&b_rel, false)
+    assert(c9 == b_rel.len && e9 == .None)
+
+    // 2. ensure_cursor_x_visible_if_in_view preserves scroll_y when cursor is off-screen,
+    //    and adjusts scroll_x when cursor is inside the viewport
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 34
+    ed.term_rows = 24
+    ed.show_welcome = false
+    mut body := ""
+    for li in 0..100 {
+        if li == 60 {
+            body += "auto sum = add(1, 2);\n"
+        } else {
+            body += f"line {li}\n"
+        }
+    }
+    ed.buffers[0] = buf.Buffer::from_text(1, "scroll.cpp", body.as_str())
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 0, col: 0 })
+    for _ in 0..20 {
+        _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .ScrollDown, col: 20, row: 5 }))
+    }
+    assert(ed.buffers[0].scroll_y == 60)
+    ed.ensure_cursor_x_visible_if_in_view()
+    assert(ed.buffers[0].scroll_y == 60)
+    assert(ed.buffers[0].scroll_x == 0)
+
+    cache_key := ed.buffers[0].abs_path.clone()
+    ed.inlay_hint_cache.put(cache_key, ed_mod.InlayHintCache {
+        version: 1,
+        range_start: 60,
+        range_end: 60,
+        hints: [
+            lsp.InlayHint { line: 60, col: 8, label: ": int", kind: .Type, padding_left: false, padding_right: false },
+            lsp.InlayHint { line: 60, col: 15, label: "left:", kind: .Parameter, padding_left: false, padding_right: true },
+            lsp.InlayHint { line: 60, col: 18, label: "right:", kind: .Parameter, padding_left: false, padding_right: true },
+        ],
+    })
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 60, col: 18 })
+    ed.ensure_cursor_x_visible_if_in_view()
+    assert(ed.buffers[0].scroll_y == 60)
+    assert(ed.buffers[0].scroll_x > 0)
+
+    // 3. Live dunder lsp: scrolling past the +/-30-line inlay hint margin must NOT snap scroll_y back
+    tmp_d_res := fs.temp_dir("ded-scroll-inlay-lsp")
+    assert(tmp_d_res.ok)
+    tmp_d := tmp_d_res.value
+    defer { _ := fs.remove_all(tmp_d.clone()) }
+
+    ddr_path := f"{tmp_d}/main.ddr"
+    mut ddr_code := "fn add(left: i32, right: i32) -> i32 {\n    left + right\n}\nfn top_call() {\n    top_sum := add(1, 2)\n    print(top_sum)\n}\n"
+    for _ in 0..98 {
+        ddr_code += "// pad\n"
+    }
+    target_line := 106
+    ddr_code += "fn bottom_call() {\n    sum := add(1, 2)\n    print(sum)\n}\n"
+    assert(sys.write(ddr_path.clone(), ddr_code.clone()).is_ok())
+
+    mut ded_ed := ed_mod.Editor::new(.Helix, true, "", &[ddr_path.clone()])
+    defer { ded_ed.lsp_client.stop() }
+    ded_ed.term_cols = 100
+    ded_ed.term_rows = 24
+
+    mut got_top_hints := false
+    d1 := time.monotonic_ms() + 8000
+    while time.monotonic_ms() < d1 {
+        _ := ded_ed.tick_lsp()
+        if ded_ed.line_inlay_hints(4).len >= 3 {
+            got_top_hints = true
+            break
+        }
+        sys.sleep_ms(20)
+    }
+    assert(got_top_hints)
+    assert(ded_ed.buffers[ded_ed.active_buf].cursor().line == 0)
+
+    for _ in 0..30 {
+        _ := dispatch.handle_event(&mut ded_ed, .Mouse(term.MouseEvent { kind: .ScrollDown, col: 20, row: 5 }))
+    }
+    assert(ded_ed.buffers[ded_ed.active_buf].scroll_y == 90)
+
+    mut got_bottom_hints := false
+    d2 := time.monotonic_ms() + 8000
+    while time.monotonic_ms() < d2 {
+        _ := ded_ed.tick_lsp()
+        if ded_ed.line_inlay_hints(target_line).len >= 3 {
+            got_bottom_hints = true
+            break
+        }
+        sys.sleep_ms(20)
+    }
+    assert(got_bottom_hints)
+    assert(ded_ed.buffers[ded_ed.active_buf].scroll_y == 90)
+    assert(ded_ed.buffers[ded_ed.active_buf].cursor().line == 0)
+}
+
+@test fn editor_polish_cursor_paste_drag_search_and_agent() {
+    // 1. Off-screen cursor hiding (vertical & horizontal)
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.term_cols = 80
+    ed.term_rows = 24
+    ed.show_welcome = false
+    mut body50 := ""
+    for i in 0..50 {
+        body50 += f"line_{i}\n"
+    }
+    ed.buffers[0] = buf.Buffer::from_text(1, "cursor.txt", body50.as_str())
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 0, col: 0 })
+    f_in := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_in.as_str(), "\x1b[?25h"))
+
+    for _ in 0..10 {
+        _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .ScrollDown, col: 20, row: 5 }))
+    }
+    assert(ed.buffers[0].scroll_y == 30)
+    f_voff := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(!text.contains(f_voff.as_str(), "\x1b[?25h"))
+
+    ed.buffers[0].scroll_y = 0
+    ed.buffers[0].scroll_x = 20
+    f_hoff := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(!text.contains(f_hoff.as_str(), "\x1b[?25h"))
+
+    // 2. Left-edge clipping for tabs & wide chars straddling scroll_x
+    ed.term_cols = 40
+    ed.term_rows = 10
+    ed.buffers[0] = buf.Buffer::from_text(2, "tab.txt", "\tabc\n😀xyz")
+    ed.buffers[0].scroll_y = 0
+    ed.buffers[0].scroll_x = 2
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 0, col: 1 })
+    f_tab := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_tab.as_str(), "m  abc"))
+    assert(!text.contains(f_tab.as_str(), "   abc"))
+
+    ed.buffers[0].scroll_x = 1
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 1, col: 4 })
+    f_wide := bytes.decode(&render.render_frame(&mut ed)).unwrap()
+    assert(text.contains(f_wide.as_str(), "m xyz"))
+    assert(!text.contains(f_wide.as_str(), "  xyz"))
+
+    // 3. Viewport-scoped search matches
+    mut sbody := ""
+    for i in 0..100 {
+        if i == 5 || i == 52 || i == 58 || i == 95 {
+            sbody += "has needle here\n"
+        } else {
+            sbody += "plain line\n"
+        }
+    }
+    sb := buf.Buffer::from_text(3, "search.txt", sbody.as_str())
+    rm := sb.find_search_matches_in_range("needle", 50, 60)
+    assert(rm.len == 2)
+    assert(rm[0].line == 52 && rm[1].line == 58)
+
+    // 4. LSP window/logMessage ignored & window/showMessage filtered by type
+    mut lc := lsp.LspClient::new()
+    evs_log := lc.process_raw_message_for_test("{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"noisy\"}}")
+    assert(evs_log.len == 0)
+    evs_dbg := lc.process_raw_message_for_test("{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":4,\"message\":\"trace\"}}")
+    assert(evs_dbg.len == 0)
+    evs_warn := lc.process_raw_message_for_test("{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":2,\"message\":\"heads up\"}}")
+    assert(evs_warn.len == 1)
+
+    // 5. Bracketed paste decoding and raw atomic insertion
+    p_bytes := "\x1b[200~fn a() {\r\n    return (1)\r\n}\x1b[201~".as_bytes()
+    (p_cons, p_ev) := term.decode_input(&p_bytes, false)
+    assert(p_cons == p_bytes.len)
+    assert(p_ev == .Paste("fn a() {\n    return (1)\n}"))
+
+    p_inc := "\x1b[200~hello".as_bytes()
+    (inc_cons, inc_ev) := term.decode_input(&p_inc, false)
+    assert(inc_cons == 0 && inc_ev == .None)
+
+    ed.term_cols = 80
+    ed.term_rows = 24
+    ed.buffers[0] = buf.Buffer::from_text(4, "paste.ddr", "start\nend")
+    ed.buffers[0].scroll_y = 0
+    ed.buffers[0].scroll_x = 0
+    ed.buffers[0].set_primary_cursor(buf.Pos { line: 0, col: 5 })
+    send_chars(&mut ed, "i")
+    assert(ed.mode == .Insert)
+    _ := dispatch.handle_event(&mut ed, .Paste("(\n  foo"))
+    assert(ed.buffers[0].line_at(0) == "start(")
+    assert(ed.buffers[0].line_at(1) == "  foo")
+    assert(ed.buffers[0].line_at(2) == "end")
+    send_esc(&mut ed)
+    send_chars(&mut ed, "u")
+    assert(ed.buffers[0].line_count() == 2)
+    assert(ed.buffers[0].line_at(0) == "start")
+
+    send_chars(&mut ed, ":")
+    assert(ed.mode == .Command)
+    _ := dispatch.handle_event(&mut ed, .Paste("hello\r\nworld"))
+    assert(ed.cmd_input == "hello world")
+    send_esc(&mut ed)
+
+    // 6. Mouse drag selection & double-click word selection
+    ed.buffers[0] = buf.Buffer::from_text(5, "mouse.txt", "alpha beta_word gamma")
+    ed.buffers[0].scroll_y = 0
+    ed.buffers[0].scroll_x = 0
+    gw := ed.gutter_width()
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDown, col: gw + 6, row: 1 }))
+    assert(ed.mode == .Normal)
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDrag, col: gw + 10, row: 1 }))
+    assert(ed.mode == .Select)
+    sel_drag := ed.buffers[0].primary_sel()
+    assert(sel_drag.anchor == buf.Pos { line: 0, col: 6 })
+    assert(sel_drag.head == buf.Pos { line: 0, col: 10 })
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftUp, col: gw + 10, row: 1 }))
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDrag, col: gw + 14, row: 1 }))
+    assert(ed.buffers[0].primary_sel().head == buf.Pos { line: 0, col: 10 })
+
+    // Double-click on 'beta_word' selects whole word
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDown, col: gw + 8, row: 1 }))
+    _ := dispatch.handle_event(&mut ed, .Mouse(term.MouseEvent { kind: .LeftDown, col: gw + 8, row: 1 }))
+    assert(ed.mode == .Select)
+    sel_dbl := ed.buffers[0].primary_sel()
+    assert(sel_dbl.anchor == buf.Pos { line: 0, col: 6 })
+    assert(sel_dbl.head == buf.Pos { line: 0, col: 15 })
+
+    // 7. Agent fence extraction + non-blocking large stdin delivery (>100 KB)
+    multi_fence := "Small stub:\n```ddr\nx := 1\n```\nFull implementation:\n```ddr\nfn full() -> i32 {\n    return 42\n}\n```\n"
+    assert(agent.clean_generated_output(multi_fence.as_str(), true, false) == "fn full() -> i32 {\n    return 42\n}")
+
+    nested_fence := "````markdown\nExample:\n```ddr\nhi()\n```\n````\n"
+    assert(agent.clean_generated_output(nested_fence.as_str(), true, false) == "Example:\n```ddr\nhi()\n```")
+
+    unclosed_fence := "```ddr\nfn tail() {}\n"
+    assert(agent.clean_generated_output(unclosed_fence.as_str(), true, false) == "fn tail() {}")
+
+    mut big_payload := ""
+    for _ in 0..7000 {
+        big_payload += "0123456789abcdef\n"
+    }
+    assert(big_payload.len > 100000)
+    mut runner := agent.AgentRunner::new()
+    defer { runner.cancel() }
+    rc_big := agent.ResolvedCommand {
+        label: "cat",
+        prog: "/bin/cat",
+        args: [],
+        use_stdin: true,
+        stdin_payload: big_payload.clone(),
+    }
+    assert(runner.start(&rc_big, "", 10).is_ok())
+    mut cat_out := ""
+    mut cat_ok := false
+    mut cat_done := false
+    d_cat := time.monotonic_ms() + 8000
+    while time.monotonic_ms() < d_cat {
+        match runner.poll() {
+            .Completed(ok, _, out_s, _) => {
+                cat_ok = ok
+                cat_out = out_s
+                cat_done = true
+                break
+            },
+            _ => {},
+        }
+        sys.sleep_ms(10)
+    }
+    assert(cat_done && cat_ok)
+    assert(cat_out.len == big_payload.len)
+}
+
+@test fn syntax_multilang_detection_and_lexers() {
+    reg := hl.SyntaxRegistry::defaults()
+    assert(reg.lang_count() >= 55)
+
+    // 1. Extension, exact filename, prefix & shebang detection
+    assert(reg.detect_lang("main.cpp", "") == "cpp")
+    assert(reg.detect_lang("Program.cs", "") == "csharp")
+    assert(reg.detect_lang("Main.java", "") == "java")
+    assert(reg.detect_lang("App.kt", "") == "kotlin")
+    assert(reg.detect_lang("View.swift", "") == "swift")
+    assert(reg.detect_lang("build.zig", "") == "zig")
+    assert(reg.detect_lang("index.html", "") == "html")
+    assert(reg.detect_lang("App.svelte", "") == "html")
+    assert(reg.detect_lang("icon.svg", "") == "xml")
+    assert(reg.detect_lang("style.css", "") == "css")
+    assert(reg.detect_lang("theme.scss", "") == "scss")
+    assert(reg.detect_lang("ci.yml", "") == "yaml")
+    assert(reg.detect_lang("schema.sql", "") == "sql")
+    assert(reg.detect_lang("init.lua", "") == "lua")
+    assert(reg.detect_lang("Gemfile", "") == "ruby")
+    assert(reg.detect_lang("Dockerfile", "") == "dockerfile")
+    assert(reg.detect_lang("Dockerfile.prod", "") == "dockerfile")
+    assert(reg.detect_lang("Makefile", "") == "makefile")
+    assert(reg.detect_lang("CMakeLists.txt", "") == "cmake")
+    assert(reg.detect_lang("flake.nix", "") == "nix")
+    assert(reg.detect_lang("main.tf", "") == "hcl")
+    assert(reg.detect_lang("fix.patch", "") == "diff")
+    assert(reg.detect_lang("paper.tex", "") == "latex")
+    assert(reg.detect_lang("shader.wgsl", "") == "glsl")
+    assert(reg.detect_lang("Token.sol", "") == "solidity")
+    assert(reg.detect_lang(".env.production", "") == "ini")
+    assert(reg.detect_lang("scripts/deploy", "#!/usr/bin/env python3") == "python")
+    assert(reg.detect_lang("scripts/run", "#!/bin/bash") == "shell")
+    assert(reg.detect_lang("scripts/tool", "#!/usr/bin/env node") == "javascript")
+    assert(reg.detect_lang("scripts/task", "#!/usr/bin/env ruby") == "ruby")
+
+    // 2. Rust lifetimes (NOT unterminated strings) + macro! + raw string
+    (rt, rs) := reg.tokenize_line("rust", "fn foo<'a>(s: &'a str) { println!(\"hi\"); }", .Normal)
+    assert(rs == .Normal)
+    mut saw_lifetime := false
+    mut saw_macro := false
+    mut saw_str := false
+    for t in &rt {
+        if t.kind == .Attribute && t.end - t.start == 2 { saw_lifetime = true }
+        if t.kind == .Attribute && t.end - t.start == 8 { saw_macro = true }
+        if t.kind == .String { saw_str = true }
+    }
+    assert(saw_lifetime && saw_macro && saw_str)
+
+    // 3. C++ preprocessor + HTML markup + CSS + YAML + SQL + Lua + Diff + LaTeX
+    (cppt, _) := reg.tokenize_line("cpp", "#include <vector>", .Normal)
+    assert(cppt.len >= 2 && cppt[0].kind == .Attribute && cppt[1].kind == .String)
+
+    (ht1, hs1) := reg.tokenize_line("html", "<div class=\"hero\"><!-- comment", .Normal)
+    assert(hs1 == .BlockComment(1))
+    assert(ht1.len >= 5 && ht1[1].kind == .Keyword && ht1[2].kind == .Property && ht1[4].kind == .String)
+    (ht2, hs2) := reg.tokenize_line("html", "end --> &amp;", hs1)
+    assert(hs2 == .Normal && ht2[0].kind == .Comment)
+
+    (csst, _) := reg.tokenize_line("css", "@media (min-width: 768px) { .card { color: #1e1e2e; } }", .Normal)
+    assert(csst.len >= 6 && csst[0].kind == .Keyword)
+
+    (yt, _) := reg.tokenize_line("yaml", "enabled: true # flag", .Normal)
+    assert(yt.len >= 4 && yt[0].kind == .Property && yt[2].kind == .Constant && yt[3].kind == .Comment)
+
+    (sqlt, _) := reg.tokenize_line("sql", "select id FROM users -- query", .Normal)
+    assert(sqlt.len >= 5 && sqlt[0].kind == .Keyword && sqlt[2].kind == .Keyword && sqlt[4].kind == .Comment)
+
+    (lt1, ls1) := reg.tokenize_line("lua", "local s = [[hello", .Normal)
+    assert(lt1[0].kind == .Keyword && ls1 == .LongString(0))
+    (lt2, ls2) := reg.tokenize_line("lua", "world]] -- done", ls1)
+    assert(lt2[0].kind == .String && ls2 == .Normal)
+
+    (dt_add, _) := reg.tokenize_line("diff", "+added line", .Normal)
+    (dt_del, _) := reg.tokenize_line("diff", "-removed line", .Normal)
+    (dt_hunk, _) := reg.tokenize_line("diff", "@@ -1,2 +1,2 @@", .Normal)
+    assert(dt_add[0].kind == .String && dt_del[0].kind == .Control && dt_hunk[0].kind == .Attribute)
+
+    (lxt, _) := reg.tokenize_line("latex", "\\section{Intro} $x+y$ % note", .Normal)
+    assert(lxt[0].kind == .Keyword)
+
+    // 4. Markdown embedded fenced code block highlighting!
+    (md1, ms1) := reg.tokenize_line("markdown", "```rust", .Normal)
+    assert(md1[0].kind == .Attribute)
+    rust_idx := reg.index_of("rust")
+    assert(ms1 == .CodeFence(rust_idx))
+    (md2, ms2) := reg.tokenize_line("markdown", "fn main() { return; }", ms1)
+    assert(ms2 == .CodeFence(rust_idx))
+    assert(md2.len >= 2 && md2[0].kind == .Keyword && md2[1].kind == .Function)
+    (md3, ms3) := reg.tokenize_line("markdown", "```", ms2)
+    assert(md3[0].kind == .Attribute && ms3 == .Normal)
+}
+
+@test fn syntax_config_custom_langs_extends_styles_and_dropin_dir() {
+    toml_src := """
+[syntax]
+enabled = true
+bold_keywords = true
+italic_comments = false
+
+[syntax.extensions]
+h = "cpp"
+mycfg = "toml"
+
+[syntax.filenames]
+MyTaskfile = "makefile"
+
+[syntax.styles]
+keyword = "bold #ff79c6"
+comment = "noitalic teal"
+
+[syntax.languages.cuda]
+name = "CUDA C++"
+extends = "cpp"
+extensions = ["cu", "cuh"]
+keywords = ["__global__", "__device__"]
+types = ["dim3", "float4"]
+"""
+    parsed := cfg.parse_toml(toml_src.as_str())
+    assert(parsed.syntax.bold_keywords)
+    assert(!parsed.syntax.italic_comments)
+    assert(parsed.syntax.languages.len == 1)
+    assert(parsed.syntax.languages[0].id == "cuda")
+    assert(parsed.syntax.languages[0].extends == "cpp")
+
+    // Roundtrip config serialization
+    rt_toml := parsed.to_toml()
+    reparsed := cfg.parse_toml(rt_toml.as_str())
+    assert(reparsed.syntax.languages.len == 1)
+    assert(reparsed.syntax.languages[0].id == "cuda")
+
+    // Drop-in ~/.config/ded/syntaxes/*.toml directory loading
+    tmp_res := fs.temp_dir("ded-syntax-test")
+    assert(tmp_res.ok)
+    tmp_dir := tmp_res.value
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+    dropin := """
+id = "mylang"
+name = "MyLang"
+extensions = ["myl"]
+comment = "##"
+keywords = ["proc", "emit"]
+control = ["when", "stop"]
+types = ["Signal"]
+"""
+    dropin_path := f"{tmp_dir}/mylang.toml"
+    assert(sys.write(dropin_path.clone(), dropin).is_ok())
+
+    mut syn_cfg := reparsed.syntax.clone_cfg()
+    syn_cfg.syntax_dir = tmp_dir.clone()
+    reg := hl.SyntaxRegistry::from_config(&syn_cfg, "")
+
+    // Overrides & custom languages work
+    assert(reg.detect_lang("hdr.h", "") == "cpp")
+    assert(reg.detect_lang("app.mycfg", "") == "toml")
+    assert(reg.detect_lang("MyTaskfile", "") == "makefile")
+    assert(reg.detect_lang("kernel.cu", "") == "cuda")
+    assert(reg.detect_lang("flow.myl", "") == "mylang")
+
+    // `cuda` inherits `cpp` keywords (`constexpr`) AND adds `__global__` and `dim3`
+    (ct, _) := reg.tokenize_line("cuda", "__global__ constexpr void run(dim3 g) {}", .Normal)
+    assert(ct.len >= 5 && ct[0].kind == .Keyword && ct[1].kind == .Keyword && ct[2].kind == .Type)
+
+    // Drop-in `mylang` works
+    (mt, _) := reg.tokenize_line("mylang", "proc send(s: Signal) when ## note", .Normal)
+    assert(mt.len >= 6 && mt[0].kind == .Keyword && mt[mt.len - 1].kind == .Comment)
+
+    // Style overrides (RGB + palette + bold/italic)
+    th := theme.get_theme(.CatppuccinMocha)
+    kw_st := reg.token_style(&th, .Keyword)
+    assert(kw_st.bold && kw_st.fg == theme.Rgb { r: 255, g: 121, b: 198 })
+    cm_st := reg.token_style(&th, .Comment)
+    assert(!cm_st.italic && cm_st.fg == th.teal)
+
+    // dump_lang_toml produces valid re-parseable TOML
+    dumped := reg.dump_lang_toml("rust")
+    mut reg2 := hl.SyntaxRegistry::defaults()
+    assert(reg2.load_toml_lang("rust_copy", dumped.as_str()).is_ok())
+}
+
+@test fn syntax_editor_picker_commands_and_comments() {
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    ed.buffers[0] = buf.Buffer::from_text(1, "script.lua", "local x = 1")
+    assert(ed.buffers[0].lang == "lua")
+
+    // Language-aware comments: Lua `--`, SQL `--`, HTML `<!-- -->`, CSS `/* */`
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "-- local x = 1")
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "local x = 1")
+
+    ed.execute_command("lang html")
+    assert(ed.buffers[0].lang == "html")
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "<!-- local x = 1 -->")
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "local x = 1")
+
+    ed.execute_command("ft css")
+    assert(ed.buffers[0].lang == "css")
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "/* local x = 1 */")
+    ed.toggle_comment()
+    assert(ed.buffers[0].line_at(0) == "local x = 1")
+
+    // Live-preview Language Picker: preview + Escape revert + Enter commit
+    ed.execute_command("lang")
+    assert(ed.mode == .Picker)
+    assert(ed.buffers[0].lang == "css")
+    send_key(&mut ed, term.key_plain(.Down))
+    assert(ed.buffers[0].lang != "css")
+    send_esc(&mut ed)
+    assert(ed.mode == .Normal)
+    assert(ed.buffers[0].lang == "css")
+
+    ed.execute_command("lang")
+    send_chars(&mut ed, "rust")
+    send_key(&mut ed, term.key_plain(.Enter))
+    assert(ed.mode == .Normal)
+    assert(ed.buffers[0].lang == "rust")
+
+    // :syntax off / on / dump
+    ed.execute_command("syntax off")
+    assert(!ed.syntax_cfg.enabled)
+    (off_t, _) := ed.syntax.tokenize_line("rust", "fn main() {}", .Normal)
+    assert(off_t.len == 0)
+    ed.execute_command("syntax on")
+    assert(ed.syntax_cfg.enabled)
+
+    ed.execute_command("syntax dump rust")
+    assert(ed.buffers[ed.active_buf].lang == "toml")
+    assert(text.contains(ed.buffers[ed.active_buf].full_text().as_str(), "id = \"rust\""))
+}
+
+@test fn lsp_multilang_config_resolution_and_commands() {
+    // 1. Built-in multi-language LSP candidates cover major ecosystems
+    assert(lsp.candidate_commands_for_lang("dunder").len >= 1)
+    assert(lsp.candidate_commands_for_lang("rust").len >= 1)
+    assert(lsp.candidate_commands_for_lang("cpp").len >= 2)
+    assert(lsp.candidate_commands_for_lang("python").len >= 4)
+    assert(lsp.candidate_commands_for_lang("typescript").len >= 2)
+    assert(lsp.candidate_commands_for_lang("go").len >= 1)
+    assert(lsp.candidate_commands_for_lang("zig").len >= 1)
+    assert(lsp.candidate_commands_for_lang("html").len >= 1)
+    assert(lsp.candidate_commands_for_lang("css").len >= 1)
+    assert(lsp.candidate_commands_for_lang("yaml").len >= 1)
+    assert(lsp.candidate_commands_for_lang("toml").len >= 1)
+    assert(lsp.candidate_commands_for_lang("sql").len >= 1)
+    assert(lsp.candidate_commands_for_lang("hcl").len >= 1)
+    assert(lsp.candidate_commands_for_lang("markdown").len >= 1)
+    assert(lsp.candidate_commands_for_lang("latex").len >= 1)
+
+    // 2. Quoted command-line parsing
+    parsed_cmd := lsp.parse_command_line("R --slave -e \"languageserver::run()\"")
+    match parsed_cmd {
+        .Some((prog, args)) => {
+            assert(prog == "R")
+            assert(args.len == 3)
+            assert(args[2] == "languageserver::run()")
+        },
+        .None => { assert(false) },
+    }
+
+    // 3. Resolution priority: CLI override > [lsp.servers] > custom syntax lsp > PATH built-in
+    mut lcfg := lsp.LspConfig::defaults()
+    lcfg.set_server("python", "my-py-lsp --stdio")
+    lcfg.set_server("yaml", "off")
+    match lsp.resolve_server_command("python", "", &lcfg, "syntax-lsp") {
+        .Some((p, a)) => { assert(p == "my-py-lsp" && a.len == 1 && a[0] == "--stdio") },
+        .None => { assert(false) },
+    }
+    // Disabled via "off"
+    assert(lsp.resolve_server_command("yaml", "", &lcfg, "").is_none())
+    // Custom syntax TOML `lsp` field works when not overridden
+    match lsp.resolve_server_command("mylang", "", &lcfg, "mylang-ls --stdio") {
+        .Some((p, _)) => { assert(p == "mylang-ls") },
+        .None => { assert(false) },
+    }
+
+    // 4. Editor `:lsp set` and `:lsp servers`
+    mut ed := ed_mod.Editor::new(.Vim, false, "", &[])
+    ed.execute_command("lsp set py basedpyright-langserver --stdio")
+    assert(ed.lsp_cfg.get_server("python") == .Some("basedpyright-langserver --stdio"))
+    ed.execute_command("lsp servers")
+    assert(ed.buffers[ed.active_buf].path == "[LSP Servers]")
+    assert(text.contains(ed.buffers[ed.active_buf].full_text().as_str(), "basedpyright-langserver --stdio"))
+}
+
+@test fn self_updater_semver_release_json_and_sha256() {
+    // 1. Semver comparison
+    assert(updater.compare_semver("0.2.0", "0.1.0") > 0)
+    assert(updater.compare_semver("v0.2.0", "0.2.0") == 0)
+    assert(updater.compare_semver("0.2.0-rc.1", "0.2.0") < 0)
+    assert(updater.compare_semver("1.0.0", "0.99.9") > 0)
+    assert(updater.is_newer_version("v0.3.0", "0.2.0"))
+    assert(!updater.is_newer_version("v0.2.0", "0.2.0"))
+
+    // 2. GitHub Release JSON parsing & target asset matching
+    sample_json := """
+{
+  "tag_name": "v0.3.0",
+  "name": "ded v0.3.0",
+  "html_url": "https://github.com/Mik-pe/ded/releases/tag/v0.3.0",
+  "published_at": "2026-12-14T12:00:00Z",
+  "body": "Multi-language syntax + LSP + self-updater",
+  "assets": [
+    {"name": "ded-arm64-macos", "size": 1234567, "browser_download_url": "https://example.com/ded-arm64-macos"},
+    {"name": "ded-x86_64-linux", "size": 1654321, "browser_download_url": "https://example.com/ded-x86_64-linux"},
+    {"name": "SHA256SUMS.txt", "size": 256, "browser_download_url": "https://example.com/SHA256SUMS.txt"}
+  ]
+}
+"""
+    rel := match updater.parse_release_json(sample_json.as_str(), "arm64-macos") {
+        .Ok(r) => r,
+        .Err(_) => { assert(false); return },
+    }
+    assert(rel.tag == "v0.3.0")
+    assert(rel.version == "0.3.0")
+    assert(rel.asset_name == "ded-arm64-macos")
+    assert(rel.asset_url == "https://example.com/ded-arm64-macos")
+    assert(rel.checksums_url == "https://example.com/SHA256SUMS.txt")
+
+    // 3. SHA256SUMS.txt parsing & real file hashing
+    sums := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ded-x86_64-linux\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *ded-arm64-macos\n"
+    assert(updater.parse_sha256_for_asset(sums.as_str(), "ded-arm64-macos") == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    assert(updater.parse_sha256_for_asset(sums.as_str(), "ded-x86_64-linux") == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+    tmp_res := fs.temp_dir("ded-updater-test")
+    assert(tmp_res.ok)
+    tmp_dir := tmp_res.value
+    defer { _ := fs.remove_all(tmp_dir.clone()) }
+    sample_file := f"{tmp_dir}/sample.bin"
+    assert(sys.write(sample_file.clone(), "hello ded").is_ok())
+    h := match updater.compute_file_sha256(sample_file.as_str()) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); return },
+    }
+    assert(h.len == 64)
 }

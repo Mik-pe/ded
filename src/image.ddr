@@ -180,6 +180,7 @@ pub fn parse_bmp_rgb(raw: &[]u8) -> Option<(i32, i32, []u8)> {
 }
 
 fn sips_dimensions(file_path: &str) -> (i32, i32) {
+    if !target_is("darwin") { return (0, 0) }
     mut cmd := proc.Command::new("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file_path.str()])
     cmd.set_stdio(.Null, .Pipe, .Null)
     cmd.set_timeout(1200)
@@ -221,20 +222,24 @@ fn sips_dimensions(file_path: &str) -> (i32, i32) {
 }
 
 fn convert_to_scaled_bmp(src_path: &str, max_px: i32) -> Option<(i32, i32, []u8)> {
+    if !target_is("darwin") && proc.env("DUNDERDOS").is_some() { return .None }
     base_tmp := proc.env("TMPDIR").unwrap_or("/tmp")
     stamp := time.monotonic_ms()
     tmp_bmp := path.join(base_tmp, f"ded_img_{stamp}.bmp")
 
-    mut cmd := proc.Command::new("sips", ["-s", "format", "bmp", "-Z", max_px.str(), src_path.str(), "--out", tmp_bmp.clone()])
-    cmd.set_stdio(.Null, .Null, .Null)
-    cmd.set_timeout(1500)
-    out := cmd.exec()
     mut loaded: Option<(i32, i32, []u8)> = .None
-    if out.succeeded() && fs.exists(tmp_bmp.as_str()) {
-        if .Ok(raw_bmp) := sys.read_bytes_limit(tmp_bmp.clone(), 16777216) {
-            loaded = parse_bmp_rgb(&raw_bmp)
+    if target_is("darwin") {
+        mut cmd := proc.Command::new("sips", ["-s", "format", "bmp", "-Z", max_px.str(), src_path.str(), "--out", tmp_bmp.clone()])
+        cmd.set_stdio(.Null, .Null, .Null)
+        cmd.set_timeout(1500)
+        out := cmd.exec()
+        if out.succeeded() && fs.exists(tmp_bmp.as_str()) {
+            if .Ok(raw_bmp) := sys.read_bytes_limit(tmp_bmp.clone(), 16777216) {
+                loaded = parse_bmp_rgb(&raw_bmp)
+            }
         }
-    } else {
+    }
+    if loaded.is_none() {
         // Linux / ImageMagick fallback
         mut mag := proc.Command::new("magick", [src_path.str(), "-resize", f"{max_px}x{max_px}", f"BMP3:{tmp_bmp}"])
         mag.set_stdio(.Null, .Null, .Null)
@@ -246,24 +251,28 @@ fn convert_to_scaled_bmp(src_path: &str, max_px: i32) -> Option<(i32, i32, []u8)
             }
         }
     }
-    _ := fs.remove_all(tmp_bmp)
+    _ := sys.remove_file(tmp_bmp)
     loaded
 }
 
 fn convert_to_png_bytes(src_path: &str) -> Option<[]u8> {
+    if !target_is("darwin") && proc.env("DUNDERDOS").is_some() { return .None }
     base_tmp := proc.env("TMPDIR").unwrap_or("/tmp")
     stamp := time.monotonic_ms()
     tmp_png := path.join(base_tmp, f"ded_kitty_{stamp}.png")
-    mut cmd := proc.Command::new("sips", ["-s", "format", "png", src_path.str(), "--out", tmp_png.clone()])
-    cmd.set_stdio(.Null, .Null, .Null)
-    cmd.set_timeout(1500)
-    out := cmd.exec()
     mut res: Option<[]u8> = .None
-    if out.succeeded() && fs.exists(tmp_png.as_str()) {
-        if .Ok(raw_png) := sys.read_bytes_limit(tmp_png.clone(), 8388608) {
-            res = .Some(move raw_png)
+    if target_is("darwin") {
+        mut cmd := proc.Command::new("sips", ["-s", "format", "png", src_path.str(), "--out", tmp_png.clone()])
+        cmd.set_stdio(.Null, .Null, .Null)
+        cmd.set_timeout(1500)
+        out := cmd.exec()
+        if out.succeeded() && fs.exists(tmp_png.as_str()) {
+            if .Ok(raw_png) := sys.read_bytes_limit(tmp_png.clone(), 8388608) {
+                res = .Some(move raw_png)
+            }
         }
-    } else {
+    }
+    if res.is_none() {
         mut mag := proc.Command::new("magick", [src_path.str(), f"PNG:{tmp_png}"])
         mag.set_stdio(.Null, .Null, .Null)
         mag.set_timeout(1500)
@@ -274,7 +283,7 @@ fn convert_to_png_bytes(src_path: &str) -> Option<[]u8> {
             }
         }
     }
-    _ := fs.remove_all(tmp_png)
+    _ := sys.remove_file(tmp_png)
     res
 }
 

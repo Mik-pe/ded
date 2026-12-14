@@ -1,5 +1,6 @@
 capability stdio, unsafe
 
+import .os_compat as os_compat
 import std.bytes as bytes
 import std.signal as sig
 import std.terminal as sterm
@@ -57,6 +58,7 @@ pub enum InputEvent {
     None,
     Key(KeyEvent),
     Mouse(MouseEvent),
+    Paste(string),
     Eof,
 }
 
@@ -183,10 +185,20 @@ fn probe_kitty_graphics() -> (bool, []u8) {
 
 impl Terminal {
     pub fn enter() -> Result<Terminal, sys.IoError> {
+        Self::enter_with_opts(false)
+    }
+
+    pub fn enter_with_opts(skip_kitty_probe: bool) -> Result<Terminal, sys.IoError> {
         _ := sig.ignore_sigpipe()
         raw := sterm.RawMode::enter()?
-        _ := write_stdout_str("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J")
-        (has_kitty, leftover) := probe_kitty_graphics()
+        _ := write_stdout_str("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[2J")
+        mut has_kitty := false
+        mut leftover: []u8 = []
+        if !skip_kitty_probe {
+            (hk, lo) := probe_kitty_graphics()
+            has_kitty = hk
+            leftover = move lo
+        }
         .Ok(Terminal {
             raw: .Some(move raw),
             in_buf: move leftover,
@@ -200,7 +212,7 @@ impl Terminal {
     pub fn leave(&mut self) {
         if !self.active { return }
         self.active = false
-        _ := write_stdout_str("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1006l\x1b[?1000l\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l")
+        _ := write_stdout_str("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l")
         self.raw = .None
     }
 
@@ -217,23 +229,27 @@ impl Terminal {
 
     fn compact(&mut self) {
         if self.in_head > 0 {
-            bytes.consume_prefix(&mut self.in_buf, self.in_head)
+            os_compat.consume_prefix_bytes(&mut self.in_buf, self.in_head)
             self.in_head = 0
         }
     }
 
     fn pop_buffered(&mut self, expired: bool) -> InputEvent {
-        if self.in_head >= self.in_buf.len { return .None }
-        slice := &self.in_buf[self.in_head..self.in_buf.len]
-        (consumed, ev) := decode_input(&slice, expired)
-        if consumed > 0 {
+        while self.in_head < self.in_buf.len {
+            slice := &self.in_buf[self.in_head..self.in_buf.len]
+            (consumed, ev) := decode_input(&slice, expired)
+            if consumed <= 0 {
+                break
+            }
             self.in_head += consumed
             self.esc_since_ms = 0
             if self.in_head >= self.in_buf.len {
                 self.in_buf.clear()
                 self.in_head = 0
             }
-            return ev
+            if ev != .None {
+                return ev
+            }
         }
         .None
     }
@@ -258,10 +274,12 @@ impl Terminal {
 
         self.compact()
         now0 := time.monotonic_ms()
+        mut is_paste_pending := starts_with_paste_open(&self.in_buf)
+        mut expiry_ms: i64 = if is_paste_pending { 500 } else { 25 }
         if self.in_buf.len > 0 {
             if self.esc_since_ms == 0 {
                 self.esc_since_ms = now0
-            } else if now0 - self.esc_since_ms >= 25 {
+            } else if now0 - self.esc_since_ms >= expiry_ms {
                 mut lsp_rdy := false
                 if lsp_fd >= 0 {
                     mut lf: []u8 = []
@@ -281,9 +299,15 @@ impl Terminal {
             }
         }
         has_esc_pending := self.in_buf.len > 0 && self.in_buf[0] == 27
-        eff_timeout := if has_esc_pending && timeout_ms > 25 { 25 }
-        else if self.in_buf.len > 0 && timeout_ms > 50 { 50 }
-        else { timeout_ms }
+        eff_timeout := if is_paste_pending {
+            if timeout_ms > 50 { 50 } else { timeout_ms }
+        } else if has_esc_pending && timeout_ms > 25 {
+            25
+        } else if self.in_buf.len > 0 && timeout_ms > 50 {
+            50
+        } else {
+            timeout_ms
+        }
 
         mut fds: []u8 = []
         append_pollfd(&mut fds, 0, 1)
@@ -303,7 +327,9 @@ impl Terminal {
         }
         if rc == 0 {
             if self.in_buf.len > 0 {
-                return (self.pop_buffered(true), false)
+                if !is_paste_pending || (self.esc_since_ms > 0 && time.monotonic_ms() - self.esc_since_ms >= expiry_ms) {
+                    return (self.pop_buffered(true), false)
+                }
             }
             return (.None, false)
         }
@@ -317,21 +343,58 @@ impl Terminal {
         rev_in := read_u16_le(&fds, 6)
         mut ev: InputEvent = .None
         if rev_in.bit_and(1 + 16 + 8) != 0 {
+            read_sz := if is_paste_pending { 4096 } else { 1024 }
+            mut read_n: i64 = 0
             unsafe {
-                self.in_buf.reserve(self.in_buf.len + 256)
-                n := sys.fd_read(0, &mut self.in_buf, 256)
-                if n == 0 && self.in_buf.len == 0 {
+                self.in_buf.reserve(self.in_buf.len + read_sz)
+                read_n = sys.fd_read(0, &mut self.in_buf, i64(read_sz))
+                if read_n == 0 && self.in_buf.len == 0 {
                     return (.Eof, lsp_ready)
                 }
+            }
+            is_paste_pending = starts_with_paste_open(&self.in_buf)
+            if is_paste_pending && read_n > 0 {
+                self.esc_since_ms = time.monotonic_ms()
             }
             ev = self.pop_buffered(false)
             if ev == .None && self.in_buf.len > 0 && self.esc_since_ms == 0 {
                 self.esc_since_ms = time.monotonic_ms()
             }
-        } else if self.in_buf.len > 0 && self.esc_since_ms > 0 && time.monotonic_ms() - self.esc_since_ms >= 25 {
-            ev = self.pop_buffered(true)
+        } else {
+            expiry_ms = if is_paste_pending { 500 } else { 25 }
+            if self.in_buf.len > 0 && self.esc_since_ms > 0 && time.monotonic_ms() - self.esc_since_ms >= expiry_ms {
+                ev = self.pop_buffered(true)
+            }
         }
         (ev, lsp_ready)
+    }
+
+    pub fn pop_ready_event(&mut self) -> InputEvent {
+        buffered := self.pop_buffered(false)
+        if buffered != .None {
+            return buffered
+        }
+
+        mut fds: []u8 = []
+        append_pollfd(&mut fds, 0, 1)
+        mut rc: i64 = 0
+        unsafe { rc = sys.fd_poll(&mut fds, 1, 0) }
+        if rc > 0 && read_u16_le(&fds, 6).bit_and(1 + 16 + 8) != 0 {
+            self.compact()
+            unsafe {
+                self.in_buf.reserve(self.in_buf.len + 1024)
+                n := sys.fd_read(0, &mut self.in_buf, 1024)
+                if n == 0 && self.in_buf.len == 0 {
+                    return .Eof
+                }
+            }
+            ev := self.pop_buffered(false)
+            if ev == .None && self.in_buf.len > 0 && self.esc_since_ms == 0 {
+                self.esc_since_ms = time.monotonic_ms()
+            }
+            return ev
+        }
+        .None
     }
 }
 
@@ -408,11 +471,21 @@ fn parse_sgr_mouse(params: &[]u8, final_byte: u8) -> InputEvent {
     btn := nums[0]
     col := if nums[1] > 0 { nums[1] - 1 } else { 0 }
     row := if nums[2] > 0 { nums[2] - 1 } else { 0 }
-    if btn == 64 {
-        return .Mouse(MouseEvent { kind: .ScrollUp, col: col, row: row })
+    if btn.bit_and(64) != 0 {
+        if final_byte == b'm' {
+            return .None
+        }
+        wheel := btn.bit_and(3)
+        if wheel == 0 {
+            return .Mouse(MouseEvent { kind: .ScrollUp, col: col, row: row })
+        }
+        if wheel == 1 {
+            return .Mouse(MouseEvent { kind: .ScrollDown, col: col, row: row })
+        }
+        return .None
     }
-    if btn == 65 {
-        return .Mouse(MouseEvent { kind: .ScrollDown, col: col, row: row })
+    if btn.bit_and(128) != 0 {
+        return .None
     }
     base_btn := btn.bit_and(3)
     if base_btn == 0 {
@@ -474,6 +547,51 @@ fn decode_single_byte(b: u8) -> InputEvent {
     .None
 }
 
+fn starts_with_paste_open(data: &[]u8) -> bool {
+    data.len >= 6 &&
+        data[0] == 27 &&
+        data[1] == b'[' &&
+        data[2] == b'2' &&
+        data[3] == b'0' &&
+        data[4] == b'0' &&
+        data[5] == b'~'
+}
+
+fn find_paste_close(data: &[]u8, start: i32) -> i32 {
+    mut i := if start < 0 { 0 } else { start }
+    while i + 5 < data.len {
+        if data[i] == 27 &&
+            data[i + 1] == b'[' &&
+            data[i + 2] == b'2' &&
+            data[i + 3] == b'0' &&
+            data[i + 4] == b'1' &&
+            data[i + 5] == b'~' {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn normalize_paste_bytes(data: &[]u8, start: i32, end: i32) -> string {
+    if end <= start { return "" }
+    mut out: []u8 = []
+    out.reserve(end - start)
+    mut i := start
+    while i < end {
+        if data[i] == b'\r' {
+            if i + 1 < end && data[i + 1] == b'\n' {
+                i += 1
+            }
+            out.push(b'\n')
+        } else {
+            out.push(data[i])
+        }
+        i += 1
+    }
+    bytes.decode(&out).unwrap_or_default()
+}
+
 pub fn decode_input(data: &[]u8, expired: bool) -> (i32, InputEvent) {
     if data.len == 0 { return (0, .None) }
     b0 := data[0]
@@ -508,6 +626,17 @@ pub fn decode_input(data: &[]u8, expired: bool) -> (i32, InputEvent) {
                             have_semi = true
                         }
                         k += 1
+                    }
+                    if v == b'~' && p1 == 200 {
+                        body_start := i + 1
+                        close_idx := find_paste_close(data, body_start)
+                        if close_idx >= 0 {
+                            return (close_idx + 6, .Paste(normalize_paste_bytes(data, body_start, close_idx)))
+                        }
+                        if expired || data.len >= 2097152 {
+                            return (data.len, .Paste(normalize_paste_bytes(data, body_start, data.len)))
+                        }
+                        return (0, .None)
                     }
                     return (i + 1, decode_csi_final(v, p1, p2))
                 }
