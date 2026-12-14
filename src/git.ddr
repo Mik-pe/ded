@@ -156,3 +156,159 @@ pub fn file_diff_marks(file_abs: &str, line_count: i32) -> []DiffKind {
     if !out.succeeded() { return [] }
     parse_unified_diff(out.stdout_text().as_str(), line_count)
 }
+
+pub fn is_ignored_dir_name(name: &str) -> bool {
+    match name {
+        ".git" | ".svn" | ".hg" |
+        "build" | ".build" | "_build" | "target" | "out" | "dist" |
+        "zig-out" | ".zig-cache" | "CMakeFiles" | "cmake-build-debug" | "cmake-build-release" |
+        ".swiftpm" | ".index-build" | "DerivedData" | "Pods" | "Carthage" | "xcuserdata" |
+        "node_modules" | ".next" | ".nuxt" | ".turbo" | ".parcel-cache" | ".cache" | "coverage" | ".pnpm-store" | ".yarn" |
+        "__pycache__" | ".venv" | "venv" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache" | ".tox" |
+        ".gradle" | ".idea" | ".metals" | ".bloop" | ".stack-work" | "dist-newstyle" | ".dart_tool" | "elm-stuff" |
+        ".terraform" | ".direnv" |
+        "bazel-bin" | "bazel-out" | "bazel-testlogs" | "buck-out" | ".buck-out" |
+        ".worktrees" | ".ugla-worktrees" | ".DS_Store" => true,
+        _ => false,
+    }
+}
+
+pub fn path_has_ignored_segment(rel_path: &str) -> bool {
+    mut start := 0
+    mut i := 0
+    while i <= rel_path.len {
+        if i == rel_path.len || rel_path[i] == b'/' {
+            if i > start {
+                seg := &rel_path[start..i]
+                if is_ignored_dir_name(seg) { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Lists workspace files using `git ls-files --cached --others --exclude-standard -z`
+/// when inside a git repo, automatically honoring all `.gitignore` rules at native speed.
+pub fn list_workspace_files(dir: &str, limit: i32) -> Option<[]string> {
+    if !has_git_dir(dir) || limit <= 0 { return .None }
+    mut cmd := proc.Command::new("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+    cmd.set_cwd(dir.str())
+    cmd.set_stdio(.Null, .Pipe, .Null)
+    cmd.set_timeout(2000)
+    out := cmd.exec()
+    if !out.succeeded() { return .None }
+    raw := out.stdout_text()
+    mut files: []string = []
+    mut start := 0
+    mut i := 0
+    while i < raw.len && files.len < limit {
+        if raw[i] == 0 {
+            if i > start {
+                rel := &raw[start..i]
+                if !path_has_ignored_segment(rel) {
+                    files.push(rel.str())
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len && files.len < limit {
+        rel := &raw[start..raw.len]
+        if rel.len > 0 && !path_has_ignored_segment(rel) {
+            files.push(rel.str())
+        }
+    }
+    .Some(move files)
+}
+
+fn parse_grep_lines(raw: &str, has_col: bool, limit: i32) -> [](string, i32, string) {
+    mut out: [](string, i32, string) = []
+    mut start := 0
+    mut i := 0
+    while i <= raw.len && out.len < limit {
+        if i == raw.len || raw[i] == b'\n' {
+            mut end := i
+            if end > start && raw[end - 1] == b'\r' { end -= 1 }
+            if end > start {
+                line := &raw[start..end]
+                mut c1 := -1
+                for k in 0..line.len {
+                    if line[k] == b':' { c1 = k; break }
+                }
+                if c1 > 0 && c1 + 1 < line.len {
+                    rel := &line[0..c1]
+                    if !path_has_ignored_segment(rel) {
+                        mut c2 := -1
+                        for k in (c1 + 1)..line.len {
+                            if line[k] == b':' { c2 = k; break }
+                        }
+                        if c2 > c1 + 1 {
+                            ln_res := parse.integer((&line[(c1 + 1)..c2]).str())
+                            if ln_res.ok && ln_res.value >= 1 {
+                                mut txt_start := c2 + 1
+                                if has_col {
+                                    mut c3 := -1
+                                    for k in (c2 + 1)..line.len {
+                                        if line[k] == b':' { c3 = k; break }
+                                    }
+                                    if c3 > c2 { txt_start = c3 + 1 }
+                                }
+                                snippet := if txt_start <= line.len { (&line[txt_start..line.len]).str() } else { "" }
+                                out.push((rel.str(), i32(ln_res.value) - 1, move snippet))
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Fast workspace grep using `rg` (ripgrep) or `git grep` when available.
+/// Returns `None` if neither tool is usable so caller can fall back to built-in walker.
+pub fn grep_workspace_fast(dir: &str, query: &str, limit: i32) -> Option<[](string, i32, string)> {
+    if dir.len == 0 || query.len == 0 || limit <= 0 { return .None }
+    // 1. Try ripgrep (`rg`) first — honors `.gitignore` and skips binaries at native speed
+    mut rg_cmd := proc.Command::new("rg", [
+        "--vimgrep",
+        "--fixed-strings",
+        "--ignore-case",
+        "--no-heading",
+        "--max-count", "8",
+        "--max-filesize", "256K",
+        "--glob", "!.build/**",
+        "--glob", "!DerivedData/**",
+        "--glob", "!node_modules/**",
+        "--glob", "!target/**",
+        "--",
+        query.str(),
+    ])
+    rg_cmd.set_cwd(dir.str())
+    rg_cmd.set_stdio(.Null, .Pipe, .Null)
+    rg_cmd.set_timeout(1500)
+    rg_out := rg_cmd.exec()
+    // rg exits 0 on matches, 1 on no matches, 2+ on error / not installed
+    if rg_out.code == 0 || rg_out.code == 1 {
+        return .Some(parse_grep_lines(rg_out.stdout_text().as_str(), true, limit))
+    }
+    // 2. Fallback to `git grep` inside git repos
+    if has_git_dir(dir) {
+        mut gg_cmd := proc.Command::new("git", [
+            "grep", "-n", "-I", "-i", "-F", "--max-count=8", "--", query.str(),
+        ])
+        gg_cmd.set_cwd(dir.str())
+        gg_cmd.set_stdio(.Null, .Pipe, .Null)
+        gg_cmd.set_timeout(1500)
+        gg_out := gg_cmd.exec()
+        if gg_out.code == 0 || gg_out.code == 1 {
+            return .Some(parse_grep_lines(gg_out.stdout_text().as_str(), false, limit))
+        }
+    }
+    .None
+}

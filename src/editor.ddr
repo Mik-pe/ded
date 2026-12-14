@@ -507,8 +507,182 @@ fn parse_file_location(raw: &str) -> Option<(string, i32, i32)> {
 }
 
 fn skip_dir_name(name: &str) -> bool {
-    name == ".git" || name == "build" || name == "target" || name == "node_modules" ||
-        name == ".worktrees" || name == ".ugla-worktrees" || name == ".DS_Store"
+    git.is_ignored_dir_name(name)
+}
+
+struct IgnoreRules {
+    exact: Set<string>,
+    suffixes: []string,
+}
+
+fn load_ignore_rules(root: &str) -> IgnoreRules {
+    mut exact := Set<string>::new()
+    mut suffixes: []string = []
+    ignore_files: []string = [".gitignore", ".ignore"]
+    for fname in &ignore_files {
+        p := path.join(root.str(), fname.clone())
+        if !fs.exists(p.as_str()) || fs.is_dir(p.as_str()) { continue }
+        if .Ok(content) := sys.read_limit(p, 65536) {
+            mut start := 0
+            mut i := 0
+            while i <= content.len {
+                if i == content.len || content[i] == b'\n' {
+                    mut end := i
+                    if end > start && content[end - 1] == b'\r' { end -= 1 }
+                    mut line := trim_str(&content[start..end])
+                    if line.len > 0 && line[0] != b'#' && line[0] != b'!' {
+                        if line[0] == b'/' { line = (&line[1..line.len]).str() }
+                        if line.len > 0 && line[line.len - 1] == b'/' {
+                            line = (&line[0..(line.len - 1)]).str()
+                        }
+                        if line.len > 0 {
+                            if text.starts_with(line.as_str(), "*.") && line.len > 2 {
+                                suffixes.push((&line[1..line.len]).str())
+                            } else if !text.contains(line.as_str(), "*") && !text.contains(line.as_str(), "?") {
+                                _ := exact.insert(move line)
+                            }
+                        }
+                    }
+                    start = i + 1
+                }
+                i += 1
+            }
+        }
+    }
+    IgnoreRules { exact: move exact, suffixes: move suffixes }
+}
+
+fn is_ignored_by_rules(rules: &IgnoreRules, name: &str, rel: &str) -> bool {
+    if rules.exact.contains(name.str()) || rules.exact.contains(rel.str()) {
+        return true
+    }
+    for suf in &rules.suffixes {
+        if text.ends_with(name, suf.as_str()) { return true }
+    }
+    false
+}
+
+/// Stable O(N log N) bottom-up mergesort sorting `indices` by descending `scores`.
+fn sort_indices_by_score_desc(indices: &mut []i32, scores: &mut []i32) {
+    n := indices.len
+    if n <= 1 { return }
+    mut tmp_idx: []i32 = []
+    mut tmp_sc: []i32 = []
+    tmp_idx.reserve(n)
+    tmp_sc.reserve(n)
+    for _ in 0..n {
+        tmp_idx.push(0)
+        tmp_sc.push(0)
+    }
+    mut width := 1
+    while width < n {
+        mut left := 0
+        while left < n {
+            mut mid := left + width
+            if mid > n { mid = n }
+            mut right := left + width * 2
+            if right > n { right = n }
+            mut i := left
+            mut j := mid
+            mut k := left
+            while i < mid && j < right {
+                if scores[i] >= scores[j] {
+                    tmp_idx[k] = indices[i]
+                    tmp_sc[k] = scores[i]
+                    i += 1
+                } else {
+                    tmp_idx[k] = indices[j]
+                    tmp_sc[k] = scores[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp_idx[k] = indices[i]
+                tmp_sc[k] = scores[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp_idx[k] = indices[j]
+                tmp_sc[k] = scores[j]
+                j += 1
+                k += 1
+            }
+            for p in left..right {
+                indices[p] = tmp_idx[p]
+                scores[p] = tmp_sc[p]
+            }
+            left += width * 2
+        }
+        width *= 2
+    }
+}
+
+fn collect_files_bfs(root: &str, out: &mut []PickerEntry, limit: i32) {
+    if limit <= 0 { return }
+    rules := load_ignore_rules(root)
+    mut q_dirs: []string = [root.str()]
+    mut q_rels: []string = [""]
+    mut q_depths: []i32 = [0]
+    mut head := 0
+    while head < q_dirs.len && out.len < limit {
+        cur_dir := q_dirs[head].clone()
+        cur_rel := q_rels[head].clone()
+        cur_depth := q_depths[head]
+        head += 1
+        if cur_depth > 16 { continue }
+        entries := match os_compat.list_dir_names(cur_dir.as_str()) {
+            .Ok(list) => list,
+            .Err(_) => { continue },
+        }
+        mut sub_dirs: []string = []
+        for name in &entries {
+            if out.len >= limit { break }
+            if skip_dir_name(name.as_str()) { continue }
+            rel := if cur_rel.len > 0 { f"{cur_rel}/{name}" } else { name.clone() }
+            if is_ignored_by_rules(&rules, name.as_str(), rel.as_str()) { continue }
+            full := path.join(cur_dir.clone(), name.clone())
+            if fs.is_dir(full.as_str()) {
+                sub_dirs.push(name.clone())
+            } else {
+                out.push(PickerEntry {
+                    label: rel,
+                    detail: "",
+                    path: full,
+                    line: 0,
+                    col: 0,
+                    buf_idx: -1,
+                })
+            }
+        }
+        for d in &sub_dirs {
+            if q_dirs.len >= limit * 2 { break }
+            q_dirs.push(path.join(cur_dir.clone(), d.clone()))
+            q_rels.push(if cur_rel.len > 0 { f"{cur_rel}/{d}" } else { d.clone() })
+            q_depths.push(cur_depth + 1)
+        }
+    }
+}
+
+fn collect_workspace_files(root: &str, out: &mut []PickerEntry, limit: i32) {
+    if .Some(git_files) := git.list_workspace_files(root, limit) {
+        out.reserve(git_files.len)
+        for rel in &git_files {
+            if out.len >= limit { break }
+            full := path.join(root.str(), rel.clone())
+            out.push(PickerEntry {
+                label: rel.clone(),
+                detail: "",
+                path: full,
+                line: 0,
+                col: 0,
+                buf_idx: -1,
+            })
+        }
+        return
+    }
+    collect_files_bfs(root, out, limit)
 }
 
 fn sort_strings(xs: &mut []string) {
@@ -573,36 +747,8 @@ fn collect_tree_nodes(dir: &str, depth: i32, expanded_dirs: &Set<string>, out: &
 }
 
 fn collect_files_rec(root: &str, rel_prefix: &str, out: &mut []PickerEntry, limit: i32) {
-    if out.len >= limit { return }
-    entries := match os_compat.list_dir_names(root.str()) {
-        .Ok(list) => list,
-        .Err(_) => { return },
-    }
-    mut dirs: []string = []
-    for name in &entries {
-        if out.len >= limit { break }
-        if skip_dir_name(name.as_str()) { continue }
-        full := path.join(root.str(), name.clone())
-        rel := if rel_prefix.len > 0 { f"{rel_prefix}/{name}" } else { name.clone() }
-        if fs.is_dir(full.as_str()) {
-            dirs.push(name.clone())
-        } else {
-            out.push(PickerEntry {
-                label: rel,
-                detail: "",
-                path: full,
-                line: 0,
-                col: 0,
-                buf_idx: -1,
-            })
-        }
-    }
-    for d in &dirs {
-        if out.len >= limit { break }
-        full := path.join(root.str(), d.clone())
-        rel := if rel_prefix.len > 0 { f"{rel_prefix}/{d}" } else { d.clone() }
-        collect_files_rec(full.as_str(), rel.as_str(), &mut out, limit)
-    }
+    _ := rel_prefix
+    collect_workspace_files(root, out, limit)
 }
 
 impl Editor {
@@ -1913,7 +2059,8 @@ impl Editor {
                     return dir
                 }
             }
-            if fs.exists(f"{dir}/lsp.json") || fs.exists(f"{dir}/.lsp.json") ||
+            if fs.exists(f"{dir}/buildServer.json") || fs.exists(f"{dir}/.bsp") ||
+                fs.exists(f"{dir}/lsp.json") || fs.exists(f"{dir}/.lsp.json") ||
                 fs.exists(f"{dir}/.ded/lsp.json") || fs.exists(f"{dir}/.github/lsp.json") ||
                 fs.exists(f"{dir}/.vscode/lsp.json") || fs.exists(f"{dir}/.cursor/lsp.json") ||
                 fs.exists(f"{dir}/.claude/lsp.json") || fs.exists(f"{dir}/.zed/settings.json") ||
@@ -3317,21 +3464,8 @@ impl Editor {
                         scores.push(sc)
                     }
                 }
-                if p.query.len > 0 {
-                    mut i := 1
-                    while i < p.filtered.len {
-                        idx_val := p.filtered[i]
-                        sc_val := scores[i]
-                        mut j := i - 1
-                        while j >= 0 && scores[j] < sc_val {
-                            p.filtered[j + 1] = p.filtered[j]
-                            scores[j + 1] = scores[j]
-                            j -= 1
-                        }
-                        p.filtered[j + 1] = idx_val
-                        scores[j + 1] = sc_val
-                        i += 1
-                    }
+                if p.query.len > 0 && p.filtered.len > 1 {
+                    sort_indices_by_score_desc(&mut p.filtered, &mut scores)
                 }
                 if p.selected >= p.filtered.len {
                     p.selected = if p.filtered.len > 0 { p.filtered.len - 1 } else { 0 }
@@ -3633,38 +3767,60 @@ impl Editor {
     fn run_workspace_grep(&mut self, query: &str) {
         mut results: []PickerEntry = []
         if query.len > 0 {
-            mut files: []PickerEntry = []
-            collect_files_rec(self.cwd.as_str(), "", &mut files, 400)
-            for f in &files {
-                if results.len >= 250 { break }
-                match sys.read_limit(f.path.clone(), 262144) {
-                    .Ok(content) => {
-                        mut s := 0
-                        mut idx := 0
-                        mut line_no := 0
-                        while idx <= content.len && results.len < 250 {
-                            if idx == content.len || content[idx] == b'\n' {
-                                mut end := idx
-                                if end > s && content[end - 1] == b'\r' { end -= 1 }
-                                line_slice := &content[s..end]
-                                if text.contains_ignore_ascii_case(line_slice, query) {
-                                    snippet := trim_str(line_slice)
-                                    results.push(PickerEntry {
-                                        label: f"{f.label}:{line_no + 1}: {snippet}",
-                                        detail: "",
-                                        path: f.path.clone(),
-                                        line: line_no,
-                                        col: 0,
-                                        buf_idx: -1,
-                                    })
-                                }
-                                line_no += 1
-                                s = idx + 1
+            if .Some(fast_hits) := git.grep_workspace_fast(self.cwd.as_str(), query, 250) {
+                for (rel, line_no, raw_snip) in move fast_hits {
+                    snippet := trim_str(raw_snip.as_str())
+                    full := path.join(self.cwd.clone(), rel.clone())
+                    results.push(PickerEntry {
+                        label: f"{rel}:{line_no + 1}: {snippet}",
+                        detail: "",
+                        path: full,
+                        line: line_no,
+                        col: 0,
+                        buf_idx: -1,
+                    })
+                }
+            } else {
+                mut files: []PickerEntry = []
+                collect_workspace_files(self.cwd.as_str(), &mut files, 2000)
+                for f in &files {
+                    if results.len >= 250 { break }
+                    match sys.read_limit(f.path.clone(), 262144) {
+                        .Ok(content) => {
+                            // Skip binary files quickly via NUL byte sniff in first 512 bytes
+                            mut is_bin := false
+                            check_lim := if content.len < 512 { content.len } else { 512 }
+                            for ci in 0..check_lim {
+                                if content[ci] == 0 { is_bin = true; break }
                             }
-                            idx += 1
-                        }
-                    },
-                    .Err(_) => {},
+                            if is_bin { continue }
+                            mut s := 0
+                            mut idx := 0
+                            mut line_no := 0
+                            while idx <= content.len && results.len < 250 {
+                                if idx == content.len || content[idx] == b'\n' {
+                                    mut end := idx
+                                    if end > s && content[end - 1] == b'\r' { end -= 1 }
+                                    line_slice := &content[s..end]
+                                    if text.contains_ignore_ascii_case(line_slice, query) {
+                                        snippet := trim_str(line_slice)
+                                        results.push(PickerEntry {
+                                            label: f"{f.label}:{line_no + 1}: {snippet}",
+                                            detail: "",
+                                            path: f.path.clone(),
+                                            line: line_no,
+                                            col: 0,
+                                            buf_idx: -1,
+                                        })
+                                    }
+                                    line_no += 1
+                                    s = idx + 1
+                                }
+                                idx += 1
+                            }
+                        },
+                        .Err(_) => {},
+                    }
                 }
             }
         }
@@ -4005,9 +4161,11 @@ impl Editor {
     }
 
     pub fn open_file_picker(&mut self) {
+        limit := 25000
         mut items: []PickerEntry = []
-        collect_files_rec(self.cwd.as_str(), "", &mut items, 2000)
-        self.start_picker(.Files, "Files", move items)
+        collect_workspace_files(self.cwd.as_str(), &mut items, limit)
+        title := if items.len >= limit { "Files (25000+)" } else { "Files" }
+        self.start_picker(.Files, title, move items)
     }
 
     fn build_buffer_picker_items(&self) -> []PickerEntry {

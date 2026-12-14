@@ -1,4 +1,4 @@
 name = "ded"
-version = "0.2.2"
+version = "0.2.3"
 root = "src/main.ddr"
 test_root = "tests/suite.ddr"

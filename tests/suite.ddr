@@ -2941,3 +2941,105 @@ while True:
     // `.ded/lsp.json` adds rust
     assert(disc.find_json_spec("rust").unwrap().command == "ded-ra")
 }
+
+@test fn workspace_file_search_ignores_dot_build_and_scales_past_2000() {
+    tmp_root := f"/tmp/ded_big_ws_{time.monotonic_ms()}"
+    _ := fs.mkdir_all(f"{tmp_root}/.build/checkouts/huge_dep")
+    _ := fs.mkdir_all(f"{tmp_root}/DerivedData/Build")
+    _ := fs.mkdir_all(f"{tmp_root}/generated")
+    _ := fs.mkdir_all(f"{tmp_root}/Sources")
+    assert(sys.write(f"{tmp_root}/.gitignore", "generated/\n*.tmp\n").is_ok())
+    for i in 0..80 {
+        assert(sys.write(f"{tmp_root}/.build/checkouts/huge_dep/f_{i}.swift", "let junk = 1\n").is_ok())
+    }
+    assert(sys.write(f"{tmp_root}/DerivedData/Build/cache.o", "bin").is_ok())
+    assert(sys.write(f"{tmp_root}/generated/auto.swift", "let gen = 1\n").is_ok())
+    assert(sys.write(f"{tmp_root}/notes.tmp", "tmp").is_ok())
+    assert(sys.write(f"{tmp_root}/Sources/App.swift", "func launchApp() {}\n").is_ok())
+    assert(sys.write(f"{tmp_root}/buildServer.json", "{\"bspVersion\":\"2.0\",\"argv\":[\"xcode-build-server\"]}\n").is_ok())
+
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.cwd = tmp_root.clone()
+    ed.open_file_picker()
+    match &ed.picker {
+        .Some(p) => {
+            mut found_app := false
+            mut found_junk := false
+            for it in &p.items {
+                if it.label == "Sources/App.swift" { found_app = true }
+                if text.contains(it.label.as_str(), ".build/") ||
+                    text.contains(it.label.as_str(), "DerivedData/") ||
+                    text.contains(it.label.as_str(), "generated/") ||
+                    it.label == "notes.tmp" {
+                    found_junk = true
+                }
+            }
+            assert(found_app)
+            assert(!found_junk)
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+
+    // Workspace grep skips .build and finds Sources/App.swift
+    ed.open_grep_picker("launchApp")
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.items.len == 1)
+            assert(text.contains(p.items[0].label.as_str(), "Sources/App.swift"))
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+
+    // Picker O(N log N) mergesort handles 3000+ items smoothly
+    mut big_items: []ed_mod.PickerEntry = []
+    big_items.reserve(3005)
+    for i in 0..3000 {
+        big_items.push(ed_mod.PickerEntry {
+            label: f"pkg/mod_{i}/file_{i}.swift",
+            detail: "",
+            path: f"/tmp/file_{i}.swift",
+            line: 0, col: 0, buf_idx: -1,
+        })
+    }
+    big_items.push(ed_mod.PickerEntry {
+        label: "Sources/AppDelegate.swift",
+        detail: "",
+        path: "/tmp/AppDelegate.swift",
+        line: 0, col: 0, buf_idx: -1,
+    })
+    ed.picker = .Some(ed_mod.PickerState {
+        kind: .Files,
+        title: "Files",
+        query: "AppDel",
+        items: move big_items,
+        filtered: [],
+        selected: 0,
+    })
+    ed.mode = .Picker
+    ed.update_picker_filter()
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.filtered.len >= 1)
+            assert(p.items[p.filtered[0]].label == "Sources/AppDelegate.swift")
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+
+    // BSP `buildServer` field in lsp.json sets cwd and sourcekit-lsp covers swift/objc/cpp
+    bsp_json := """{
+  "lspServers": {
+    "sourcekit-lsp": {
+      "command": "sourcekit-lsp",
+      "buildServer": "ios/buildServer.json"
+    }
+  }
+}"""
+    bsp_specs := lsp.parse_lsp_json(bsp_json.as_str(), ".github/lsp.json").unwrap()
+    assert(bsp_specs.len == 1)
+    assert(bsp_specs[0].cwd == "ios")
+    assert(bsp_specs[0].matches_lang("swift"))
+    assert(bsp_specs[0].matches_lang("objective-cpp"))
+}

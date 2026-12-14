@@ -14,7 +14,7 @@ import std.text as text
 import std.time as time
 import sys
 
-const DED_VERSION: string = "ded 0.2.2 (written in Dunder 2.6.0)"
+const DED_VERSION: string = "ded 0.2.3 (written in Dunder 2.6.0)"
 
 const HELP_TEXT: string = """
 ded — Terminal-first modal code editor written in Dunder

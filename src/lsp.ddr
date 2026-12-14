@@ -102,7 +102,7 @@ fn normalize_lsp_lang_alias(raw: &str) -> string {
         "gql" => "graphql",
         "docker" => "dockerfile",
         "make" | "mk" => "makefile",
-        "objective-c" | "objectivec" => "objc",
+        "objective-c" | "objectivec" | "objective-cpp" | "objcpp" | "objc++" => "objc",
         "wgsl" | "hlsl" => "glsl",
         _ => k,
     }
@@ -353,7 +353,12 @@ fn infer_langs_from_server_name(key: &str, prog: &str) -> []string {
         else if tok == "terraform-ls" || tok == "terraformls" { push_unique_lang(&mut out, "hcl") }
         else if tok == "ruby-lsp" || tok == "solargraph" { push_unique_lang(&mut out, "ruby") }
         else if tok == "intelephense" || tok == "phpactor" { push_unique_lang(&mut out, "php") }
-        else if tok == "sourcekit-lsp" { push_unique_lang(&mut out, "swift") }
+        else if tok == "sourcekit-lsp" {
+            push_unique_lang(&mut out, "swift")
+            push_unique_lang(&mut out, "c")
+            push_unique_lang(&mut out, "cpp")
+            push_unique_lang(&mut out, "objc")
+        }
         else if tok == "jdtls" { push_unique_lang(&mut out, "java") }
         else if tok == "kotlin-language-server" { push_unique_lang(&mut out, "kotlin") }
         else if tok == "omnisharp" || tok == "csharp-ls" { push_unique_lang(&mut out, "csharp") }
@@ -602,6 +607,16 @@ fn parse_lsp_entry_node(doc: &json.Doc, key: &str, node: i32, source: &str) -> O
 
     mut cwd_str := doc.get_str(node, "cwd").unwrap_or("")
     if cwd_str.len == 0 { cwd_str = doc.get_str(node, "workingDirectory").unwrap_or("") }
+    // If an entry references a `buildServer.json` path (BSP), default cwd to its directory
+    mut bs_path := doc.get_str(node, "buildServer").unwrap_or("")
+    if bs_path.len == 0 { bs_path = doc.get_str(node, "build_server").unwrap_or("") }
+    if bs_path.len == 0 { bs_path = doc.get_str(node, "buildServerConfig").unwrap_or("") }
+    if bs_path.len > 0 && cwd_str.len == 0 {
+        bs_dir := path.dirname(bs_path.clone())
+        if bs_dir.len > 0 && bs_dir != "." {
+            cwd_str = bs_dir
+        }
+    }
 
     mut init_opts := ""
     io_n := doc.field(node, "initialization_options")
@@ -1626,8 +1641,17 @@ impl LspClient {
         w.key("processId"); w.null()
         if root_uri.len > 0 {
             w.key("rootUri"); w.string(root_uri.as_str())
+            w.key("rootPath"); w.string(self.root_dir.as_str())
+            ws_name := path.basename(self.root_dir.clone())
+            w.key("workspaceFolders"); w.array()
+            w.object()
+            w.key("uri"); w.string(root_uri.as_str())
+            w.key("name"); w.string(if ws_name.len > 0 { ws_name.as_str() } else { "workspace" })
+            w.end()
+            w.end()
         } else {
             w.key("rootUri"); w.null()
+            w.key("workspaceFolders"); w.null()
         }
         w.key("capabilities"); w.object()
         w.key("general"); w.object()
@@ -1638,6 +1662,7 @@ impl LspClient {
         w.end() // general
         w.key("workspace"); w.object()
         w.key("configuration"); w.boolean(true)
+        w.key("workspaceFolders"); w.boolean(true)
         w.key("inlayHint"); w.object()
         w.key("refreshSupport"); w.boolean(true)
         w.end() // inlayHint

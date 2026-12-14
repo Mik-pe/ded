@@ -11,7 +11,7 @@ import std.process as proc
 import std.text as text
 import sys
 
-pub const VERSION: string = "0.2.2"
+pub const VERSION: string = "0.2.3"
 pub const DEFAULT_REPO: string = "Mik-pe/ded"
 
 @derive(Eq)
