@@ -12,6 +12,7 @@ import .os_compat as os_compat
 import .term as term
 import .theme as theme
 import .updater as updater
+import .walk as walk
 import std.bytes as bytes
 import std.fs as fs
 import std.parse as parse
@@ -292,6 +293,7 @@ pub struct Editor {
     completion: CompletionState,
     hover: HoverState,
     picker: Option<PickerState>,
+    grep_files_cache: []string,
     jump_word: JumpWordState,
     mouse_dragging: bool,
     last_click_ms: i64,
@@ -510,58 +512,6 @@ fn skip_dir_name(name: &str) -> bool {
     git.is_ignored_dir_name(name)
 }
 
-struct IgnoreRules {
-    exact: Set<string>,
-    suffixes: []string,
-}
-
-fn load_ignore_rules(root: &str) -> IgnoreRules {
-    mut exact := Set<string>::new()
-    mut suffixes: []string = []
-    ignore_files: []string = [".gitignore", ".ignore"]
-    for fname in &ignore_files {
-        p := path.join(root.str(), fname.clone())
-        if !fs.exists(p.as_str()) || fs.is_dir(p.as_str()) { continue }
-        if .Ok(content) := sys.read_limit(p, 65536) {
-            mut start := 0
-            mut i := 0
-            while i <= content.len {
-                if i == content.len || content[i] == b'\n' {
-                    mut end := i
-                    if end > start && content[end - 1] == b'\r' { end -= 1 }
-                    mut line := trim_str(&content[start..end])
-                    if line.len > 0 && line[0] != b'#' && line[0] != b'!' {
-                        if line[0] == b'/' { line = (&line[1..line.len]).str() }
-                        if line.len > 0 && line[line.len - 1] == b'/' {
-                            line = (&line[0..(line.len - 1)]).str()
-                        }
-                        if line.len > 0 {
-                            if text.starts_with(line.as_str(), "*.") && line.len > 2 {
-                                suffixes.push((&line[1..line.len]).str())
-                            } else if !text.contains(line.as_str(), "*") && !text.contains(line.as_str(), "?") {
-                                _ := exact.insert(move line)
-                            }
-                        }
-                    }
-                    start = i + 1
-                }
-                i += 1
-            }
-        }
-    }
-    IgnoreRules { exact: move exact, suffixes: move suffixes }
-}
-
-fn is_ignored_by_rules(rules: &IgnoreRules, name: &str, rel: &str) -> bool {
-    if rules.exact.contains(name.str()) || rules.exact.contains(rel.str()) {
-        return true
-    }
-    for suf in &rules.suffixes {
-        if text.ends_with(name, suf.as_str()) { return true }
-    }
-    false
-}
-
 /// Stable O(N log N) bottom-up mergesort sorting `indices` by descending `scores`.
 fn sort_indices_by_score_desc(indices: &mut []i32, scores: &mut []i32) {
     n := indices.len
@@ -619,70 +569,21 @@ fn sort_indices_by_score_desc(indices: &mut []i32, scores: &mut []i32) {
     }
 }
 
-fn collect_files_bfs(root: &str, out: &mut []PickerEntry, limit: i32) {
-    if limit <= 0 { return }
-    rules := load_ignore_rules(root)
-    mut q_dirs: []string = [root.str()]
-    mut q_rels: []string = [""]
-    mut q_depths: []i32 = [0]
-    mut head := 0
-    while head < q_dirs.len && out.len < limit {
-        cur_dir := q_dirs[head].clone()
-        cur_rel := q_rels[head].clone()
-        cur_depth := q_depths[head]
-        head += 1
-        if cur_depth > 16 { continue }
-        entries := match os_compat.list_dir_names(cur_dir.as_str()) {
-            .Ok(list) => list,
-            .Err(_) => { continue },
-        }
-        mut sub_dirs: []string = []
-        for name in &entries {
-            if out.len >= limit { break }
-            if skip_dir_name(name.as_str()) { continue }
-            rel := if cur_rel.len > 0 { f"{cur_rel}/{name}" } else { name.clone() }
-            if is_ignored_by_rules(&rules, name.as_str(), rel.as_str()) { continue }
-            full := path.join(cur_dir.clone(), name.clone())
-            if fs.is_dir(full.as_str()) {
-                sub_dirs.push(name.clone())
-            } else {
-                out.push(PickerEntry {
-                    label: rel,
-                    detail: "",
-                    path: full,
-                    line: 0,
-                    col: 0,
-                    buf_idx: -1,
-                })
-            }
-        }
-        for d in &sub_dirs {
-            if q_dirs.len >= limit * 2 { break }
-            q_dirs.push(path.join(cur_dir.clone(), d.clone()))
-            q_rels.push(if cur_rel.len > 0 { f"{cur_rel}/{d}" } else { d.clone() })
-            q_depths.push(cur_depth + 1)
-        }
-    }
-}
-
 fn collect_workspace_files(root: &str, out: &mut []PickerEntry, limit: i32) {
-    if .Some(git_files) := git.list_workspace_files(root, limit) {
-        out.reserve(git_files.len)
-        for rel in &git_files {
-            if out.len >= limit { break }
-            full := path.join(root.str(), rel.clone())
-            out.push(PickerEntry {
-                label: rel.clone(),
-                detail: "",
-                path: full,
-                line: 0,
-                col: 0,
-                buf_idx: -1,
-            })
-        }
-        return
+    files := walk.list_files_fast(root, limit)
+    out.reserve(files.len)
+    for rel in &files {
+        if out.len >= limit { break }
+        full := path.join(root.str(), rel.clone())
+        out.push(PickerEntry {
+            label: rel.clone(),
+            detail: "",
+            path: full,
+            line: 0,
+            col: 0,
+            buf_idx: -1,
+        })
     }
-    collect_files_bfs(root, out, limit)
 }
 
 fn sort_strings(xs: &mut []string) {
@@ -887,6 +788,7 @@ impl Editor {
                 max_scroll: 0,
             },
             picker: .None,
+            grep_files_cache: [],
             jump_word: JumpWordState {
                 targets: [],
                 prefix: "",
@@ -3754,6 +3656,7 @@ impl Editor {
     }
 
     pub fn open_grep_picker(&mut self, initial_query: &str) {
+        self.grep_files_cache = walk.list_files_fast(self.cwd.as_str(), 25000)
         self.start_picker(.Grep, "Live Grep", [])
         if initial_query.len > 0 {
             match &mut self.picker {
@@ -3767,61 +3670,22 @@ impl Editor {
     fn run_workspace_grep(&mut self, query: &str) {
         mut results: []PickerEntry = []
         if query.len > 0 {
-            if .Some(fast_hits) := git.grep_workspace_fast(self.cwd.as_str(), query, 250) {
-                for (rel, line_no, raw_snip) in move fast_hits {
-                    snippet := trim_str(raw_snip.as_str())
-                    full := path.join(self.cwd.clone(), rel.clone())
-                    results.push(PickerEntry {
-                        label: f"{rel}:{line_no + 1}: {snippet}",
-                        detail: "",
-                        path: full,
-                        line: line_no,
-                        col: 0,
-                        buf_idx: -1,
-                    })
-                }
-            } else {
-                mut files: []PickerEntry = []
-                collect_workspace_files(self.cwd.as_str(), &mut files, 2000)
-                for f in &files {
-                    if results.len >= 250 { break }
-                    match sys.read_limit(f.path.clone(), 262144) {
-                        .Ok(content) => {
-                            // Skip binary files quickly via NUL byte sniff in first 512 bytes
-                            mut is_bin := false
-                            check_lim := if content.len < 512 { content.len } else { 512 }
-                            for ci in 0..check_lim {
-                                if content[ci] == 0 { is_bin = true; break }
-                            }
-                            if is_bin { continue }
-                            mut s := 0
-                            mut idx := 0
-                            mut line_no := 0
-                            while idx <= content.len && results.len < 250 {
-                                if idx == content.len || content[idx] == b'\n' {
-                                    mut end := idx
-                                    if end > s && content[end - 1] == b'\r' { end -= 1 }
-                                    line_slice := &content[s..end]
-                                    if text.contains_ignore_ascii_case(line_slice, query) {
-                                        snippet := trim_str(line_slice)
-                                        results.push(PickerEntry {
-                                            label: f"{f.label}:{line_no + 1}: {snippet}",
-                                            detail: "",
-                                            path: f.path.clone(),
-                                            line: line_no,
-                                            col: 0,
-                                            buf_idx: -1,
-                                        })
-                                    }
-                                    line_no += 1
-                                    s = idx + 1
-                                }
-                                idx += 1
-                            }
-                        },
-                        .Err(_) => {},
-                    }
-                }
+            if self.grep_files_cache.len == 0 {
+                self.grep_files_cache = walk.list_files_fast(self.cwd.as_str(), 25000)
+            }
+            hits := walk.grep_files_native(self.cwd.as_str(), &self.grep_files_cache, query, 250)
+            results.reserve(hits.len)
+            for h in move hits {
+                snippet := trim_str(h.snippet.as_str())
+                full := path.join(self.cwd.clone(), h.rel_path.clone())
+                results.push(PickerEntry {
+                    label: f"{h.rel_path}:{h.line0 + 1}: {snippet}",
+                    detail: "",
+                    path: full,
+                    line: h.line0,
+                    col: 0,
+                    buf_idx: -1,
+                })
             }
         }
         match &mut self.picker {
@@ -4316,6 +4180,7 @@ impl Editor {
             },
         }
         self.picker = .None
+        self.grep_files_cache.clear()
         self.mode = .Normal
         self.preview.lines.clear()
         match chosen_entry {
@@ -6136,6 +6001,7 @@ impl Editor {
                 .None => {},
             }
             self.picker = .None
+            self.grep_files_cache.clear()
             self.mode = .Normal
             self.preview.lines.clear()
             if is_themes {

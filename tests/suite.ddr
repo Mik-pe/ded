@@ -14,6 +14,7 @@ import ..src.render as render
 import ..src.term as term
 import ..src.theme as theme
 import ..src.updater as updater
+import ..src.walk as walk
 import std.bytes as bytes
 import std.fs as fs
 import std.text as text
@@ -3042,4 +3043,107 @@ while True:
     assert(bsp_specs[0].cwd == "ios")
     assert(bsp_specs[0].matches_lang("swift"))
     assert(bsp_specs[0].matches_lang("objective-cpp"))
+}
+
+@test fn native_multithreaded_walk_and_grep_engine() {
+    tmp_root := f"/tmp/ded_walk_engine_{time.monotonic_ms()}"
+    _ := fs.mkdir_all(f"{tmp_root}/.github")
+    _ := fs.mkdir_all(f"{tmp_root}/.build/artifacts")
+    _ := fs.mkdir_all(f"{tmp_root}/node_modules/pkg")
+    _ := fs.mkdir_all(f"{tmp_root}/sub/nested")
+    _ := fs.mkdir_all(f"{tmp_root}/pkg_a")
+    _ := fs.mkdir_all(f"{tmp_root}/pkg_b")
+    _ := fs.mkdir_all(f"{tmp_root}/pkg_c")
+
+    // Root .gitignore with glob, negation, and anchored path
+    assert(sys.write(f"{tmp_root}/.gitignore", "*.log\n!important.log\n/root_only.txt\n").is_ok())
+    // Nested .gitignore inside sub/
+    assert(sys.write(f"{tmp_root}/sub/.gitignore", "secret_*.txt\n").is_ok())
+
+    // Files that SHOULD be found
+    assert(sys.write(f"{tmp_root}/.github/lsp.json", "{\n  \"lspServers\": {}\n}\n").is_ok())
+    assert(sys.write(f"{tmp_root}/important.log", "line1\nTargetNeedle here\nline3\n").is_ok())
+    assert(sys.write(f"{tmp_root}/sub/root_only.txt", "nested root_only is NOT anchored at sub\n").is_ok())
+    assert(sys.write(f"{tmp_root}/sub/nested/code.ddr", "fn demo() {\n    // targetneedle in code\n}\n").is_ok())
+
+    // Files that SHOULD be ignored
+    assert(sys.write(f"{tmp_root}/debug.log", "targetneedle ignored log\n").is_ok())
+    assert(sys.write(f"{tmp_root}/root_only.txt", "targetneedle anchored root\n").is_ok())
+    assert(sys.write(f"{tmp_root}/sub/secret_keys.txt", "targetneedle nested ignored\n").is_ok())
+    assert(sys.write(f"{tmp_root}/.build/artifacts/gen.swift", "targetneedle in dot build\n").is_ok())
+    assert(sys.write(f"{tmp_root}/node_modules/pkg/index.js", "targetneedle in node_modules\n").is_ok())
+
+    // Binary file containing NUL byte + matching ASCII text (must be skipped by grep)
+    assert(sys.write(f"{tmp_root}/pkg_a/blob.bin", "PNG\0TargetNeedle inside binary").is_ok())
+
+    // Populate > 75 files across 3 subdirs to exercise multi-threaded walk + grep pool (> 64 files)
+    for i in 0..30 {
+        assert(sys.write(f"{tmp_root}/pkg_a/a_{i}.ddr", f"pub fn a_{i}() -> i32 {{ {i} }}\n").is_ok())
+        assert(sys.write(f"{tmp_root}/pkg_b/b_{i}.ddr", f"pub fn b_{i}() -> i32 {{ {i} }}\n").is_ok())
+        assert(sys.write(f"{tmp_root}/pkg_c/c_{i}.ddr", f"pub fn c_{i}() -> i32 {{ {i} }}\n").is_ok())
+    }
+    assert(sys.write(f"{tmp_root}/pkg_c/needle_hit.ddr", "alpha\nbeta\n   TARGETNEEDLE_MULTI_THREAD\n").is_ok())
+
+    files := walk.list_files_fast(tmp_root.as_str(), 5000)
+    mut has_github_lsp := false
+    mut has_important_log := false
+    mut has_sub_root_only := false
+    mut has_nested_code := false
+    mut has_any_ignored := false
+    for f in &files {
+        if f == ".github/lsp.json" { has_github_lsp = true }
+        if f == "important.log" { has_important_log = true }
+        if f == "sub/root_only.txt" { has_sub_root_only = true }
+        if f == "sub/nested/code.ddr" { has_nested_code = true }
+        if f == "debug.log" || f == "root_only.txt" || f == "sub/secret_keys.txt" ||
+            text.contains(f.as_str(), ".build/") || text.contains(f.as_str(), "node_modules/") {
+            has_any_ignored = true
+        }
+    }
+    assert(files.len >= 95)
+    assert(has_github_lsp)
+    assert(has_important_log)
+    assert(has_sub_root_only)
+    assert(has_nested_code)
+    assert(!has_any_ignored)
+
+    // Verify limit cap in multi-threaded walk does not deadlock and honors cap
+    capped := walk.list_files_fast(tmp_root.as_str(), 15)
+    assert(capped.len == 15)
+
+    // Native multi-threaded grep: case-insensitive, skips ignored + binary files, accurate line0
+    hits := walk.grep_files_native(tmp_root.as_str(), &files, "targetneedle", 50)
+    assert(hits.len == 3)
+    mut saw_log := false
+    mut saw_code := false
+    mut saw_multi := false
+    for h in &hits {
+        if h.rel_path == "important.log" {
+            assert(h.line0 == 1)
+            saw_log = true
+        } else if h.rel_path == "sub/nested/code.ddr" {
+            assert(h.line0 == 1)
+            saw_code = true
+        } else if h.rel_path == "pkg_c/needle_hit.ddr" {
+            assert(h.line0 == 2)
+            assert(h.snippet == "TARGETNEEDLE_MULTI_THREAD")
+            saw_multi = true
+        }
+    }
+    assert(saw_log && saw_code && saw_multi)
+
+    // Verify Editor live grep caches file list while open and clears on Escape
+    mut ed := ed_mod.Editor::new(.Helix, false, "", &[])
+    ed.cwd = tmp_root.clone()
+    ed.open_grep_picker("TARGETNEEDLE_MULTI")
+    assert(ed.grep_files_cache.len >= 95)
+    match &ed.picker {
+        .Some(p) => {
+            assert(p.items.len == 1)
+            assert(text.contains(p.items[0].label.as_str(), "pkg_c/needle_hit.ddr:3:"))
+        },
+        .None => { assert(false) },
+    }
+    send_esc(&mut ed)
+    assert(ed.grep_files_cache.len == 0)
 }

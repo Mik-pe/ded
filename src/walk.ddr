@@ -1,0 +1,895 @@
+capability unsafe, filesystem
+
+import .git as git
+import std.bytes as bytes
+import std.path as path
+import std.sync as sync
+import std.text as text
+import std.thread as thread
+import sys
+
+@link(darwin = "c", linux = "c", android = "c")
+extern "C" {
+    @link_name("open")
+    @thread_safe
+    fn c_open(path: *const u8, flags: i32) -> i32
+
+    @link_name("read")
+    @thread_safe
+    fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize
+
+    @link_name("close")
+    @thread_safe
+    fn c_close(fd: i32) -> i32
+
+    @link_name("stat")
+    @thread_safe
+    fn c_stat(path: *const u8, buf: *mut u8) -> i32
+
+    @link_name("opendir")
+    @thread_safe
+    fn c_opendir(path: *const u8) -> ptr
+
+    @link_name("readdir")
+    @thread_safe
+    fn c_readdir(dir: ptr) -> ptr
+
+    @link_name("closedir")
+    @thread_safe
+    fn c_closedir(dir: ptr) -> i32
+
+    @link_name("memchr")
+    @thread_safe
+    fn c_memchr(s: *const u8, c: i32, n: usize) -> *const u8
+
+    @link_name("memcpy")
+    @thread_safe
+    fn c_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
+}
+
+@inline
+@thread_safe
+unsafe fn set_vec_len(buf: &mut []u8, new_len: i32) -> *mut u8 {
+    if target_is("arm64") {
+        hdr := load_ptr(addr(&mut buf))
+        data := load_ptr(hdr)
+        store_u64(ptr(usize(hdr) + usize(8)), u64(new_len))
+        return data.cast<u8>().cast_mut()
+    }
+    data := load_ptr(addr(&mut buf))
+    store_u64(ptr(usize(data) - usize(8)), u64(new_len))
+    data.cast<u8>().cast_mut()
+}
+
+@thread_safe
+fn stat_kind_cpath(cpath_buf: &[]u8) -> i32 {
+    // Returns: 1 = regular file, 2 = directory, 0 = other/error
+    if cpath_buf.len == 0 { return 0 }
+    mut st: [u8; 160] = [u8(0); 160]
+    unsafe {
+        if c_stat(addr_of(&cpath_buf[0]), addr_of(&mut st[0])) != 0 {
+            return 0
+        }
+    }
+    mut mode := u32(0)
+    if target_is("darwin") {
+        mode = u32(st[4]).bit_or(u32(st[5]).shl(8))
+    } else if target_is("linux") && target_is("arm64") {
+        mode = u32(st[16])
+            .bit_or(u32(st[17]).shl(8))
+            .bit_or(u32(st[18]).shl(16))
+            .bit_or(u32(st[19]).shl(24))
+    } else if target_is("linux") && target_is("x86_64") {
+        mode = u32(st[24])
+            .bit_or(u32(st[25]).shl(8))
+            .bit_or(u32(st[26]).shl(16))
+            .bit_or(u32(st[27]).shl(24))
+    }
+    ftype := mode.bit_and(u32(0xF000))
+    if ftype == u32(0x8000) { return 1 }
+    if ftype == u32(0x4000) { return 2 }
+    0
+}
+
+@thread_safe
+fn read_small_file_raw(abs_path: &str, max_bytes: i32, cpath_buf: &mut []u8, read_buf: &mut []u8) -> bool {
+    if abs_path.len == 0 || max_bytes <= 0 { return false }
+    cpath_buf.clear()
+    bytes.append_str(&mut cpath_buf, abs_path)
+    cpath_buf.push(u8(0))
+    open_flags := if target_is("darwin") { 16777216 } else { 524288 } // O_RDONLY | O_CLOEXEC
+    mut fd := -1
+    unsafe {
+        fd = c_open(addr_of(&cpath_buf[0]), open_flags)
+        if fd < 0 { return false }
+    }
+    read_buf.clear()
+    read_buf.reserve(max_bytes)
+    mut total := 0
+    while total < max_bytes {
+        chunk := max_bytes - total
+        mut n: isize = isize(0)
+        unsafe {
+            dst := set_vec_len(&mut read_buf, total + chunk)
+            n = c_read(fd, dst.add(usize(total)), usize(chunk))
+            if n <= isize(0) {
+                _ := set_vec_len(&mut read_buf, total)
+                break
+            }
+            total += i32(n)
+            _ := set_vec_len(&mut read_buf, total)
+        }
+    }
+    unsafe { _ := c_close(fd) }
+    true
+}
+
+// --- Lightweight .gitignore / .ignore rule matcher (supports nested rules & negation) ---
+struct IgnoreRule {
+    scope: string,     // relative directory where the ignore file lives ("" for root)
+    pattern: string,   // normalized pattern (no leading/trailing '/')
+    dir_only: bool,    // trailing '/' in original pattern
+    anchored: bool,    // leading '/' or contains internal '/'
+    negated: bool,     // leading '!'
+}
+
+@thread_safe
+fn clone_rules(src: &[]IgnoreRule) -> []IgnoreRule {
+    mut out: []IgnoreRule = []
+    out.reserve(src.len)
+    for r in src {
+        out.push(IgnoreRule {
+            scope: r.scope.clone(),
+            pattern: r.pattern.clone(),
+            dir_only: r.dir_only,
+            anchored: r.anchored,
+            negated: r.negated,
+        })
+    }
+    out
+}
+
+@thread_safe
+fn glob_match(pat: &str, txt: &str) -> bool {
+    mut pi := 0
+    mut ti := 0
+    mut star_p := -1
+    mut star_t := 0
+    while ti < txt.len {
+        if pi < pat.len && (pat[pi] == b'?' || pat[pi] == txt[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len && pat[pi] == b'*' {
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if star_p >= 0 {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len && pat[pi] == b'*' {
+        pi += 1
+    }
+    pi == pat.len
+}
+
+@thread_safe
+fn parse_ignore_bytes(data: &[]u8, scope: &str, out: &mut []IgnoreRule) {
+    mut start := 0
+    mut i := 0
+    while i <= data.len {
+        if i == data.len || data[i] == b'\n' {
+            mut end := i
+            if end > start && data[end - 1] == b'\r' { end -= 1 }
+            mut a := start
+            while a < end && (data[a] == b' ' || data[a] == b'\t') { a += 1 }
+            while end > a && (data[end - 1] == b' ' || data[end - 1] == b'\t') { end -= 1 }
+            if end > a && data[a] != b'#' {
+                mut negated := false
+                if data[a] == b'!' {
+                    negated = true
+                    a += 1
+                }
+                mut dir_only := false
+                if end > a && data[end - 1] == b'/' {
+                    dir_only = true
+                    end -= 1
+                }
+                mut anchored := false
+                if end > a && data[a] == b'/' {
+                    anchored = true
+                    a += 1
+                }
+                if end > a {
+                    // Check for internal '/' (marks pattern as path-relative to scope)
+                    for k in a..end {
+                        if data[k] == b'/' { anchored = true; break }
+                    }
+                    // Normalize leading "**/" as non-anchored
+                    if end - a >= 3 && data[a] == b'*' && data[a + 1] == b'*' && data[a + 2] == b'/' {
+                        a += 3
+                        anchored = false
+                    }
+                    if end > a {
+                        dec := sys.decode_u8_range(data, i64(a), i64(end - a))
+                        if dec.ok && dec.value.len > 0 {
+                            out.push(IgnoreRule {
+                                scope: scope.str(),
+                                pattern: move dec.value,
+                                dir_only: dir_only,
+                                anchored: anchored,
+                                negated: negated,
+                            })
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+@thread_safe
+fn load_dir_ignore_rules(
+    root: &str,
+    rel_dir: &str,
+    parent_rules: &[]IgnoreRule,
+    cpath_buf: &mut []u8,
+    read_buf: &mut []u8,
+) -> []IgnoreRule {
+    mut extra: []IgnoreRule = []
+    if rel_dir.len == 0 {
+        excl_p := path.join(root.str(), ".git/info/exclude")
+        if read_small_file_raw(excl_p.as_str(), 65536, cpath_buf, read_buf) && read_buf.len > 0 {
+            parse_ignore_bytes(read_buf, "", &mut extra)
+        }
+    }
+    base := if rel_dir.len == 0 { root.str() } else { path.join(root.str(), rel_dir.str()) }
+    ignore_names: []string = [".gitignore", ".ignore"]
+    for fname in &ignore_names {
+        p := path.join(base.clone(), fname.clone())
+        if read_small_file_raw(p.as_str(), 65536, cpath_buf, read_buf) && read_buf.len > 0 {
+            parse_ignore_bytes(read_buf, rel_dir, &mut extra)
+        }
+    }
+    if extra.len == 0 {
+        return clone_rules(parent_rules)
+    }
+    mut merged := clone_rules(parent_rules)
+    for r in move extra {
+        merged.push(move r)
+    }
+    merged
+}
+
+@thread_safe
+fn is_ignored_entry(rules: &[]IgnoreRule, name: &str, rel_path: &str, is_dir: bool) -> bool {
+    if rules.len == 0 { return false }
+    mut ignored := false
+    for r in rules {
+        if r.dir_only && !is_dir { continue }
+        mut matched := false
+        if !r.anchored {
+            matched = glob_match(r.pattern.as_str(), name)
+        } else {
+            sub_rel := if r.scope.len == 0 {
+                rel_path
+            } else if rel_path.len > r.scope.len + 1 && text.starts_with(rel_path, r.scope.as_str()) && rel_path[r.scope.len] == b'/' {
+                &rel_path[(r.scope.len + 1)..rel_path.len]
+            } else {
+                ""
+            }
+            if sub_rel.len > 0 {
+                matched = glob_match(r.pattern.as_str(), sub_rel)
+            }
+        }
+        if matched {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+@inline
+@thread_safe
+fn is_hard_ignored_name(name: &str) -> bool {
+    git.is_ignored_dir_name(name)
+}
+
+struct DirTask {
+    rel: string,
+    depth: i32,
+    rules: []IgnoreRule,
+}
+
+@thread_safe
+fn read_dir_entries(
+    root: &str,
+    rel_dir: &str,
+    depth: i32,
+    rules: &[]IgnoreRule,
+    dirs_out: &mut []DirTask,
+    files_out: &mut []string,
+    cpath_buf: &mut []u8,
+    join_buf: &mut []u8,
+    stat_buf: &mut []u8,
+) {
+    cpath_buf.clear()
+    bytes.append_str(&mut cpath_buf, root)
+    if rel_dir.len > 0 {
+        if root.len > 0 && root[root.len - 1] != b'/' { cpath_buf.push(b'/') }
+        bytes.append_str(&mut cpath_buf, rel_dir)
+    }
+    cpath_buf.push(u8(0))
+
+    join_buf.clear()
+    mut prefix_len := 0
+    if rel_dir.len > 0 {
+        bytes.append_str(&mut join_buf, rel_dir)
+        join_buf.push(b'/')
+        prefix_len = rel_dir.len + 1
+    }
+
+    is_darwin := target_is("darwin")
+    unsafe {
+        dir := c_opendir(addr_of(&cpath_buf[0]))
+        if usize(dir) == usize(0) { return }
+        while true {
+            entry := c_readdir(dir)
+            if usize(entry) == usize(0) { break }
+            entry_addr := usize(entry)
+            mut d_type := u8(0)
+            mut name_addr := usize(0)
+            mut name_len := 0
+            if is_darwin {
+                d_type = load_u8(ptr(entry_addr + usize(20)))
+                name_len = i32(load_u16(ptr(entry_addr + usize(18))))
+                name_addr = entry_addr + usize(21)
+            } else {
+                d_type = load_u8(ptr(entry_addr + usize(18)))
+                name_addr = entry_addr + usize(19)
+                rec_len := i32(load_u16(ptr(entry_addr + usize(16))))
+                max_n := rec_len - 19
+                mut nl := 0
+                while nl < max_n {
+                    if load_u8(ptr(name_addr + usize(nl))) == u8(0) { break }
+                    nl += 1
+                }
+                name_len = nl
+            }
+            if name_len <= 0 { continue }
+            first := load_u8(ptr(name_addr))
+            if first == b'.' {
+                if name_len == 1 { continue }
+                if name_len == 2 && load_u8(ptr(name_addr + usize(1))) == b'.' { continue }
+            }
+
+            full_len := prefix_len + name_len
+            join_buf.reserve(full_len + 1)
+            dst := set_vec_len(&mut join_buf, full_len)
+            _ := c_memcpy(dst.add(usize(prefix_len)), ptr(name_addr).cast<u8>(), usize(name_len))
+
+            name_dec := sys.decode_u8_range(&join_buf, i64(prefix_len), i64(name_len))
+            if !name_dec.ok { continue }
+            name_str := name_dec.value
+            if is_hard_ignored_name(name_str.as_str()) { continue }
+
+            mut kind := 0 // 1 = file, 2 = dir
+            if d_type == u8(8) {
+                kind = 1
+            } else if d_type == u8(4) {
+                kind = 2
+            } else if d_type == u8(0) {
+                // DT_UNKNOWN fallback (e.g. XFS/NFS/overlayfs on Linux)
+                stat_buf.clear()
+                bytes.append_str(&mut stat_buf, root)
+                if root.len > 0 && root[root.len - 1] != b'/' { stat_buf.push(b'/') }
+                bytes.extend(&mut stat_buf, &join_buf)
+                stat_buf.push(u8(0))
+                kind = stat_kind_cpath(stat_buf)
+            }
+            if kind == 0 { continue }
+
+            rel_dec := sys.decode_u8_range(&join_buf, 0, i64(full_len))
+            if !rel_dec.ok { continue }
+            rel_str := rel_dec.value
+            if is_ignored_entry(rules, name_str.as_str(), rel_str.as_str(), kind == 2) {
+                continue
+            }
+
+            if kind == 1 {
+                files_out.push(move rel_str)
+            } else if depth < 20 {
+                dirs_out.push(DirTask {
+                    rel: move rel_str,
+                    depth: depth + 1,
+                    rules: clone_rules(rules),
+                })
+            }
+        }
+        _ := c_closedir(dir)
+    }
+}
+
+// --- Multi-threaded fast workspace file discovery (zero subprocess, zero stat!) ---
+struct FileWalkQueue {
+    dirs: []DirTask,
+    active: i32,
+    waiters: i32,
+    done: bool,
+}
+
+struct FileWalkShared {
+    root: string,
+    limit: i32,
+    q: sync.Mutex<FileWalkQueue>,
+    cv: sync.Condvar,
+    out: sync.Mutex<[]string>,
+    total: sync.AtomicI64,
+}
+
+fn file_walk_worker(ctx: &FileWalkShared) {
+    mut cpath: []u8 = []
+    cpath.reserve(4096)
+    mut join: []u8 = []
+    join.reserve(4096)
+    mut stat_b: []u8 = []
+    stat_b.reserve(4096)
+    mut read_b: []u8 = []
+    read_b.reserve(4096)
+    mut local_dirs: []DirTask = []
+    mut local_files: []string = []
+    local_files.reserve(256)
+
+    while true {
+        mut task_opt: Option<DirTask> = .None
+        {
+            mut g := ctx.q.lock()
+            while true {
+                if ctx.total.load() >= i64(ctx.limit) {
+                    g.get_mut().done = true
+                    ctx.cv.notify_all()
+                    break
+                }
+                if g.get().dirs.len > 0 {
+                    task_opt = .Some(g.get_mut().dirs.pop())
+                    break
+                }
+                if g.get().done { break }
+                g.get_mut().active -= 1
+                if g.get().active <= 0 {
+                    g.get_mut().done = true
+                    ctx.cv.notify_all()
+                    break
+                }
+                g.get_mut().waiters += 1
+                while !g.get().done && g.get().dirs.len == 0 && ctx.total.load() < i64(ctx.limit) {
+                    ctx.cv.wait<FileWalkQueue>(&mut g)
+                }
+                g.get_mut().waiters -= 1
+                if g.get().done { break }
+                g.get_mut().active += 1
+            }
+        }
+        task := match move task_opt {
+            .Some(t) => t,
+            .None => { break },
+        }
+
+        eff_rules := load_dir_ignore_rules(ctx.root.as_str(), task.rel.as_str(), &task.rules, &mut cpath, &mut read_b)
+        local_dirs.clear()
+        read_dir_entries(
+            ctx.root.as_str(),
+            task.rel.as_str(),
+            task.depth,
+            &eff_rules,
+            &mut local_dirs,
+            &mut local_files,
+            &mut cpath,
+            &mut join,
+            &mut stat_b,
+        )
+        if local_dirs.len > 0 {
+            mut g := ctx.q.lock()
+            for d in move local_dirs {
+                g.get_mut().dirs.push(move d)
+            }
+            local_dirs = []
+            if g.get().waiters > 0 { ctx.cv.notify_all() }
+        }
+        if local_files.len >= 256 {
+            _ := ctx.total.fetch_add(i64(local_files.len))
+            mut og := ctx.out.lock()
+            for f in move local_files {
+                if og.get().len < ctx.limit {
+                    og.get_mut().push(move f)
+                }
+            }
+            local_files = []
+        }
+    }
+    if local_files.len > 0 {
+        _ := ctx.total.fetch_add(i64(local_files.len))
+        mut og := ctx.out.lock()
+        for f in move local_files {
+            if og.get().len < ctx.limit {
+                og.get_mut().push(move f)
+            }
+        }
+    }
+}
+
+/// Blazing-fast in-process workspace file discovery using zero-stat `dirent` (`d_type`),
+/// nested `.gitignore` / `.ignore` rules, and multi-threaded directory walking.
+pub fn list_files_fast(root: &str, limit: i32) -> []string {
+    if root.len == 0 || limit <= 0 { return [] }
+
+    // Read root directory first so small repos avoid thread spawn overhead
+    mut cpath: []u8 = []
+    cpath.reserve(4096)
+    mut join: []u8 = []
+    join.reserve(4096)
+    mut stat_b: []u8 = []
+    stat_b.reserve(4096)
+    mut read_b: []u8 = []
+    read_b.reserve(4096)
+    mut root_dirs: []DirTask = []
+    mut root_files: []string = []
+    empty_rules: []IgnoreRule = []
+    root_rules := load_dir_ignore_rules(root, "", &empty_rules, &mut cpath, &mut read_b)
+    read_dir_entries(root, "", 0, &root_rules, &mut root_dirs, &mut root_files, &mut cpath, &mut join, &mut stat_b)
+
+    if root_dirs.len == 0 || root_files.len >= limit {
+        if root_files.len > limit {
+            mut trimmed: []string = []
+            trimmed.reserve(limit)
+            for i in 0..limit { trimmed.push(root_files[i].clone()) }
+            return trimmed
+        }
+        return root_files
+    }
+
+    cpus := i32(thread.available_parallelism())
+    mut n_workers := if cpus > 8 { 8 } else if cpus < 1 { 1 } else { cpus }
+    if root_dirs.len == 1 && n_workers > 4 { n_workers = 4 }
+
+    if n_workers <= 1 {
+        mut head := 0
+        while head < root_dirs.len && root_files.len < limit {
+            cur_rel := root_dirs[head].rel.clone()
+            cur_depth := root_dirs[head].depth
+            cur_rules := clone_rules(&root_dirs[head].rules)
+            head += 1
+            eff := load_dir_ignore_rules(root, cur_rel.as_str(), &cur_rules, &mut cpath, &mut read_b)
+            read_dir_entries(root, cur_rel.as_str(), cur_depth, &eff, &mut root_dirs, &mut root_files, &mut cpath, &mut join, &mut stat_b)
+        }
+        if root_files.len > limit {
+            mut trimmed: []string = []
+            trimmed.reserve(limit)
+            for i in 0..limit { trimmed.push(root_files[i].clone()) }
+            return trimmed
+        }
+        return root_files
+    }
+
+    initial_count := i64(root_files.len)
+    ctx := FileWalkShared {
+        root: root.str(),
+        limit: limit,
+        q: sync.Mutex<FileWalkQueue>::new(FileWalkQueue {
+            dirs: move root_dirs,
+            active: n_workers,
+            waiters: 0,
+            done: false,
+        }),
+        cv: sync.Condvar::new(),
+        out: sync.Mutex<[]string>::new(move root_files),
+        total: sync.AtomicI64::new(initial_count),
+    }
+
+    task scope pool(n_workers, shared ctx) with(filesystem) {
+        for _ in 0..n_workers {
+            pool.spawn(file_walk_worker)
+        }
+    }
+
+    mut og := ctx.out.lock()
+    mut result: []string = []
+    take := if og.get().len > limit { limit } else { og.get().len }
+    result.reserve(take)
+    for i in 0..take {
+        result.push(og.get()[i].clone())
+    }
+    result
+}
+
+// --- Multi-threaded native in-process workspace grep (drep-style memchr + zero subprocess!) ---
+pub struct GrepHit {
+    rel_path: string,
+    line0: i32,
+    snippet: string,
+}
+
+@inline
+@thread_safe
+fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+@thread_safe
+fn trim_bytes_str(buf: &[]u8, start: i32, end: i32) -> string {
+    mut a := start
+    mut b := end
+    while a < b && (buf[a] == b' ' || buf[a] == b'\t') { a += 1 }
+    while b > a && (buf[b - 1] == b' ' || buf[b - 1] == b'\t' || buf[b - 1] == b'\r') { b -= 1 }
+    if b <= a { return "" }
+    // Cap snippet length for crisp picker display
+    eff_b := if b - a > 200 { a + 200 } else { b }
+    dec := sys.decode_u8_range(buf, i64(a), i64(eff_b - a))
+    if dec.ok { dec.value } else { "" }
+}
+
+@thread_safe
+fn scan_file_for_hits(
+    abs_path: &str,
+    rel_path: &str,
+    needle_lower: &[]u8,
+    first_lo: u8,
+    first_hi: u8,
+    max_per_file: i32,
+    cpath_buf: &mut []u8,
+    read_buf: &mut []u8,
+    hits_out: &mut []GrepHit,
+) {
+    nlen := needle_lower.len
+    if nlen == 0 { return }
+    if !read_small_file_raw(abs_path, 262144, cpath_buf, read_buf) { return }
+    blen := read_buf.len
+    if blen < nlen { return }
+
+    // Fast binary check via memchr(0) in first 512 bytes
+    check_len := if blen < 512 { blen } else { 512 }
+    unsafe {
+        base_p := addr_of(&read_buf[0])
+        if !c_memchr(base_p, 0, usize(check_len)).is_null() {
+            return
+        }
+    }
+
+    mut line_no := 0
+    mut line_start := 0
+    mut pos := 0
+    mut file_hits := 0
+
+    // Fast memchr scan for first character (or case pair) across entire buffer
+    while pos + nlen <= blen && file_hits < max_per_file {
+        mut cand := blen
+        unsafe {
+            base_p := addr_of(&read_buf[0])
+            rem := usize(blen - pos)
+            p1 := c_memchr(base_p.add(usize(pos)), i32(first_lo), rem)
+            if !p1.is_null() {
+                cand = i32(p1.addr() - base_p.addr())
+            }
+            if first_hi != first_lo {
+                p2 := c_memchr(base_p.add(usize(pos)), i32(first_hi), rem)
+                if !p2.is_null() {
+                    c2 := i32(p2.addr() - base_p.addr())
+                    if c2 < cand { cand = c2 }
+                }
+            }
+        }
+        if cand + nlen > blen { break }
+
+        // Verify remaining needle bytes (case-insensitive ASCII)
+        mut ok := true
+        for k in 1..nlen {
+            if ascii_lower_u8(read_buf[cand + k]) != needle_lower[k] {
+                ok = false
+                break
+            }
+        }
+        if !ok {
+            pos = cand + 1
+            continue
+        }
+
+        // Advance line_no & line_start up to `cand` using memchr('\n')
+        while line_start < cand {
+            mut nl := cand
+            unsafe {
+                base_p := addr_of(&read_buf[0])
+                pn := c_memchr(base_p.add(usize(line_start)), i32(b'\n'), usize(cand - line_start))
+                if !pn.is_null() {
+                    nl = i32(pn.addr() - base_p.addr())
+                }
+            }
+            if nl < cand {
+                line_no += 1
+                line_start = nl + 1
+            } else {
+                break
+            }
+        }
+
+        // Find end of this line
+        mut line_end := blen
+        unsafe {
+            base_p := addr_of(&read_buf[0])
+            pn := c_memchr(base_p.add(usize(cand)), i32(b'\n'), usize(blen - cand))
+            if !pn.is_null() {
+                line_end = i32(pn.addr() - base_p.addr())
+            }
+        }
+
+        snip := trim_bytes_str(read_buf, line_start, line_end)
+        hits_out.push(GrepHit {
+            rel_path: rel_path.str(),
+            line0: line_no,
+            snippet: move snip,
+        })
+        file_hits += 1
+
+        // Skip to next line so we don't emit duplicate hits on the same line
+        if line_end < blen {
+            line_no += 1
+            line_start = line_end + 1
+            pos = line_start
+        } else {
+            break
+        }
+    }
+}
+
+struct GrepShared {
+    root: string,
+    files: []string,
+    needle_lower: []u8,
+    first_lo: u8,
+    first_hi: u8,
+    max_hits: i32,
+    next_idx: sync.AtomicI64,
+    total_hits: sync.AtomicI64,
+    out: sync.Mutex<[]GrepHit>,
+}
+
+fn grep_worker(ctx: &GrepShared) {
+    mut cpath: []u8 = []
+    cpath.reserve(4096)
+    mut read_buf: []u8 = []
+    read_buf.reserve(65536)
+    mut local_hits: []GrepHit = []
+    n_files := i64(ctx.files.len)
+
+    while ctx.total_hits.load() < i64(ctx.max_hits) {
+        batch_start := ctx.next_idx.fetch_add(16)
+        if batch_start >= n_files { break }
+        mut batch_end := batch_start + 16
+        if batch_end > n_files { batch_end = n_files }
+        mut i := i32(batch_start)
+        while i < i32(batch_end) {
+            if ctx.total_hits.load() >= i64(ctx.max_hits) { break }
+            rel := ctx.files[i].as_str()
+            abs := path.join(ctx.root.clone(), rel.str())
+            before := local_hits.len
+            scan_file_for_hits(
+                abs.as_str(),
+                rel,
+                &ctx.needle_lower,
+                ctx.first_lo,
+                ctx.first_hi,
+                8,
+                &mut cpath,
+                &mut read_buf,
+                &mut local_hits,
+            )
+            added := local_hits.len - before
+            if added > 0 {
+                _ := ctx.total_hits.fetch_add(i64(added))
+            }
+            i += 1
+        }
+    }
+
+    if local_hits.len > 0 {
+        mut og := ctx.out.lock()
+        for h in move local_hits {
+            if og.get().len < ctx.max_hits {
+                og.get_mut().push(move h)
+            }
+        }
+    }
+}
+
+/// Multi-threaded native in-process grep over an already-discovered file list
+/// (used by Live Grep so typing in `Space g` avoids re-walking directories on every keystroke).
+pub fn grep_files_native(root: &str, files_in: &[]string, query: &str, max_hits: i32) -> []GrepHit {
+    if root.len == 0 || query.len == 0 || max_hits <= 0 || files_in.len == 0 { return [] }
+    mut needle_lower: []u8 = []
+    needle_lower.reserve(query.len)
+    for b in query.bytes() {
+        needle_lower.push(ascii_lower_u8(b))
+    }
+    first_lo := needle_lower[0]
+    first_hi := if first_lo >= b'a' && first_lo <= b'z' { first_lo - 32 } else { first_lo }
+
+    cpus := i32(thread.available_parallelism())
+    mut n_workers := if cpus > 8 { 8 } else if cpus < 1 { 1 } else { cpus }
+    if files_in.len < 64 { n_workers = 1 }
+
+    if n_workers <= 1 {
+        mut cpath: []u8 = []
+        cpath.reserve(4096)
+        mut read_buf: []u8 = []
+        read_buf.reserve(65536)
+        mut hits: []GrepHit = []
+        for i in 0..files_in.len {
+            if hits.len >= max_hits { break }
+            rel := files_in[i].as_str()
+            abs := path.join(root.str(), rel.str())
+            scan_file_for_hits(abs.as_str(), rel, &needle_lower, first_lo, first_hi, 8, &mut cpath, &mut read_buf, &mut hits)
+        }
+        if hits.len > max_hits {
+            mut trimmed: []GrepHit = []
+            trimmed.reserve(max_hits)
+            for i in 0..max_hits {
+                trimmed.push(GrepHit {
+                    rel_path: hits[i].rel_path.clone(),
+                    line0: hits[i].line0,
+                    snippet: hits[i].snippet.clone(),
+                })
+            }
+            return trimmed
+        }
+        return hits
+    }
+
+    mut files_copy: []string = []
+    files_copy.reserve(files_in.len)
+    for f in files_in { files_copy.push(f.clone()) }
+
+    ctx := GrepShared {
+        root: root.str(),
+        files: move files_copy,
+        needle_lower: move needle_lower,
+        first_lo: first_lo,
+        first_hi: first_hi,
+        max_hits: max_hits,
+        next_idx: sync.AtomicI64::new(0),
+        total_hits: sync.AtomicI64::new(0),
+        out: sync.Mutex<[]GrepHit>::new([]),
+    }
+
+    task scope pool(n_workers, shared ctx) with(filesystem) {
+        for _ in 0..n_workers {
+            pool.spawn(grep_worker)
+        }
+    }
+
+    mut og := ctx.out.lock()
+    mut result: []GrepHit = []
+    take := if og.get().len > max_hits { max_hits } else { og.get().len }
+    result.reserve(take)
+    for i in 0..take {
+        result.push(GrepHit {
+            rel_path: og.get()[i].rel_path.clone(),
+            line0: og.get()[i].line0,
+            snippet: og.get()[i].snippet.clone(),
+        })
+    }
+    result
+}
+
+/// Multi-threaded native in-process workspace grep (zero subprocess, `.gitignore`-aware,
+/// skips binary files and build directories, uses C `memchr` fast path).
+pub fn grep_workspace_native(root: &str, query: &str, max_hits: i32) -> []GrepHit {
+    if root.len == 0 || query.len == 0 || max_hits <= 0 { return [] }
+    files := list_files_fast(root, 25000)
+    if files.len == 0 { return [] }
+    grep_files_native(root, &files, query, max_hits)
+}

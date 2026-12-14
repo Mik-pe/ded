@@ -699,7 +699,7 @@ fn render_welcome(out: &mut []u8, ed: &ed_mod.Editor, th: &theme.Theme, pen: &mu
 
     if !compact { cur_r += 1 }
     // 2. Centered tagline
-    print_centered_plain(out, cur_r, area_left, area_w, "ded v0.2.3  ·  terminal-first modal editor  ·  Dunder 2.6.0", th.subtext, th.base, false, pen)
+    print_centered_plain(out, cur_r, area_left, area_w, "ded v0.2.4  ·  terminal-first modal editor  ·  Dunder 2.6.0", th.subtext, th.base, false, pen)
     cur_r += 2
 
     // 3. Colored status pills row
